@@ -249,7 +249,8 @@ struct ClientImageService: ClientImageProtocol {
     static func delete(
         id: String,
         containerSystemConfig: ContainerSystemConfig,
-        imageStore: ImageDeletionStore = LiveImageDeletionStore()
+        imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        releaseCachedImageReaders: @Sendable () -> Void = { VolumeCopyUp.rootfsReaders.releaseVanishedFiles() }
     ) async throws -> ImageDeletionResult {
         let normalizedRef: String
         let digest: String
@@ -264,7 +265,9 @@ struct ClientImageService: ClientImageProtocol {
         if byID, try await imageStore.refsForDigest(digest).count > 1 {
             throw ClientImageError.conflict(id: id)
         }
-        return try await removeReference(normalizedRef, digest: digest, imageStore: imageStore, assumeLastRefOnListError: true)
+        return try await removeReference(
+            normalizedRef, digest: digest, imageStore: imageStore, releaseCachedImageReaders: releaseCachedImageReaders,
+            assumeLastRefOnListError: true)
     }
 
     /// Deletes the exact store key `prune` evaluated, verifying it still points to `expectedDigest`
@@ -273,19 +276,23 @@ struct ClientImageService: ClientImageProtocol {
     static func deleteExact(
         reference: String,
         expectedDigest: String,
-        imageStore: ImageDeletionStore = LiveImageDeletionStore()
+        imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        releaseCachedImageReaders: @Sendable () -> Void = { VolumeCopyUp.rootfsReaders.releaseVanishedFiles() }
     ) async throws -> ImageDeletionResult {
         let currentRefs = try await imageStore.refsForDigest(expectedDigest)
         guard currentRefs.contains(reference) else {
             throw ClientImageError.notFound(id: reference)
         }
-        return try await removeReference(reference, digest: expectedDigest, imageStore: imageStore, assumeLastRefOnListError: false)
+        return try await removeReference(
+            reference, digest: expectedDigest, imageStore: imageStore, releaseCachedImageReaders: releaseCachedImageReaders,
+            assumeLastRefOnListError: false)
     }
 
     private static func removeReference(
         _ reference: String,
         digest: String,
         imageStore: ImageDeletionStore,
+        releaseCachedImageReaders: @Sendable () -> Void,
         assumeLastRefOnListError: Bool
     ) async throws -> ImageDeletionResult {
         try await imageStore.delete(reference: reference)
@@ -294,6 +301,7 @@ struct ClientImageService: ClientImageProtocol {
         // Use try? so a GC failure does not fail the delete: the tag is already gone
         // and returning an error here would cause the client to retry a completed operation.
         _ = try? await imageStore.cleanUpOrphanedBlobs()
+        releaseCachedImageReaders()
 
         // Check remaining refs AFTER deletion to avoid a TOCTOU race: two concurrent
         // deletes checking before either delete would both see isLastRef=false and

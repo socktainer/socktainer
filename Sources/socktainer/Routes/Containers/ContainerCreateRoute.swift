@@ -3,6 +3,7 @@ import ContainerNetworkClient
 import ContainerPersistence
 import ContainerResource
 import Containerization
+import ContainerizationEXT4
 import ContainerizationError
 import ContainerizationExtras
 import Foundation
@@ -1213,28 +1214,30 @@ extension ContainerCreateRoute {
     static func copyUpBlocking(
         _ candidates: [CopyUpCandidate],
         fromRootfs rootfs: URL,
-        logger: Logger
+        logger: Logger,
+        readers: FileReaderCache<EXT4.EXT4Reader> = VolumeCopyUp.rootfsReaders
     ) {
-        for candidate in candidates where needsRebuild(candidate.source, copyData: candidate.copyData) {
+        for candidate in candidates {
             do {
-                try VolumeCopyUp.populate(
-                    volumeImagePath: candidate.source,
-                    // Without copy-up, the volume's own empty root, to keep its ownership.
-                    fromRootfs: candidate.copyData ? rootfs.path : candidate.source,
-                    sourcePath: candidate.copyData ? candidate.destination : "/",
-                    logger: logger
-                )
+                if candidate.copyData {
+                    try VolumeCopyUp.populate(
+                        volumeImagePath: candidate.source,
+                        fromRootfs: rootfs.path,
+                        sourcePath: candidate.destination,
+                        logger: logger,
+                        readers: readers
+                    )
+                } else if isNew(candidate.source) {
+                    try VolumeCopyUp.dropLostAndFound(volumeImagePath: candidate.source, logger: logger)
+                }
             } catch {
                 logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
             }
         }
     }
 
-    /// Without copy-up, a rebuild only drops the empty `/lost+found` of a new volume.
-    private static func needsRebuild(_ image: String, copyData: Bool) -> Bool {
-        copyData
-            ? VolumeCopyUp.isEmpty(volumeImagePath: image)
-            : (try? VolumeImageCleaner.isFreshlyFormatted(FilePath(image))) == true
+    private static func isNew(_ volumeImage: String) -> Bool {
+        (try? VolumeImageCleaner.isFreshlyFormatted(FilePath(volumeImage))) == true
     }
 
     static func makeCreateEvent(for container: ContainerSnapshot) -> DockerEvent {
