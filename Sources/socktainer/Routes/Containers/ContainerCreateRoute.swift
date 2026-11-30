@@ -295,37 +295,12 @@ extension ContainerCreateRoute {
             }
 
             // Handle Entrypoint and Cmd from request, following Docker semantics
-            var commandLine: [String] = []
-
-            // Determine the entrypoint to use
-            let entrypoint: [String]
-            if let requestEntrypoint = body.Entrypoint {
-                // If entrypoint is explicitly provided (even if empty), use it
-                entrypoint = requestEntrypoint
-            } else if let imageEntrypoint = imageConfig?.entrypoint {
-                // Otherwise use image's entrypoint
-                entrypoint = imageEntrypoint
-            } else {
-                // No entrypoint specified
-                entrypoint = []
-            }
-
-            // Determine the command to use
-            let command: [String]
-            if let requestCmd = body.Cmd {
-                // If cmd is explicitly provided but empty, use image's cmd
-                command = requestCmd.isEmpty ? (imageConfig?.cmd ?? []) : requestCmd
-            } else if body.Entrypoint != nil {
-                // If entrypoint was explicitly overridden, don't use image's cmd
-                command = []
-            } else {
-                // Use image's cmd
-                command = imageConfig?.cmd ?? []
-            }
-
-            // Build final command line
-            commandLine.append(contentsOf: entrypoint)
-            commandLine.append(contentsOf: command)
+            let commandLine = ContainerCreateRoute.resolveCommandLine(
+                requestEntrypoint: body.Entrypoint,
+                requestCmd: body.Cmd,
+                imageEntrypoint: imageConfig?.entrypoint,
+                imageCmd: imageConfig?.cmd
+            )
 
             // Use working directory from request if provided and not empty, otherwise from image config
             let finalWorkingDirectory = (body.WorkingDir?.isEmpty == false) ? body.WorkingDir! : workingDirectory
@@ -1022,6 +997,31 @@ extension ContainerCreateRoute {
             return .raw(userString: imageUser)
         }
         return .id(uid: 0, gid: 0)
+    }
+
+    /// Merges the request's Entrypoint and Cmd with the image's, like moby's `merge`
+    /// (daemon/commit.go) and the `[""]` reset in daemon/create.go:
+    /// - the image Cmd is used only when the request has neither an Entrypoint nor a Cmd
+    ///   (nil or empty), so `Entrypoint: ["sh", "-c", "..."], Cmd: []` runs no image Cmd;
+    /// - the image Entrypoint is used only when the request's Entrypoint is nil;
+    ///   an explicit `[]` keeps it empty;
+    /// - `Entrypoint: [""]` (`docker run --entrypoint ""`) counts as set while merging,
+    ///   then clears the entrypoint.
+    static func resolveCommandLine(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> [String] {
+        var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
+        var cmd = requestCmd ?? []
+        if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
+            cmd = imageCmd ?? []
+        }
+        if entrypoint == [""] {
+            entrypoint = []
+        }
+        return entrypoint + cmd
     }
 
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted
