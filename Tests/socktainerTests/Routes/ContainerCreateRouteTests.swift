@@ -437,6 +437,57 @@ struct ResolveUserTests {
     }
 }
 
+@Suite("ContainerCreateRoute.resolveCommandLine")
+struct ResolveCommandLineTests {
+    private let imageEntrypoint = ["/docker-entrypoint.sh"]
+    private let imageCmd = ["/bin/bash"]
+
+    private func resolve(entrypoint: [String]?, cmd: [String]?) -> [String] {
+        ContainerCreateRoute.resolveCommandLine(
+            requestEntrypoint: entrypoint,
+            requestCmd: cmd,
+            imageEntrypoint: imageEntrypoint,
+            imageCmd: imageCmd
+        )
+    }
+
+    @Test("No request Entrypoint or Cmd runs the image's Entrypoint and Cmd")
+    func imageDefaults() {
+        #expect(resolve(entrypoint: nil, cmd: nil) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("An empty request Cmd without Entrypoint falls back to the image Cmd")
+    func emptyCmdWithoutEntrypointUsesImageCmd() {
+        #expect(resolve(entrypoint: nil, cmd: []) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("A request Cmd replaces the image Cmd and keeps the image Entrypoint")
+    func requestCmdKeepsImageEntrypoint() {
+        #expect(resolve(entrypoint: nil, cmd: ["echo", "hi"]) == ["/docker-entrypoint.sh", "echo", "hi"])
+    }
+
+    @Test("A request Entrypoint with an empty Cmd does not run the image Cmd (Compose command: [])")
+    func entrypointWithEmptyCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh", "-c", "exec \"$@\"", "-"], cmd: []) == ["/bin/sh", "-c", "exec \"$@\"", "-"])
+    }
+
+    @Test("A request Entrypoint without Cmd does not run the image Cmd")
+    func entrypointWithoutCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh"], cmd: nil) == ["/bin/sh"])
+    }
+
+    @Test("An empty request Entrypoint drops the image Entrypoint but keeps the image Cmd")
+    func emptyEntrypointKeepsImageCmd() {
+        #expect(resolve(entrypoint: [], cmd: nil) == ["/bin/bash"])
+    }
+
+    @Test("Entrypoint [\"\"] clears the entrypoint and does not run the image Cmd")
+    func blankEntrypointClears() {
+        #expect(resolve(entrypoint: [""], cmd: ["echo", "hi"]) == ["echo", "hi"])
+        #expect(resolve(entrypoint: [""], cmd: nil) == [])
+    }
+}
+
 @Suite("ContainerCreateRoute — ShmSize validation")
 struct ShmSizeValidationTests {
 
