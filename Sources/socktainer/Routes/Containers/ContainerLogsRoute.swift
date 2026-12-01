@@ -46,7 +46,9 @@ extension ContainerLogsRoute {
             // always use the container's log, not the boot of the container
             let boot = false
             let fhs = try await ContainerClient().logs(id: container.id)
-            let fileHandle = boot ? fhs[1] : fhs[0]
+            guard let fileHandle = ContainerLogsRoute.takeLogHandle(fhs, boot: boot) else {
+                throw Abort(.internalServerError, reason: "No log available for container \(id)")
+            }
             // Create a streaming body
             // `follow=1` means tail like
             let follow = MobyBool.queryValue(req.query["follow"] as String?)
@@ -168,6 +170,19 @@ extension ContainerLogsRoute {
                 body: body
             )
         }
+    }
+
+    /// Apple Container's `logs(id:)` opens two handles: the container's log
+    /// (index 0) and its boot log (index 1). Returns the one this request reads
+    /// and closes every other, which would otherwise stay open for the life of
+    /// the process: one leaked descriptor per logs request. Returns nil, with
+    /// every handle closed, when the wanted one is missing.
+    static func takeLogHandle(_ handles: [FileHandle], boot: Bool) -> FileHandle? {
+        let wanted = boot ? 1 : 0
+        for (index, handle) in handles.enumerated() where index != wanted {
+            try? handle.close()
+        }
+        return handles.indices.contains(wanted) ? handles[wanted] : nil
     }
 
     /// Parses moby's `tail` query value. "all", an absent value, or anything
