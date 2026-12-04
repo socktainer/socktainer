@@ -117,7 +117,7 @@ struct HostConfig: Content {
     let ConsoleSize: [Int]?
     let CgroupnsMode: String?
 
-    public init(restartPolicy: RestartPolicy? = nil, portBindings: [String: [PortBinding]]? = nil) {
+    public init(restartPolicy: RestartPolicy? = nil, portBindings: [String: [PortBinding]]? = nil, autoRemove: Bool? = nil) {
         self.Binds = nil
         self.BlkioWeight = nil
         self.BlkioWeightDevice = nil
@@ -158,7 +158,7 @@ struct HostConfig: Content {
         self.NetworkMode = nil
         self.OomKillDisable = nil
         self.Init = nil
-        self.AutoRemove = nil
+        self.AutoRemove = autoRemove
         self.OomScoreAdj = nil
         self.PortBindings = portBindings
         self.Privileged = nil
