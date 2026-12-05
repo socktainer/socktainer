@@ -10,6 +10,9 @@ actor ExecManager {
     static let shared = ExecManager()
 
     struct ExecConfig {
+        // The container's native id (`ContainerSnapshot.id`), whatever reference
+        // the client created the exec with (a name, a Docker id or a prefix of one),
+        // so `ids(containerId:)` finds it from any of them.
         let containerId: String
         let cmd: [String]
         let attachStdin: Bool
@@ -25,11 +28,33 @@ actor ExecManager {
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    // Creation order, so a container's exec IDs are listed oldest first.
+    private var order: [String] = []
 
     func create(config: ExecConfig) -> String {
         let id = UUID().uuidString
         storage[id] = config
+        order.append(id)
         return id
+    }
+
+    // The container's exec instances that have not exited — created or running —
+    // oldest first: what Docker reports as a container's `ExecIDs` on inspect,
+    // moby dropping an exec from its container's list as soon as it exits (the
+    // exec itself stays inspectable through GET /exec/{id}/json). `containerId`
+    // is the native id the exec was stored under (see `ExecConfig.containerId`).
+    func ids(containerId: String) -> [String] {
+        order.filter { id in
+            storage[id]?.containerId == containerId && exitCodes[id] == nil
+        }
+    }
+
+    // Forgets every exec of a removed container: nothing can start or inspect
+    // them any more, and without this their entries would outlive it forever.
+    func removeAll(containerId: String) {
+        for id in order where storage[id]?.containerId == containerId {
+            remove(id: id)
+        }
     }
 
     func get(id: String) -> ExecConfig? {
@@ -38,6 +63,7 @@ actor ExecManager {
 
     func remove(id: String) {
         storage.removeValue(forKey: id)
+        order.removeAll { $0 == id }
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
     }
@@ -223,7 +249,7 @@ struct ExecRoute: RouteCollection {
             }
 
             let config = ExecManager.ExecConfig(
-                containerId: containerId,
+                containerId: container.id,
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,

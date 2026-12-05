@@ -680,11 +680,13 @@ struct ClientContainerService: ClientContainerProtocol {
         )
     }
 
-    /// Runs the native delete, then forgets the container's network-connect aliases,
-    /// before any later cleanup that can throw. A failed delete keeps them for the next start.
+    /// Runs the native delete, then forgets the container's network-connect aliases and
+    /// exec instances, before any later cleanup that can throw. A failed delete keeps
+    /// them for the next start.
     static func deleteNative(nativeId: String, _ nativeDelete: () async throws -> Void) async throws {
         try await nativeDelete()
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
+        await ExecManager.shared.removeAll(containerId: nativeId)
     }
 
     /// Apple Container has no rename and identifies containers by name, so a

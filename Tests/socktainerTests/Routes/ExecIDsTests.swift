@@ -1,0 +1,160 @@
+import ContainerAPIClient
+import ContainerResource
+import ContainerizationOCI
+import Foundation
+import Testing
+import Vapor
+import VaporTesting
+
+@testable import socktainer
+
+private func execConfig(containerId: String, cmd: [String] = ["sleep", "infinity"]) -> ExecManager.ExecConfig {
+    ExecManager.ExecConfig(
+        containerId: containerId,
+        cmd: cmd,
+        attachStdin: false,
+        attachStdout: true,
+        attachStderr: true,
+        tty: false,
+        detach: false,
+        env: [],
+        user: nil,
+        workingDir: nil
+    )
+}
+
+private func makeSnapshot(id: String) -> ContainerSnapshot {
+    let processConfig = ProcessConfiguration(
+        executable: "/bin/sh",
+        arguments: [],
+        environment: [],
+        workingDirectory: "/",
+        terminal: false,
+        user: .id(uid: 0, gid: 0)
+    )
+    let imageDesc = ImageDescription(
+        reference: "alpine:latest",
+        descriptor: Descriptor(mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:abc", size: 0)
+    )
+    let config = ContainerConfiguration(id: id, image: imageDesc, process: processConfig)
+    return ContainerSnapshot(configuration: config, status: .running, networks: [], startedDate: Date(timeIntervalSinceNow: -30))
+}
+
+/// Resolves any reference — a name, a Docker id, a prefix — to the one container
+/// it holds, the way the real client resolves references to a native id.
+private struct SingleContainerClient: ClientContainerProtocol {
+    let container: ContainerSnapshot
+
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [container] }
+    func getContainer(id: String) async throws -> ContainerSnapshot? { container }
+    func enforceContainerRunning(container: ContainerSnapshot) throws {}
+    func start(id: String, detachKeys: String?) async throws {}
+    func stop(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func kill(id: String, signal: String?) async throws {}
+    func delete(id: String) async throws {}
+    func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
+        RESTContainerWait(statusCode: 0)
+    }
+    func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) {
+        ([], 0)
+    }
+}
+
+/// `ExecIDs` on container inspect lists the container's execs that have not exited,
+/// as moby does, so clients can find a container's running exec processes (and read
+/// each one with GET /exec/{id}/json) — socktainer used to report `null` always.
+@Suite("Container inspect ExecIDs")
+struct ExecIDsTests {
+
+    private func withRoutes(
+        container: ContainerSnapshot,
+        test: @escaping (Application) async throws -> Void
+    ) async throws {
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            let client = SingleContainerClient(container: container)
+            try app.register(collection: ContainerInspectRoute(client: client))
+            try app.register(collection: ExecRoute(client: client))
+            try await test(app)
+        }
+    }
+
+    private func inspectExecIDs(_ app: Application, _ reference: String) async throws -> [String]? {
+        var ids: [String]?
+        try await app.testing().test(.GET, "/v1.51/containers/\(reference)/json") { res async throws in
+            #expect(res.status == .ok)
+            ids = try res.content.decode(RESTContainerInspect.self).ExecIDs
+        }
+        return ids
+    }
+
+    @Test("A container with no exec reports no ExecIDs")
+    func noExecIsNull() async throws {
+        try await withRoutes(container: makeSnapshot(id: "execids-none")) { app in
+            try #expect(await inspectExecIDs(app, "execids-none") == nil)
+        }
+    }
+
+    @Test("ExecIDs lists the container's unexited execs oldest first, not its exited ones nor another container's")
+    func listsUnexitedExecsInOrder() async throws {
+        let id = "execids-listed"
+        let first = await ExecManager.shared.create(config: execConfig(containerId: id))
+        let exited = await ExecManager.shared.create(config: execConfig(containerId: id))
+        let created = await ExecManager.shared.create(config: execConfig(containerId: id))
+        let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-other"))
+        _ = await ExecManager.shared.markStarted(id: first)
+        _ = await ExecManager.shared.markStarted(id: exited)
+        await ExecManager.shared.setExitCode(id: exited, code: 0)
+
+        try await withRoutes(container: makeSnapshot(id: id)) { app in
+            try #expect(await inspectExecIDs(app, id) == [first, created])
+        }
+        // The exited exec is still inspectable on its own, as in Docker.
+        #expect(await ExecManager.shared.get(id: exited) != nil)
+
+        for execId in [first, exited, created, other] { await ExecManager.shared.remove(id: execId) }
+    }
+
+    @Test("An exec created through any reference to the container is listed under its native id")
+    func execCreatedByReferenceIsListed() async throws {
+        let id = "execids-by-reference"
+        try await withRoutes(container: makeSnapshot(id: id)) { app in
+            var execId = ""
+            try await app.testing().test(
+                .POST, "/v1.51/containers/0123456789ab/exec",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Cmd":["code-server","--bind-addr","0.0.0.0:8080"]}"#)
+            ) { res async throws in
+                #expect(res.status == .created)
+                execId = try JSONDecoder().decode(CreateExecResponse.self, from: Data(buffer: res.body)).Id
+            }
+            #expect(await ExecManager.shared.get(id: execId)?.containerId == id)
+            try #expect(await inspectExecIDs(app, id) == [execId])
+            await ExecManager.shared.remove(id: execId)
+        }
+    }
+
+    @Test("A failed native delete keeps the container's execs; a successful one forgets them")
+    func deleteForgetsExecs() async throws {
+        struct DeleteFailed: Error {}
+        let id = "execids-deleted"
+        let execId = await ExecManager.shared.create(config: execConfig(containerId: id))
+        let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept"))
+
+        await #expect(throws: DeleteFailed.self) {
+            try await ClientContainerService.deleteNative(nativeId: id) { throw DeleteFailed() }
+        }
+        #expect(await ExecManager.shared.ids(containerId: id) == [execId])
+
+        try await ClientContainerService.deleteNative(nativeId: id) {}
+        #expect(await ExecManager.shared.ids(containerId: id).isEmpty)
+        #expect(await ExecManager.shared.get(id: execId) == nil)
+        #expect(await ExecManager.shared.ids(containerId: "execids-kept") == [other])
+
+        await ExecManager.shared.remove(id: other)
+    }
+}
