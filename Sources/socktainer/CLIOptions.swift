@@ -40,10 +40,21 @@ struct CLIOptions: ParsableArguments {
     )
     var dnsUpstream: String?
 
+    @ArgumentParser.Option(
+        name: .long,
+        help: ArgumentHelp(
+            "Port the inter-container DNS server is first tried on (socktainer-dns mode); the next free one is taken when it is in use. Also settable via SOCKTAINER_DNS_PORT. Default: 2054.",
+            valueName: "port")
+    )
+    var dnsPort: Int?
+
     mutating func validate() throws {
         if checkCompatibilityOnly && !checkCompatibility {
             throw ArgumentParser.ValidationError(
                 "--check-compatibility-only cannot be combined with --no-check-compatibility")
+        }
+        if let dnsPort, !DNSPort.isValid(dnsPort) {
+            throw ArgumentParser.ValidationError("Invalid --dns-port \(dnsPort): must be between 1 and 65535")
         }
         if let dnsUpstream, !DNSUpstream.isAuto(dnsUpstream) {
             do {

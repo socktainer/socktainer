@@ -89,7 +89,7 @@ app.storage[VolumeSyncModeKey.self] = Filesystem.SyncMode.resolve(from: options.
 app.storage[DNSModeKey.self] = dnsMode
 app.storage[StateDirectoryKey.self] = stateDirectory
 do {
-    try await configure(app, dnsUpstreamCLI: options.dnsUpstream)
+    try await configure(app, dnsUpstreamCLI: options.dnsUpstream, dnsPortCLI: options.dnsPort)
 } catch {
     // Report the reason and exit; an error thrown from top level would
     // otherwise abort the process with a Swift runtime trap.

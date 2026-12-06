@@ -267,11 +267,16 @@ A tool can run a socktainer of its own beside the one your Docker context points
 giving it its own socket, state directory and DNS port:
 
 ```bash
-SOCKTAINER_DNS_PORT=2154 socktainer \
+socktainer \
   --socket-path "$HOME/.mytool/socktainer/api.sock" \
   --state-dir "$HOME/.mytool/socktainer/state" \
+  --dns-port 2154 \
   --no-docker-context
 ```
+
+The DNS server (`socktainer-dns` mode) is first tried on port 2054, or the one
+`--dns-port` / `SOCKTAINER_DNS_PORT` names (the flag winning), and moves up to the next
+free port when that one is taken.
 
 Both instances still drive the same Apple Container service, so each one lists every
 container and image, whichever instance created it. Keep to one instance per container:
