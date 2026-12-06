@@ -35,6 +35,22 @@ do {
 }
 let socketPath = socketChoice.path
 
+let stateDirectory: URL
+do {
+    stateDirectory = try StateDirectory.resolve(flag: options.stateDir)
+} catch {
+    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    exit(64)  // EX_USAGE
+}
+if stateDirectory != StateDirectory.appleContainerAppSupport {
+    do {
+        try StateDirectory.prepare(stateDirectory)
+    } catch {
+        FileHandle.standardError.write(Data("error: cannot create the state directory \(stateDirectory.path): \(error)\n".utf8))
+        exit(73)  // EX_CANTCREAT
+    }
+}
+
 if options.autoStart {
     await AppleContainerBootstrap.ensureRunning()
 }
@@ -71,6 +87,7 @@ if options.dockerContext,
 }
 app.storage[VolumeSyncModeKey.self] = Filesystem.SyncMode.resolve(from: options.volumeSync)
 app.storage[DNSModeKey.self] = dnsMode
+app.storage[StateDirectoryKey.self] = stateDirectory
 do {
     try await configure(app, dnsUpstreamCLI: options.dnsUpstream)
 } catch {

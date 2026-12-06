@@ -68,4 +68,12 @@ struct CLIOptions: ParsableArguments {
             valueName: "path")
     )
     var socketPath: String?
+
+    @ArgumentParser.Option(
+        name: .long,
+        help: ArgumentHelp(
+            "Absolute path of the directory socktainer keeps its own state in (restart policies, files staged for containers, generated /etc/hosts files). Also settable via SOCKTAINER_STATE_DIR. Default: Apple Container's application support directory.",
+            valueName: "path")
+    )
+    var stateDir: String?
 }

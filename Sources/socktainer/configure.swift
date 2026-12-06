@@ -53,8 +53,11 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     }
 
     let containerClient = ClientContainerService()
-    try await RestartPolicyOverrideStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
-    await PreStartInjectionStore.shared.configure(storageDirectory: appleContainerAppSupportUrl, logger: app.logger)
+    // socktainer's own state, apart from Apple Container's data when --state-dir says so.
+    let stateDirectory = app.stateDirectory
+    try await RestartPolicyOverrideStore.shared.configure(storageDirectory: stateDirectory)
+    await PreStartInjectionStore.shared.configure(storageDirectory: stateDirectory, logger: app.logger)
+    ExtraHostsFile.configure(stateDirectory: stateDirectory)
     let imageClient = ClientImageService(containerSystemConfig: systemConfig)
     let healthCheckClient = ClientHealthCheckService()
     let networkClient = ClientNetworkService()

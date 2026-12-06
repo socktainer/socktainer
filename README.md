@@ -248,6 +248,38 @@ other users is refused rather than changed. Give the socket a directory of its o
 Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
 socket.
 
+### State directory
+
+socktainer persists some state of its own: restart-policy overrides and container
+lifecycle records, files staged for containers not started yet, and the generated
+`/etc/hosts` files of containers created with `--add-host`. It keeps them in Apple
+Container's application support directory by default
+(`~/Library/Application Support/com.apple.container`). `--state-dir` (or
+`SOCKTAINER_STATE_DIR`, the flag winning) moves them to an absolute directory of your
+choosing, created owner-only (`0700`) when missing.
+
+Each instance rewrites these files whole from what it holds in memory, so two instances
+must not share a state directory.
+
+### Running a second, private instance
+
+A tool can run a socktainer of its own beside the one your Docker context points at by
+giving it its own socket, state directory and DNS port:
+
+```bash
+SOCKTAINER_DNS_PORT=2154 socktainer \
+  --socket-path "$HOME/.mytool/socktainer/api.sock" \
+  --state-dir "$HOME/.mytool/socktainer/state" \
+  --no-docker-context
+```
+
+Both instances still drive the same Apple Container service, so each one lists every
+container and image, whichever instance created it. Keep to one instance per container:
+only the instance a container was created through knows its restart policy and exec
+instances. In `socktainer-dns` mode, each named network's DNS forwarder container is named
+after the network, so two instances should not both attach containers to the same named
+network.
+
 ### Volume sync mode
 
 Named volumes default to `nosync` — guest `fsync()` calls are not flushed to the
