@@ -64,6 +64,17 @@ struct DockerContextSetupTests {
         }
     }
 
+    @Test("Endpoints.docker.Host follows a custom socket path")
+    func contextFollowsCustomSocketPath() throws {
+        try withTempHome { home in
+            DockerContextSetup.install(homeDirectory: home, socketPath: "/tmp/skt-private/api.sock")
+            let json = try metaJSON(homeDir: home)
+            let endpoints = json["Endpoints"] as? [String: Any]
+            let docker = endpoints?["docker"] as? [String: Any]
+            #expect(docker?["Host"] as? String == "unix:///tmp/skt-private/api.sock")
+        }
+    }
+
     @Test("TLS directory exists alongside meta directory")
     func tlsDirExists() throws {
         try withTempHome { home in

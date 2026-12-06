@@ -741,7 +741,9 @@ extension ContainerCreateRoute {
                 }
 
                 if let dockerSockRelay {
-                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(homeDirectory: ProcessInfo.processInfo.environment["HOME"]) {
+                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(
+                        bound: req.application.controlSocketPath, homeDirectory: ProcessInfo.processInfo.environment["HOME"])
+                    {
                         resolvedMounts.append(.virtiofs(source: controlSocketPath, destination: dockerSockRelay.guestPath, options: []))
                     } else {
                         req.logger.warning("[docker-sock] relay requested for \(dockerSockRelay.guestPath) but $HOME is unavailable — mount skipped")

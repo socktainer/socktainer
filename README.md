@@ -230,6 +230,24 @@ Download from socktainer [releases](https://github.com/socktainer/socktainer/rel
 
 Refer to **Quick Start** above for immediate usage examples.
 
+### Socket path
+
+The Docker API is served on `$HOME/.socktainer/container.sock` by default. To serve it
+elsewhere — for instance to run a private instance for a tool of your own beside the one
+your Docker context points at, without taking its socket over — pass an absolute path:
+
+```bash
+socktainer --socket-path "$HOME/.mytool/socktainer/api.sock" --no-docker-context
+SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer --no-docker-context
+```
+
+The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to all
+users (the docker.sock relay needs it), so its directory is what keeps other users out:
+a missing directory is created owner-only (`0700`), and an existing one open to group or
+other users is refused rather than changed. Give the socket a directory of its own.
+Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
+socket.
+
 ### Volume sync mode
 
 Named volumes default to `nosync` — guest `fsync()` calls are not flushed to the

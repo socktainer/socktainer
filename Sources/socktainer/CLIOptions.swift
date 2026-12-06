@@ -60,4 +60,12 @@ struct CLIOptions: ParsableArguments {
             "DNS resolution mode: socktainer-dns (default) or apple-dns (resolve via apple/container's built-in DNS). Also settable via SOCKTAINER_DNS_MODE."
     )
     var dnsMode: String?
+
+    @ArgumentParser.Option(
+        name: .long,
+        help: ArgumentHelp(
+            "Absolute path of the Unix socket the Docker API is served on. Also settable via SOCKTAINER_SOCKET_PATH. Its directory must be owner-only (0700), or is created so. Default: $HOME/.socktainer/container.sock.",
+            valueName: "path")
+    )
+    var socketPath: String?
 }

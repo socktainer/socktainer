@@ -17,8 +17,10 @@ enum DockerContextSetup {
     }()
     private static let log = Logger(label: "socktainer.context")
 
-    static func install(homeDirectory: String) {
-        let socketPath = "\(homeDirectory)/.socktainer/container.sock"
+    /// `socketPath` is the socket the server is bound to, `$HOME/.socktainer/container.sock`
+    /// unless `--socket-path` moved it.
+    static func install(homeDirectory: String, socketPath: String? = nil) {
+        let socketPath = socketPath ?? containerSocketPath(homeDirectory: homeDirectory)
         let dirName = contextDirName
 
         let metaDir = "\(homeDirectory)/.docker/contexts/meta/\(dirName)"

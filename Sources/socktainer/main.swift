@@ -26,6 +26,15 @@ do {
     exit(64)  // EX_USAGE
 }
 
+let socketChoice: SocketPathChoice
+do {
+    socketChoice = try resolveSocketPath(flag: options.socketPath)
+} catch {
+    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    exit(64)  // EX_USAGE
+}
+let socketPath = socketChoice.path
+
 if options.autoStart {
     await AppleContainerBootstrap.ensureRunning()
 }
@@ -45,12 +54,20 @@ try LoggingSystem.bootstrap(from: &env)
 // Create and configure the Vapor application
 let app = try await Application.make(env)
 let homeDirectory = ProcessInfo.processInfo.environment["HOME"]
-try prepareUnixSocket(for: app, homeDirectory: homeDirectory)
+do {
+    try prepareUnixSocket(for: app, socketPath: socketPath, isDefaultPath: socketChoice.isDefault)
+} catch {
+    // Typically a custom socket's directory open to other users: report it, rather than
+    // abort with a Swift runtime trap.
+    FileHandle.standardError.write(Data("error: cannot prepare the socket \(socketPath): \(error)\n".utf8))
+    try? await app.asyncShutdown()
+    exit(73)  // EX_CANTCREAT
+}
 if options.dockerContext,
     let homeDir = homeDirectory,
     !homeDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 {
-    DockerContextSetup.install(homeDirectory: homeDir)
+    DockerContextSetup.install(homeDirectory: homeDir, socketPath: socketPath)
 }
 app.storage[VolumeSyncModeKey.self] = Filesystem.SyncMode.resolve(from: options.volumeSync)
 app.storage[DNSModeKey.self] = dnsMode
@@ -66,7 +83,7 @@ do {
 // Start the app
 try await app.startup()
 do {
-    try openUnixSocketToAllUsers(homeDirectory: homeDirectory)
+    try openSocketToAllUsers(at: socketPath)
 } catch {
     try? await app.asyncShutdown()
     throw error
