@@ -15,7 +15,7 @@ struct CLIOptions: ParsableArguments {
         help: ArgumentHelp(
             "Check Apple Container compatibility, print the versions found and exit without starting the server.",
             discussion:
-                "Does not bind the socket, start Apple Container's service, or touch Docker contexts. Exit status: 0 compatible, 1 version mismatch, 69 Apple Container service unreachable or its version undetectable."
+                "Does not bind the socket, run the Apple Container auto-start, or touch Docker contexts. Exit status: 0 compatible, 1 version mismatch, 69 Apple Container service unreachable or its version undetectable."
         ))
     var checkCompatibilityOnly: Bool = false
 

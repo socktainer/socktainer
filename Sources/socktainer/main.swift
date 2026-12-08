@@ -13,7 +13,7 @@ if options.version {
 }
 
 // Standalone check: report and exit before anything that binds the socket,
-// starts Apple Container's service or touches Docker contexts.
+// auto-starts Apple Container's service or touches Docker contexts.
 if options.checkCompatibilityOnly {
     exit(await AppleContainerVersionCheck.runCompatibilityCheckOnly())
 }

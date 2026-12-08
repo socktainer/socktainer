@@ -181,6 +181,16 @@ struct AppleContainerCheckOnlyOutcomeTests {
         #expect(outcome.message.contains("container system start"))
     }
 
+    @Test("an empty reported version is unreadable and exits 69, not a mismatch")
+    func emptyVersion() async {
+        for reported in ["", "  \n"] {
+            let outcome = await AppleContainerVersionCheck.checkOnlyOutcome { reported }
+
+            #expect(outcome.exitCode == 69)
+            #expect(outcome.message.contains("empty version"))
+        }
+    }
+
     @Test("an undetectable version exits 69")
     func detectionFailed() async {
         let outcome = await AppleContainerVersionCheck.checkOnlyOutcome {

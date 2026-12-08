@@ -156,7 +156,14 @@ public struct AppleContainerVersionCheck {
     ) async -> CheckOnlyOutcome {
         let requiredVersion = getAppleContainerVersion()
         do {
-            let serverVersion = try await checkCompatibility(fetchAPIServerVersion: fetchAPIServerVersion)
+            // An empty version is unreadable (exit 69), not a mismatch (exit 1).
+            let serverVersion = try await checkCompatibility(fetchAPIServerVersion: {
+                let version = try await fetchAPIServerVersion()
+                guard !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw VersionCheckError.versionDetectionFailed("the service reported an empty version")
+                }
+                return version
+            })
             return CheckOnlyOutcome(
                 message:
                     "✅ Apple Container is compatible: socktainer requires \(requiredVersion), service reports \(serverVersion)",
