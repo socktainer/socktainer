@@ -144,6 +144,33 @@ struct SocktainerDNSServerTests {
         }
     }
 
+    // Regression: start() used to probe the port, return it, and bind on the server thread later, so another socket
+    // could take the port in between and the server never listened.
+    @Test("start() holds the port when it returns")
+    func startHoldsPortOnReturn() throws {
+        let server = SocktainerDNSServer()
+        guard let port = server.start(preferredPort: 19910, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        let stolen = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(!stolen, "port \(port) was free after start() returned it")
+        server.register(hostname: "probe", ip: "10.0.0.5")
+        #expect(dnsResponseTail(type: 1, names: ["probe"], port: port)?.ip == "10.0.0.5")
+    }
+
     // MARK: - Multiple entries
 
     @Test("Multiple hostnames can coexist independently")
