@@ -171,6 +171,30 @@ struct SocktainerDNSServerTests {
         #expect(dnsResponseTail(type: 1, names: ["probe"], port: port)?.ip == "10.0.0.5")
     }
 
+    // Regression: with probe-then-bind, concurrent start() calls on one range could each probe the same free port and
+    // both return it; only one server then listened.
+    @Test("Concurrent start() calls on one port range get distinct ports")
+    func concurrentStartsGetDistinctPorts() {
+        let servers = 8
+        for round in 0..<20 {
+            let preferredPort = 29000 + round * servers
+            let results = LockedPorts()
+            DispatchQueue.concurrentPerform(iterations: servers) { _ in
+                results.append(SocktainerDNSServer().start(preferredPort: preferredPort, maxAttempts: servers))
+            }
+            let bound = results.ports.compactMap { $0 }
+            #expect(bound.count == servers, "round \(round): a start() call found no port")
+            #expect(Set(bound).count == bound.count, "round \(round): start() handed out a port twice: \(bound.sorted())")
+        }
+    }
+
+    private final class LockedPorts: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ports: [Int?] = []
+        var ports: [Int?] { lock.withLock { _ports } }
+        func append(_ port: Int?) { lock.withLock { _ports.append(port) } }
+    }
+
     // MARK: - Multiple entries
 
     @Test("Multiple hostnames can coexist independently")
