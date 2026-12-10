@@ -157,4 +157,30 @@ struct ImageIDResolverTests {
         #expect(!ImageIDResolver.repositoryMatches("docker.io/team/app", "registry.example.com/team/app:latest"))
         #expect(ImageIDResolver.repositoryMatches("docker.io/team/app", "team/app:latest"))
     }
+
+    // MARK: - canonical key preference
+
+    static let config = ContainerSystemConfig()
+
+    @Test("the canonical key beats the annotated short key")
+    func canonicalKeyPreferred() {
+        let stored = ["docker-mongodb:latest", "docker.io/library/docker-mongodb:latest"]
+        for input in ["docker-mongodb", "docker-mongodb:latest", "docker.io/library/docker-mongodb:latest"] {
+            #expect(
+                ImageIDResolver.preferredReference(for: input, in: stored, containerSystemConfig: Self.config)
+                    == "docker.io/library/docker-mongodb:latest")
+        }
+    }
+
+    @Test("a lone short key falls back to Apple's lookup")
+    func loneShortKeyFallsBack() {
+        #expect(ImageIDResolver.preferredReference(for: "docker-mongodb:latest", in: ["docker-mongodb:latest"], containerSystemConfig: Self.config) == nil)
+    }
+
+    @Test("an image ID is never taken for a reference")
+    func idNotPreferred() {
+        let stored = ["docker.io/library/app:latest"]
+        #expect(ImageIDResolver.preferredReference(for: "sha256:\(Self.hex)", in: stored, containerSystemConfig: Self.config) == nil)
+        #expect(ImageIDResolver.preferredReference(for: "bdf57e528e45", in: stored, containerSystemConfig: Self.config) == nil)
+    }
 }

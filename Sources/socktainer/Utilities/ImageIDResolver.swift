@@ -129,12 +129,35 @@ enum ImageIDResolver {
         try await resolve(refOrId, containerSystemConfig: containerSystemConfig).image
     }
 
+    /// The stored key `refOrId` should resolve to when the store holds its canonical spelling, or nil.
+    /// Checked before `ClientImage.get`, which prefers an image whose Apple name annotation equals the
+    /// short spelling, so an old `foo:latest` key would otherwise shadow a newer `docker.io/library/foo:latest`.
+    static func preferredReference(
+        for refOrId: String, in stored: [String], containerSystemConfig: ContainerSystemConfig
+    ) -> String? {
+        guard let want = try? ImageReferenceCanonicalizer.canonical(refOrId, containerSystemConfig: containerSystemConfig) else {
+            return nil
+        }
+        return stored.contains(want) ? want : nil
+    }
+
+    /// Exact canonical key first, then Apple's own lookup, so a lone legacy short key still resolves.
+    static func lookupReference(_ refOrId: String, containerSystemConfig: ContainerSystemConfig) async throws -> ClientImage {
+        let images = try await ClientImage.list()
+        if let want = preferredReference(for: refOrId, in: images.map(\.reference), containerSystemConfig: containerSystemConfig),
+            let image = images.first(where: { $0.reference == want })
+        {
+            return image
+        }
+        return try await ClientImage.get(reference: refOrId, containerSystemConfig: containerSystemConfig)
+    }
+
     /// Tries `refOrId` as a reference first, then as an image ID matched against every
     /// image's index digest and per-platform config digests. Rethrows the reference
     /// lookup error when no single image matches.
     static func resolve(_ refOrId: String, containerSystemConfig: ContainerSystemConfig) async throws -> Resolved {
         do {
-            let image = try await ClientImage.get(reference: refOrId, containerSystemConfig: containerSystemConfig)
+            let image = try await lookupReference(refOrId, containerSystemConfig: containerSystemConfig)
             return Resolved(image: image, platform: nil, byID: false)
         } catch {
             if let parsed = parseDigestReference(refOrId) {

@@ -50,4 +50,17 @@ struct BuildConfigTests {
         #expect(config.pull)
         #expect(config.terminal == nil)
     }
+
+    @Test("a domain-less build tag is stored under its canonical name")
+    func buildTagIsCanonical() throws {
+        let config = ContainerSystemConfig()
+        #expect(
+            try BuildRoute.buildImageName(targetImageName: "docker-mongodb", buildID: "B-1", systemConfig: config)
+                == "docker.io/library/docker-mongodb:latest")
+        #expect(
+            try BuildRoute.buildImageName(targetImageName: "ghcr.io/o/x:2", buildID: "B-1", systemConfig: config) == "ghcr.io/o/x:2")
+        #expect(
+            try BuildRoute.buildImageName(targetImageName: nil, buildID: "B-1", systemConfig: config)
+                == "docker.io/library/socktainer-untagged-build:b-1")
+    }
 }
