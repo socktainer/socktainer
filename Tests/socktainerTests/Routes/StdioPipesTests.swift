@@ -3,10 +3,25 @@ import Testing
 
 @testable import socktainer
 
-// All fd-ownership tests share a single parent suite that is .serialized.
-// Each child suite's tests run sequentially within the parent, preventing the
-// fd-reuse race where a parallel test opens a new pipe and gets the same fd
-// number that a just-closed pipe held (causing fcntl checks to see ≥0).
+/// True once `fd` no longer refers to the open file `witness` (a `dup` of `fd` taken before the close) refers to.
+///
+/// A bare `fcntl(fd, F_GETFD) == -1` check is racy: `.serialized` only orders the tests in this suite, so a test
+/// elsewhere can reuse the fd number the moment it is closed. Holding `witness` keeps the pipe alive, so no other
+/// open file can share its device and inode. The caller closes `witness`.
+private func isClosed(_ fd: Int32, witness: Int32) -> Bool {
+    var current = stat()
+    var original = stat()
+    guard fstat(fd, &current) == 0 else { return true }
+    guard fstat(witness, &original) == 0 else {
+        Issue.record("witness fd \(witness) is not open")
+        return false
+    }
+    return current.st_dev != original.st_dev || current.st_ino != original.st_ino
+}
+
+// All fd-ownership tests share a single parent suite that is .serialized, so tests here don't race each other's
+// pipe allocation. Close checks still go through isClosed(_:witness:), since suites outside this one run in
+// parallel.
 @Suite("Pipe fd ownership", .serialized)
 struct PipeFdOwnershipTests {
 
@@ -64,6 +79,7 @@ struct PipeFdOwnershipTests {
         @Test("closeAll() closes all six fds")
         func closeAllClosesSixFds() {
             var fds: [Int32] = []
+            var witnesses: [Int32] = []
             do {
                 guard let pipes = StdioPipes.make(.all) else {
                     Issue.record("StdioPipes.make() returned nil")
@@ -74,11 +90,13 @@ struct PipeFdOwnershipTests {
                     pipes.stdout!.read.fileDescriptor, pipes.stdout!.write.fileDescriptor,
                     pipes.stderr!.read.fileDescriptor, pipes.stderr!.write.fileDescriptor,
                 ]
+                witnesses = fds.map { Darwin.dup($0) }
                 pipes.closeAll()
                 // pipes released here — closeOnDealloc:false means deinit won't re-close
             }
-            for fd in fds {
-                #expect(Darwin.fcntl(fd, F_GETFD) == -1, "fd \(fd) should be closed after closeAll()")
+            defer { witnesses.forEach { Darwin.close($0) } }
+            for (fd, witness) in zip(fds, witnesses) {
+                #expect(isClosed(fd, witness: witness), "fd \(fd) should be closed after closeAll()")
             }
         }
 
@@ -93,6 +111,7 @@ struct PipeFdOwnershipTests {
             var stdoutWrite: Int32 = -1
             var stderrRead: Int32 = -1
             var stderrWrite: Int32 = -1
+            var witnesses: [Int32] = []
 
             do {
                 guard let pipes = StdioPipes.make(.all) else {
@@ -105,13 +124,15 @@ struct PipeFdOwnershipTests {
                 stdoutWrite = pipes.stdout!.write.fileDescriptor
                 stderrRead = pipes.stderr!.read.fileDescriptor
                 stderrWrite = pipes.stderr!.write.fileDescriptor
+                witnesses = [stdinWrite, stdoutRead, stderrRead].map { Darwin.dup($0) }
                 pipes.closeAfterHandoff()
             }
+            defer { witnesses.forEach { Darwin.close($0) } }
 
             // Caller-owned ends are closed
-            #expect(Darwin.fcntl(stdinWrite, F_GETFD) == -1, "stdin.write (caller-owned) must be closed")
-            #expect(Darwin.fcntl(stdoutRead, F_GETFD) == -1, "stdout.read (caller-owned) must be closed")
-            #expect(Darwin.fcntl(stderrRead, F_GETFD) == -1, "stderr.read (caller-owned) must be closed")
+            #expect(isClosed(stdinWrite, witness: witnesses[0]), "stdin.write (caller-owned) must be closed")
+            #expect(isClosed(stdoutRead, witness: witnesses[1]), "stdout.read (caller-owned) must be closed")
+            #expect(isClosed(stderrRead, witness: witnesses[2]), "stderr.read (caller-owned) must be closed")
 
             // Apple-owned ends remain open (closeAfterHandoff must not touch them)
             #expect(Darwin.fcntl(stdinRead, F_GETFD) >= 0, "stdin.read (Apple-owned) must stay open")
@@ -130,6 +151,8 @@ struct PipeFdOwnershipTests {
         // the guard-else block closes them when the second allocation fails.
         var capturedRead: Int32 = -1
         var capturedWrite: Int32 = -1
+        var readWitness: Int32 = -1
+        var writeWitness: Int32 = -1
         var callCount = 0
 
         let result = StdioPipes.make([.stdin, .stdout]) { () -> ProcessPipe? in
@@ -138,6 +161,8 @@ struct PipeFdOwnershipTests {
             if callCount == 1 {
                 capturedRead = pipe.read.fileDescriptor
                 capturedWrite = pipe.write.fileDescriptor
+                readWitness = Darwin.dup(capturedRead)
+                writeWitness = Darwin.dup(capturedWrite)
                 return pipe  // first allocation succeeds
             }
             // Simulate EMFILE on the second allocation; close the real pipe we made.
@@ -145,12 +170,16 @@ struct PipeFdOwnershipTests {
             try? pipe.write.close()
             return nil
         }
+        defer {
+            Darwin.close(readWitness)
+            Darwin.close(writeWitness)
+        }
 
         #expect(result == nil, "make() must return nil when any required pipe fails")
         #expect(callCount == 2, "factory called twice: once for stdin (ok), once for stdout (fail)")
         // The guard-else block must have closed the first pipe's fds.
-        #expect(Darwin.fcntl(capturedRead, F_GETFD) == -1, "first pipe read fd must be closed by guard-else")
-        #expect(Darwin.fcntl(capturedWrite, F_GETFD) == -1, "first pipe write fd must be closed by guard-else")
+        #expect(isClosed(capturedRead, witness: readWitness), "first pipe read fd must be closed by guard-else")
+        #expect(isClosed(capturedWrite, witness: writeWitness), "first pipe write fd must be closed by guard-else")
     }
 
     // MARK: - collectOutput
@@ -294,7 +323,6 @@ struct PipeFdOwnershipTests {
             let byte: [UInt8] = [0x42]
             _ = Darwin.write(writeFd, byte, 1)
             Darwin.close(writeFd)
-            #expect(Darwin.fcntl(writeFd, F_GETFD) == -1, "write fd should be closed")
 
             let readHandle = FileHandle(fileDescriptor: readFd, closeOnDealloc: false)
             let data = try readHandle.readToEnd()
