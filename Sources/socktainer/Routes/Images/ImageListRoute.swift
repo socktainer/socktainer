@@ -1,5 +1,4 @@
 import ContainerAPIClient
-import ContainerPersistence
 import ContainerResource
 import ContainerizationOCI
 import Vapor
@@ -12,10 +11,9 @@ struct RESTImageListQuery: Vapor.Content {
 
 struct ImageListRoute: RouteCollection {
     let client: ClientImageProtocol
-    let systemConfig: ContainerSystemConfig
 
     func boot(routes: RoutesBuilder) throws {
-        try routes.registerVersionedRoute(.GET, pattern: "/images/json", use: ImageListRoute.handler(client: client, systemConfig: systemConfig))
+        try routes.registerVersionedRoute(.GET, pattern: "/images/json", use: ImageListRoute.handler(client: client))
     }
 }
 
@@ -62,7 +60,7 @@ extension ImageListRoute {
         )
     }
 
-    static func handler(client: ClientImageProtocol, systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> [RESTImageSummary] {
+    static func handler(client: ClientImageProtocol) -> @Sendable (Request) async throws -> [RESTImageSummary] {
         { req in
             let query = try req.query.decode(RESTImageListQuery.self)
             // moby validates the filters before doing any listing work. Key/shape
@@ -83,12 +81,7 @@ extension ImageListRoute {
             var imagesSummaries: [RESTImageSummary] = []
             var configLabelsByDigest: [String: [[String: String]]] = [:]
 
-            let canonicalDigests = Dictionary(images.map { ($0.reference, $0.digest) }, uniquingKeysWith: { first, _ in first })
             for image in images {
-                let view = ImageListFilter.legacyShadowRule(
-                    reference: image.reference, digest: image.digest, canonicalDigests: canonicalDigests,
-                    canonical: { try? ImageReferenceCanonicalizer.canonical($0, containerSystemConfig: systemConfig) })
-                if view == .hide { continue }
                 let imageIndex = try await image.index()
                 let manifests = imageIndex.manifests
                 var manifestSummaries: [ImageManifestSummary] = []
@@ -174,7 +167,7 @@ extension ImageListRoute {
                     }
                 }
 
-                let repoTags = view == .untagged ? [] : ImageListFilter.repoTags(for: image.reference)
+                let repoTags = ImageListFilter.repoTags(for: image.reference)
                 let repoDigests = includeDigests && !repoTags.isEmpty && image.reference.contains("@sha256:") ? [image.reference] : []
                 let containersUsingImage = containers.filter { $0.configuration.image.reference == image.reference }
                 let summary = RESTImageSummary(
