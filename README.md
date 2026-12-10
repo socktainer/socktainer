@@ -97,6 +97,28 @@ socktainer --no-auto-start
 
 </details>
 
+<details>
+<summary>Check Apple Container compatibility without starting socktainer</summary>
+
+`--check-compatibility-only` pings Apple Container's service, prints the
+version socktainer requires and the version the service reports, and exits. It
+does not bind the socket, run socktainer's auto-start of Apple Container's
+service (`container system start`) or touch Docker contexts, so it is safe to
+run next to a socktainer that is already serving. (If Apple Container's service
+is registered with launchd but not running, the ping itself may still let
+launchd start it on demand.)
+
+```bash
+socktainer --check-compatibility-only
+```
+
+Exit status: `0` compatible, `1` version mismatch, `69` the service is
+unreachable or its version can't be detected. (The `--check-compatibility` /
+`--no-check-compatibility` pair only controls the check socktainer runs at
+startup before serving.)
+
+</details>
+
 ### Using Docker CLI 🐳
 
 Socktainer automatically registers a `socktainer` Docker context on startup.

@@ -4,59 +4,18 @@ import ContainerResource
 import Foundation
 import Vapor
 
-// CLI options
-struct CLIOptions: ParsableArguments {
-    @ArgumentParser.Flag(name: .long, help: "Show version")
-    var version: Bool = false
-
-    @ArgumentParser.Flag(name: .long, inversion: .prefixedNo, help: "Check Apple Container compatibility and exit")
-    var checkCompatibility: Bool = true
-
-    @ArgumentParser.Flag(name: .long, inversion: .prefixedNo, help: "Start Apple Container's service automatically if it isn't already running")
-    var autoStart: Bool = true
-
-    @ArgumentParser.Flag(name: .long, inversion: .prefixedNo, help: "Create or update the 'socktainer' Docker context on startup")
-    var dockerContext: Bool = true
-
-    @ArgumentParser.Option(
-        name: .long,
-        help:
-            "Sync mode for named volumes: nosync (default, ~1.5x faster for write-heavy workloads), fsync (honors guest fsyncs for durability), full (fully synchronous writes). Override per-volume with: docker volume create -o sync=fsync <name>"
-    )
-    var volumeSync: String = "nosync"
-
-    @ArgumentParser.Option(
-        name: .long,
-        help: ArgumentHelp(
-            "Upstream DNS server for non-container names, as an IPv4 address with optional port (<ipv4[:port]>, port defaults to 53), or 'auto' to follow the host's DNS resolvers as they change. Overrides SOCKTAINER_DNS_UPSTREAM. Default: the 'default' network's vmnet gateway.",
-            valueName: "ipv4[:port]|auto")
-    )
-    var dnsUpstream: String?
-
-    mutating func validate() throws {
-        if let dnsUpstream, !DNSUpstream.isAuto(dnsUpstream) {
-            do {
-                _ = try DNSUpstream.parse(dnsUpstream)
-            } catch {
-                throw ArgumentParser.ValidationError("Invalid --dns-upstream: \(error)")
-            }
-        }
-    }
-
-    @ArgumentParser.Option(
-        name: .long,
-        help:
-            "DNS resolution mode: socktainer-dns (default) or apple-dns (resolve via apple/container's built-in DNS). Also settable via SOCKTAINER_DNS_MODE."
-    )
-    var dnsMode: String?
-}
-
 // Parse CLI before starting the app
 let options = CLIOptions.parseOrExit()
 
 if options.version {
     print("socktainer: \(getBuildVersion()) (git commit: \(getBuildGitCommit()))")
     exit(0)
+}
+
+// Standalone check: report and exit before anything that binds the socket,
+// auto-starts Apple Container's service or touches Docker contexts.
+if options.checkCompatibilityOnly {
+    exit(await AppleContainerVersionCheck.runCompatibilityCheckOnly())
 }
 
 let dnsMode: DNSMode
