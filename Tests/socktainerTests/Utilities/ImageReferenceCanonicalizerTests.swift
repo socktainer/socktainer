@@ -1,4 +1,6 @@
 import ContainerPersistence
+import ContainerResource
+import ContainerizationOCI
 import Foundation
 import Logging
 import Testing
@@ -75,17 +77,21 @@ struct ImageReferenceCanonicalizerTests {
             ])
     }
 
-    @Test("an alias sharing its digest with another key is only deleted")
-    func sharedDigestOnlyDeleted() async {
+    @Test("an alias sharing its digest with another key is still retagged first, so a concurrent move cannot orphan it")
+    func sharedDigestStillPreserved() async {
         let store = FakeStore([
             StoredImageReference(reference: "docker-mongodb:latest", digest: Self.digestA),
             StoredImageReference(reference: "docker.io/library/docker-mongodb:latest", digest: Self.digestA),
         ])
         await Self.supersede("docker.io/library/docker-mongodb:latest", in: store)
-        #expect(store.calls == [.delete("docker-mongodb:latest")])
+        #expect(
+            store.calls == [
+                .tag("docker-mongodb:latest", "untagged@\(Self.digestA)"),
+                .delete("docker-mongodb:latest"),
+            ])
     }
 
-    @Test("two aliases of one digest leave exactly one dangling key")
+    @Test("every alias is retagged before it is deleted")
     func twoAliasesOneDigest() async {
         let store = FakeStore([
             StoredImageReference(reference: "docker-mongodb:latest", digest: Self.digestA),
@@ -95,10 +101,35 @@ struct ImageReferenceCanonicalizerTests {
         await Self.supersede("docker.io/library/docker-mongodb:latest", in: store)
         #expect(
             store.calls == [
+                .tag("docker-mongodb:latest", "untagged@\(Self.digestA)"),
                 .delete("docker-mongodb:latest"),
                 .tag("docker-mongodb", "untagged@\(Self.digestA)"),
                 .delete("docker-mongodb"),
             ])
+    }
+
+    @Test("the image list hides an untagged key only while its digest is still tagged")
+    func hidesRedundantUntagged() {
+        let keys = [
+            StoredImageReference(reference: "untagged@\(Self.digestA)", digest: Self.digestA),
+            StoredImageReference(reference: "docker.io/library/docker-mongodb:latest", digest: Self.digestA),
+            StoredImageReference(reference: "untagged@\(Self.digestB)", digest: Self.digestB),
+        ]
+        let shown = ImageListFilter.hidingRedundantUntagged(keys, reference: \.reference, digest: \.digest)
+        #expect(shown.map(\.reference) == ["docker.io/library/docker-mongodb:latest", "untagged@\(Self.digestB)"])
+    }
+
+    @Test("a container recreated after its image key moved is rebound to a key with the same digest")
+    func recreateRebindsToSameDigest() throws {
+        let descriptor = Descriptor(mediaType: "application/vnd.oci.image.index.v1+json", digest: Self.digestA, size: 1)
+        let image = ImageDescription(reference: "docker-mongodb:latest", descriptor: descriptor)
+        let stored = [
+            StoredImageReference(reference: "docker.io/library/docker-mongodb:latest", digest: Self.digestB),
+            StoredImageReference(reference: "untagged@\(Self.digestA)", digest: Self.digestA),
+        ]
+        #expect(ClientContainerService.imageKeyForRecreate(image, stored: stored).reference == "untagged@\(Self.digestA)")
+        let present = stored + [StoredImageReference(reference: "docker-mongodb:latest", digest: Self.digestA)]
+        #expect(ClientContainerService.imageKeyForRecreate(image, stored: present).reference == "docker-mongodb:latest")
     }
 
     @Test("nothing to supersede for an ID form or a store without aliases")

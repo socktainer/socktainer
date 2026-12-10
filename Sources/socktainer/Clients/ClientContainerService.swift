@@ -398,6 +398,9 @@ struct ClientContainerService: ClientContainerProtocol {
         let additions = staged.filter { !existing.contains($0.destination) }
         guard !additions.isEmpty else { return }
         configuration.mounts.append(contentsOf: additions)
+        configuration.image = Self.imageKeyForRecreate(
+            configuration.image,
+            stored: try await ClientImage.list().map { StoredImageReference(reference: $0.reference, digest: $0.digest) })
         let rebuilt = configuration
 
         let kernel = try await ClientKernel.getDefaultKernel(for: .current)
@@ -413,6 +416,17 @@ struct ClientContainerService: ClientContainerProtocol {
             // a client told only that start failed would look everywhere else.
             throw ClientContainerError.notFound(id: container.id)
         }
+    }
+
+    /// The image description to recreate a container with. Recreating needs the exact image key the
+    /// description names, and a tag move (`ImageReferenceCanonicalizer.supersede`) may have removed that
+    /// key since the container was created. Then rebind to a key that still holds the same digest (the
+    /// `untagged@<digest>` key the move left, or another tag), never to whatever the moved tag names now.
+    static func imageKeyForRecreate(_ image: ImageDescription, stored: [StoredImageReference]) -> ImageDescription {
+        guard !stored.contains(where: { $0.reference == image.reference }),
+            let survivor = stored.first(where: { $0.digest == image.descriptor.digest })
+        else { return image }
+        return ImageDescription(reference: survivor.reference, descriptor: image.descriptor)
     }
 
     private func startInternal(container: ContainerSnapshot) async throws {

@@ -18,6 +18,14 @@ enum ImageListFilter {
         reference.isEmpty || reference.hasPrefix("untagged@") ? [] : [reference]
     }
 
+    /// Drops `untagged@<digest>` keys whose digest another key still names: moby lists an image once,
+    /// and an image that still has a tag is not dangling. Such a key is left behind when a tag move
+    /// preserves the old image (`ImageReferenceCanonicalizer.supersede`) for a digest that is also tagged.
+    static func hidingRedundantUntagged<T>(_ items: [T], reference: (T) -> String, digest: (T) -> String) -> [T] {
+        let tagged = Set(items.filter { !reference($0).hasPrefix("untagged@") }.map(digest))
+        return items.filter { !reference($0).hasPrefix("untagged@") || !tagged.contains(digest($0)) }
+    }
+
     /// moby matches `reference=<pattern>` with `reference.FamiliarMatch`, which
     /// runs `path.Match(pattern, x)` for exactly two forms of each repo tag: the
     /// familiar string (`alpine:latest`) and the familiar name with no tag or
