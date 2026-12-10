@@ -10,6 +10,7 @@ actor ExecManager {
     static let shared = ExecManager()
 
     struct ExecConfig {
+        /// The container's native ID, resolved at create time whatever reference the client used.
         let containerId: String
         let cmd: [String]
         let attachStdin: Bool
@@ -20,6 +21,9 @@ actor ExecManager {
         let env: [String]
         let user: String?
         let workingDir: String?
+        /// The Docker ID of the container instance, which changes when a new container reuses the name, so a removed
+        /// container's cleanup can't reach its replacement's execs.
+        var containerHexId: String? = nil
     }
 
     private var storage: [String: ExecConfig] = [:]
@@ -42,6 +46,14 @@ actor ExecManager {
         startedIds.remove(id)
     }
 
+    // Drops every exec belonging to a removed container instance. waitForExitCode polls and holds no continuations,
+    // so a concurrent waiter just times out and returns nil.
+    func removeAll(forContainerHexId hexId: String) {
+        for (id, config) in storage where config.containerHexId == hexId {
+            remove(id: id)
+        }
+    }
+
     // Marks an exec as started. Returns false if it doesn't exist or was already
     // started — Docker rejects starting an exec instance more than once.
     func markStarted(id: String) -> Bool {
@@ -58,7 +70,9 @@ actor ExecManager {
 
     // The Docker client calls `GET /exec/{id}/json` after the start stream
     // closes to read the exit code, so the exec entry must outlive the stream.
+    // A purged exec's observer can still report its exit; dropping that write keeps it from re-creating state.
     func setExitCode(id: String, code: Int32) {
+        guard storage[id] != nil else { return }
         exitCodes[id] = code
     }
 
@@ -223,7 +237,7 @@ struct ExecRoute: RouteCollection {
             }
 
             let config = ExecManager.ExecConfig(
-                containerId: containerId,
+                containerId: container.id,
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,
@@ -232,7 +246,8 @@ struct ExecRoute: RouteCollection {
                 detach: false,
                 env: body.Env ?? [],
                 user: body.User,
-                workingDir: body.WorkingDir
+                workingDir: body.WorkingDir,
+                containerHexId: DockerContainerID.hexId(for: container)
             )
 
             let id = await ExecManager.shared.create(config: config)
