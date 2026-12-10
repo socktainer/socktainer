@@ -38,6 +38,7 @@ struct DockerNetworkFilterUtility {
                 logger.debug("Decoded filters: \(parsedFilters)")
             } else {
                 logger.warning("Failed to decode filters")
+                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
             }
         } else if defaultDangling {
             parsedFilters["dangling"] = ["true"]
@@ -79,6 +80,7 @@ struct DockerContainerFilterUtility {
                 logger.debug("Decoded container prune filters: \(parsedFilters)")
             } else {
                 logger.warning("Failed to decode container prune filters")
+                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
             }
         }
         return parsedFilters
@@ -169,6 +171,7 @@ struct DockerVolumeFilterUtility {
                 logger.debug("Decoded filters: \(parsedFilters)")
             } else {
                 logger.warning("Failed to decode filters")
+                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
             }
         }
         return parsedFilters
@@ -202,6 +205,7 @@ struct DockerVolumeFilterUtility {
                 logger.debug("Decoded filters: \(parsedFilters)")
             } else {
                 logger.warning("Failed to decode filters")
+                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
             }
         }
         return parsedFilters
@@ -352,6 +356,7 @@ struct DockerBuildFilterUtility {
                 logger.info("Parsed build prune filters: \(parsedFilters)")
             } else {
                 logger.warning("Failed to decode build prune filters")
+                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
             }
         }
 
