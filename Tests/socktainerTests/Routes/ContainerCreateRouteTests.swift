@@ -437,6 +437,37 @@ struct ResolveUserTests {
     }
 }
 
+@Suite("ContainerCreateRoute.resolveGroupAdd")
+struct ResolveGroupAddTests {
+
+    @Test("Numeric GroupAdd entries become supplementary groups, in order")
+    func numericEntriesBecomeSupplementaryGroups() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "33"])
+        #expect(result.gids == [0, 33])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("A missing or empty GroupAdd adds no groups")
+    func missingGroupAddAddsNothing() {
+        #expect(ContainerCreateRoute.resolveGroupAdd(nil).gids.isEmpty)
+        #expect(ContainerCreateRoute.resolveGroupAdd([]).gids.isEmpty)
+    }
+
+    @Test("Duplicate and blank entries are dropped")
+    func duplicatesAndBlanksAreDropped() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", " 0 ", "", "20"])
+        #expect(result.gids == [0, 20])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("Group names and out-of-range values are reported as unresolved, not added")
+    func namesAreReportedAsUnresolved() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "www-data", "-1", "4294967296"])
+        #expect(result.gids == [0])
+        #expect(result.unresolved == ["www-data", "-1", "4294967296"])
+    }
+}
+
 @Suite("ContainerCreateRoute — ShmSize validation")
 struct ShmSizeValidationTests {
 
