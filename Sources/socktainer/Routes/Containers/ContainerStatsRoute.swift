@@ -85,7 +85,14 @@ extension ContainerStatsRoute {
                                     var buf = sharedAllocator.buffer(capacity: data.count + 1)
                                     buf.writeBytes(data)
                                     buf.writeString("\n")
-                                    _ = writer.write(.buffer(buf))
+                                    // Await the write so a client disconnect (the write future fails once the
+                                    // channel is closed) ends this task instead of sampling until the container
+                                    // stops.
+                                    do {
+                                        try await writer.write(.buffer(buf)).get()
+                                    } catch {
+                                        break
+                                    }
                                 }
                                 prevSample = currSample
                                 prevRead = currRead
