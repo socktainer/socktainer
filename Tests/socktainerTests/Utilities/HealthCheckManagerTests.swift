@@ -158,6 +158,38 @@ struct HealthCheckManagerTests {
         await mgr.stop(containerId: "c1")
     }
 
+    @Test("Retries of 0 falls back to the default of 3")
+    func zeroRetriesUsesDefault() async throws {
+        // Each probe takes long enough that polling observes the first unhealthy status before another probe lands.
+        let mgr = HealthCheckManager(
+            probe: { _, _, _ in
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                return 1
+            },
+            intervalFloorNs: 1_000_000
+        )
+        let cfg = HealthcheckConfig(
+            Test: ["CMD", "false"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 0, StartPeriod: nil)
+        await mgr.start(containerId: "c1", config: cfg)
+        // Status and FailingStreak are written together, so every snapshot pairs them consistently. A missed poll
+        // only skips snapshots; it can never show unhealthy below the threshold.
+        var first: ContainerHealth?
+        var earlyUnhealthy: [Int] = []
+        for _ in 0..<600 {
+            if let h = await mgr.currentHealth(for: "c1"), h.Status == "unhealthy" {
+                if h.FailingStreak < 3 { earlyUnhealthy.append(h.FailingStreak) }
+                if h.FailingStreak >= 3 {
+                    first = h
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        #expect(earlyUnhealthy.isEmpty, "unhealthy after only \(earlyUnhealthy) failures")
+        #expect(first?.Status == "unhealthy")
+        await mgr.stop(containerId: "c1")
+    }
+
     @Test("StartInterval probes during StartPeriod instead of waiting it out")
     func startIntervalProbesDuringStartPeriod() async throws {
         let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000)
