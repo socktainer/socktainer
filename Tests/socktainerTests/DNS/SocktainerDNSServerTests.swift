@@ -172,11 +172,13 @@ struct SocktainerDNSServerTests {
     }
 
     // Regression: with probe-then-bind, concurrent start() calls on one range could each probe the same free port and
-    // both return it; only one server then listened.
+    // both return it; only one server then listened. SocktainerDNSServer has no stop, so every server started here
+    // keeps its socket and thread until the test process exits; five rounds keep that to 40, and still failed the old
+    // code on every run.
     @Test("Concurrent start() calls on one port range get distinct ports")
     func concurrentStartsGetDistinctPorts() {
         let servers = 8
-        for round in 0..<20 {
+        for round in 0..<5 {
             let preferredPort = 29000 + round * servers
             let results = LockedPorts()
             DispatchQueue.concurrentPerform(iterations: servers) { _ in
