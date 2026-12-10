@@ -74,7 +74,7 @@ extension ImageListRoute {
             guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
                 throw Abort(.internalServerError, reason: "Apple Container application support URL is not configured")
             }
-            let images = try await client.list()
+            let images = ImageListFilter.hidingRedundantUntagged(try await client.list(), reference: \.reference, digest: \.digest)
             let containers = try await ContainerClient().list()
             let includeManifests = query.manifests ?? false
             let includeDigests = query.digests ?? false

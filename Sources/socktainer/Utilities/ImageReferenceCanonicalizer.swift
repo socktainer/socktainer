@@ -79,10 +79,13 @@ enum ImageReferenceCanonicalizer {
         }
     }
 
-    /// Removes every other key that canonicalises to `canonical`, as Docker moves a tag. An alias whose
-    /// digest no other key holds is first retagged `untagged@<digest>`, so the old image stays listed as a
-    /// dangling `<none>` image and its layers stay referenced (an orphan-blob cleanup would otherwise
-    /// reclaim layers a container may still use). Blobs are never garbage-collected here.
+    /// Removes every other key that canonicalises to `canonical`, as Docker moves a tag. Each alias is first
+    /// retagged `untagged@<digest>`, so its image keeps a key and stays listed as a dangling `<none>` image
+    /// with its layers referenced. This is done unconditionally rather than only when no other key holds the
+    /// digest: that check would read a key list another write can change before the delete, and a concurrent
+    /// tag move could then leave the image with no key at all. A redundant `untagged@` key for a digest that
+    /// is still tagged is hidden from `GET /images/json` (`ImageListFilter.hidingRedundantUntagged`).
+    /// Blobs are never garbage-collected here.
     ///
     /// There is no startup migration: duplicates already in a store are tolerated by `ImageIDResolver`,
     /// which prefers the canonical key, and are cleaned up the next time that reference is written.
@@ -95,14 +98,8 @@ enum ImageReferenceCanonicalizer {
             return
         }
         do {
-            var remaining = try await store.references()
-            for alias in aliases(of: canonical, in: remaining, containerSystemConfig: containerSystemConfig) {
-                remaining.removeAll { $0.reference == alias.reference }
-                if !remaining.contains(where: { $0.digest == alias.digest }) {
-                    let dangling = "untagged@\(alias.digest)"
-                    try await store.tag(alias.reference, as: dangling)
-                    remaining.append(StoredImageReference(reference: dangling, digest: alias.digest))
-                }
+            for alias in aliases(of: canonical, in: try await store.references(), containerSystemConfig: containerSystemConfig) {
+                try await store.tag(alias.reference, as: "untagged@\(alias.digest)")
                 try await store.delete(reference: alias.reference)
                 logger.info("Superseded image reference \(alias.reference) by \(canonical)")
             }
