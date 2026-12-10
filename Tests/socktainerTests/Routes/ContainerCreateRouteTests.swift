@@ -553,6 +553,97 @@ struct PrivilegedCapAddTests {
     }
 }
 
+/// `HostConfig.Ulimits` used to be decoded and never consulted, so `docker run --ulimit` and Compose `ulimits:`
+/// were silently dropped and the container ran with the guest's inherited limits.
+@Suite("ContainerCreateRoute.requestedRlimits")
+struct RequestedRlimitsTests {
+
+    private func decodeHostConfig(_ json: String) -> HostConfig {
+        try! JSONDecoder().decode(HostConfig.self, from: Data(json.utf8))
+    }
+
+    @Test("A Docker ulimit becomes the matching RLIMIT_* with its soft and hard values")
+    func mapsNameAndValues() throws {
+        let hostConfig = decodeHostConfig(#"{"Ulimits":[{"Name":"nofile","Soft":1024,"Hard":64000}]}"#)
+        let rlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig)
+        #expect(rlimits.map(\.limit) == ["RLIMIT_NOFILE"])
+        #expect(rlimits.map(\.soft) == [1024])
+        #expect(rlimits.map(\.hard) == [64000])
+    }
+
+    @Test("Docker's -1 means unlimited")
+    func minusOneIsUnlimited() throws {
+        let hostConfig = decodeHostConfig(#"{"Ulimits":[{"Name":"memlock","Soft":-1,"Hard":-1}]}"#)
+        let rlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig)
+        #expect(rlimits.map(\.limit) == ["RLIMIT_MEMLOCK"])
+        #expect(rlimits.map(\.soft) == [UInt64.max])
+        #expect(rlimits.map(\.hard) == [UInt64.max])
+    }
+
+    @Test("Every requested ulimit is kept, in request order")
+    func keepsEveryUlimit() throws {
+        let hostConfig = decodeHostConfig(
+            #"{"Ulimits":[{"Name":"nofile","Soft":64000,"Hard":64000},{"Name":"nproc","Soft":512,"Hard":1024}]}"#)
+        let rlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig)
+        #expect(rlimits.map(\.limit) == ["RLIMIT_NOFILE", "RLIMIT_NPROC"])
+    }
+
+    @Test("No HostConfig, or one without Ulimits, yields no rlimits")
+    func absentUlimitsYieldEmpty() throws {
+        #expect(try ContainerCreateRoute.requestedRlimits(hostConfig: nil).isEmpty)
+        #expect(try ContainerCreateRoute.requestedRlimits(hostConfig: decodeHostConfig("{}")).isEmpty)
+    }
+
+    @Test("An unknown ulimit name is rejected")
+    func unknownNameThrows() {
+        let hostConfig = decodeHostConfig(#"{"Ulimits":[{"Name":"notalimit","Soft":1,"Hard":1}]}"#)
+        #expect(throws: (any Error).self) { try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig) }
+    }
+
+    @Test("A soft limit above the hard limit is rejected")
+    func softAboveHardThrows() {
+        let hostConfig = decodeHostConfig(#"{"Ulimits":[{"Name":"nofile","Soft":2048,"Hard":1024}]}"#)
+        #expect(throws: (any Error).self) { try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig) }
+    }
+
+    @Test("The same ulimit given twice is rejected")
+    func duplicateNameThrows() {
+        let hostConfig = decodeHostConfig(
+            #"{"Ulimits":[{"Name":"nofile","Soft":1024,"Hard":1024},{"Name":"nofile","Soft":2048,"Hard":2048}]}"#)
+        #expect(throws: (any Error).self) { try ContainerCreateRoute.requestedRlimits(hostConfig: hostConfig) }
+    }
+
+    @Test("An invalid ulimit is rejected with 400 before any image work")
+    func invalidUlimitReturns400() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?name=bad-ulimit",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(
+                    string: #"{"Image":"whatever:latest","HostConfig":{"Ulimits":[{"Name":"nofile","Soft":2048,"Hard":1024}]}}"#)
+            ) { res async in
+                #expect(res.status == .badRequest)
+            }
+        }
+    }
+
+    @Test("A valid ulimit passes validation, failing later only at the image check")
+    func validUlimitReachesImageStage() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?name=good-ulimit",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(
+                    string:
+                        #"{"Image":"socktainer-nonexistent-test-image:missing","HostConfig":{"Ulimits":[{"Name":"nofile","Soft":64000,"Hard":64000}]}}"#
+                )
+            ) { res async in
+                expectReachedImageStage(res)
+            }
+        }
+    }
+}
+
 @Suite("ContainerCreateRoute.vCpus")
 struct VCpusConversionTests {
 
