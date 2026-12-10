@@ -158,6 +158,44 @@ struct HealthCheckManagerTests {
         await mgr.stop(containerId: "c1")
     }
 
+    /// Records the health seen at the start of each probe, which is the state after every earlier probe's update.
+    private actor ProbeObserver {
+        var manager: HealthCheckManager?
+        private(set) var seen: [ContainerHealth?] = []
+        func attach(_ mgr: HealthCheckManager) { manager = mgr }
+        func record() async {
+            seen.append(await manager?.currentHealth(for: "c1"))
+        }
+    }
+
+    @Test("Retries of 0 falls back to the default of 3")
+    func zeroRetriesUsesDefault() async throws {
+        let observer = ProbeObserver()
+        let mgr = HealthCheckManager(
+            probe: { _, _, _ in
+                await observer.record()
+                return 1
+            },
+            intervalFloorNs: 1_000_000
+        )
+        await observer.attach(mgr)
+        let cfg = HealthcheckConfig(
+            Test: ["CMD", "false"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 0, StartPeriod: nil)
+        await mgr.start(containerId: "c1", config: cfg)
+        // Probe N sees the state after N-1 failures; the fourth probe is the first to follow three.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await observer.seen.count < 4, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await mgr.stop(containerId: "c1")
+        let seen = await observer.seen
+        try #require(seen.count >= 4)
+        #expect(seen[1]?.Status != "unhealthy", "unhealthy after 1 failure")
+        #expect(seen[2]?.Status != "unhealthy", "unhealthy after 2 failures")
+        #expect(seen[3]?.Status == "unhealthy")
+        #expect(seen[3]?.FailingStreak == 3)
+    }
+
     @Test("StartInterval probes during StartPeriod instead of waiting it out")
     func startIntervalProbesDuringStartPeriod() async throws {
         let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000)
