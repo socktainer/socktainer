@@ -42,6 +42,9 @@ extension ContainerPruneRoute {
             }
 
             let result = try await client.prune(filters: parsedFilters)
+            for containerID in result.deletedContainers {
+                await ExecManager.shared.removeAll(forContainer: snapshotByID[containerID]?.id ?? containerID)
+            }
             if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
                 // moby fires a `destroy` per removed container before the aggregate prune.
                 for containerID in result.deletedContainers {
