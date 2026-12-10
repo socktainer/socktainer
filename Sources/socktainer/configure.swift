@@ -35,6 +35,9 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
         systemConfig = ContainerSystemConfig()
     }
 
+    app.logger.notice(
+        "\(RosettaSupport.startupMessage(hostArchitecture: Platform.current.architecture, availability: RosettaSupport.hostAvailability))")
+
     // Refuse to start in `apple-dns` mode: the configured DNS domain must be one
     // apple/container has registered in /etc/resolver.
     if app.dnsMode == .appleDNS {
