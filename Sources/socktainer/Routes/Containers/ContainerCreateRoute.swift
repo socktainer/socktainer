@@ -342,6 +342,11 @@ extension ContainerCreateRoute {
             // Containers are always created in detached mode and can be attached to later
             // TODO: Store attach flags (AttachStdin, AttachStdout, AttachStderr) in container metadata
             // for use when container is started via /start endpoint
+            let groupAdd = ContainerCreateRoute.resolveGroupAdd(body.HostConfig?.GroupAdd)
+            if !groupAdd.unresolved.isEmpty {
+                req.logger.warning(
+                    "HostConfig.GroupAdd: group names are not supported, ignoring \(groupAdd.unresolved.joined(separator: ", ")) — use numeric GIDs")
+            }
             let processConfig = ProcessConfiguration(
                 executable: executable,
                 arguments: commandLine.dropFirst().map { String($0) },
@@ -349,6 +354,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                supplementalGroups: groupAdd.gids,
             )
 
             var containerConfiguration = ContainerConfiguration(id: id, image: img.description, process: processConfig)
@@ -1022,6 +1028,26 @@ extension ContainerCreateRoute {
             return .raw(userString: imageUser)
         }
         return .id(uid: 0, gid: 0)
+    }
+
+    /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
+    /// groups, and group names, which would need the image's `/etc/group` to resolve and are
+    /// reported back so the caller can warn instead of silently dropping them. Exec and
+    /// healthcheck processes copy the init process configuration, so they inherit the groups.
+    static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
+        var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
+        var unresolved: [String] = []
+        for entry in groupAdd ?? [] {
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if let gid = UInt32(trimmed) {
+                if seen.insert(gid).inserted { gids.append(gid) }
+            } else {
+                unresolved.append(trimmed)
+            }
+        }
+        return (gids, unresolved)
     }
 
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted
