@@ -1036,12 +1036,13 @@ extension ContainerCreateRoute {
     /// healthcheck processes copy the init process configuration, so they inherit the groups.
     static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
         var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
         var unresolved: [String] = []
         for entry in groupAdd ?? [] {
             let trimmed = entry.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
             if let gid = UInt32(trimmed) {
-                if !gids.contains(gid) { gids.append(gid) }
+                if seen.insert(gid).inserted { gids.append(gid) }
             } else {
                 unresolved.append(trimmed)
             }
