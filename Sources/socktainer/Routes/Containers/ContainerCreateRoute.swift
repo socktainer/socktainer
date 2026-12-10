@@ -123,6 +123,13 @@ extension ContainerCreateRoute {
                 throw Abort(.badRequest, reason: "invalid capability: \(error)")
             }
 
+            let requestedRlimits: [ProcessConfiguration.Rlimit]
+            do {
+                requestedRlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: body.HostConfig)
+            } catch {
+                throw Abort(.badRequest, reason: "invalid ulimit: \(error)")
+            }
+
             if let cpuValidationError = ContainerCreateRoute.validateCpuLimits(hostConfig: body.HostConfig) {
                 throw Abort(.badRequest, reason: cpuValidationError)
             }
@@ -349,6 +356,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                rlimits: requestedRlimits,
             )
 
             var containerConfiguration = ContainerConfiguration(id: id, image: img.description, process: processConfig)
@@ -1148,6 +1156,14 @@ extension ContainerCreateRoute {
             capAdd.append("ALL")
         }
         return capAdd
+    }
+
+    /// Maps Docker's `HostConfig.Ulimits` onto Apple Container rlimits through Apple's own `--ulimit` parser, so
+    /// names, duplicates and soft/hard ordering are validated exactly as `container run --ulimit` validates them.
+    /// Docker sends -1 for "unlimited", which that parser accepts. Execs start from the container's init process
+    /// configuration, so they inherit these limits as they do under Docker.
+    static func requestedRlimits(hostConfig: HostConfig?) throws -> [ProcessConfiguration.Rlimit] {
+        try Parser.rlimits((hostConfig?.Ulimits ?? []).map { "\($0.Name)=\($0.Soft):\($0.Hard)" })
     }
 
     /// Mirrors moby's daemon_unix.go cpu subsystem checks (v28.5.2): NanoCpus and the CFS
