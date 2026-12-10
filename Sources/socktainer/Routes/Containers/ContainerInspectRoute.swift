@@ -84,11 +84,13 @@ extension ContainerInspectRoute {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
 
+            // uniquingKeysWith rather than uniqueKeysWithValues: one container port published on several host ports
+            // (`-p 27017:27017 -p 27018:27017`) repeats the key, and a duplicate would trap and take down the daemon.
             let exposedPorts = Dictionary(
-                uniqueKeysWithValues:
-                    container.configuration.publishedPorts.map {
-                        ("\($0.containerPort)/\($0.proto.rawValue)", EmptyObject())
-                    }
+                container.configuration.publishedPorts.map {
+                    ("\($0.containerPort)/\($0.proto.rawValue)", EmptyObject())
+                },
+                uniquingKeysWith: { first, _ in first }
             )
 
             // Apple Container has no native healthcheck field; we round-trip

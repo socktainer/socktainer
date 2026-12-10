@@ -732,6 +732,17 @@ struct ContainerInspectRoutePortBindingsTests {
         let inspect = try await inspect(makeSnapshot(nativeId: "inspect-no-ports-ctr", ports: []))
         #expect(inspect.HostConfig.PortBindings == nil)
     }
+
+    @Test("One container port published on two host ports reports both bindings instead of crashing")
+    func oneContainerPortOnTwoHostPorts() async throws {
+        let snapshot = makeSnapshot(
+            nativeId: "inspect-port-two-host-ports-ctr",
+            ports: [try publishPort("0.0.0.0", 27017, 27017), try publishPort("0.0.0.0", 27018, 27017)]
+        )
+        let inspect = try await inspect(snapshot)
+        #expect(inspect.Config.ExposedPorts?.keys.sorted() == ["27017/tcp"])
+        #expect(inspect.NetworkSettings.Ports?["27017/tcp"]?.compactMap(\.HostPort).sorted() == ["27017", "27018"])
+    }
 }
 
 @Suite("ContainerInspectRoute — State.ExitCode")
