@@ -599,7 +599,9 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Removes a container the way `delete(id:)` and `prune(filters:)` both must: the
     /// remove intent precedes the native delete, so a daemon that dies mid-delete can't
     /// let the next startup restore an instance the user asked to remove, and a
-    /// successful delete forgets the container's network-connect aliases.
+    /// successful delete forgets the container's network-connect aliases and drops its
+    /// execs. `hexId` must be computed before the native delete, which removes the
+    /// timestamp it's derived from.
     static func removeInstance(
         hexId: String,
         nativeId: String,
@@ -614,6 +616,7 @@ struct ClientContainerService: ClientContainerProtocol {
             },
             operation: {
                 try await deleteNative(nativeId: nativeId, nativeDelete)
+                await ExecManager.shared.removeAll(forContainerHexId: hexId)
             },
             complete: {
                 await store.remove(id: hexId)
