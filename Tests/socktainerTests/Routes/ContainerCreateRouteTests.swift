@@ -401,6 +401,27 @@ struct RequestedPathOverridesTests {
         #expect(paths.masked == ["/proc/kcore"])
         #expect(paths.readonly == ["/proc/sys"])
     }
+
+    @Test("Privileged with no lists clears both, as moby does, so /proc/sys is writable")
+    func privilegedClearsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":true}"#)
+        #expect(paths.masked == [])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged keeps an explicit list, which moby applies after clearing")
+    func privilegedKeepsExplicitLists() throws {
+        let paths = try overrides(#"{"Privileged":true,"MaskedPaths":["/proc/kcore"]}"#)
+        #expect(paths.masked == ["/proc/kcore"])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged false keeps the runtime defaults")
+    func nonPrivilegedKeepsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":false}"#)
+        #expect(paths.masked == nil)
+        #expect(paths.readonly == nil)
+    }
 }
 
 @Suite("ContainerCreateRoute.resolveUser")

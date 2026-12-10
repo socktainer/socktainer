@@ -1133,8 +1133,13 @@ extension ContainerCreateRoute {
     /// `HostConfig.MaskedPaths` and `ReadonlyPaths` for Apple Container, which shares
     /// Docker's contract: nil keeps the runtime defaults, `[]` clears them, a list
     /// replaces them. `--security-opt systempaths=unconfined` sends both as `[]`.
+    ///
+    /// `Privileged` clears both, as moby does (daemon/oci_linux.go at v28.5.2), so a privileged
+    /// container can write `/proc/sys` — Dagger's engine fails to start otherwise, on
+    /// `/proc/sys/net/ipv4/ip_forward`. An explicit list still wins, since moby applies it afterwards.
     static func requestedPathOverrides(hostConfig: HostConfig?) -> (masked: [String]?, readonly: [String]?) {
-        (hostConfig?.MaskedPaths, hostConfig?.ReadonlyPaths)
+        let unset: [String]? = hostConfig?.Privileged == true ? [] : nil
+        return (hostConfig?.MaskedPaths ?? unset, hostConfig?.ReadonlyPaths ?? unset)
     }
 
     /// Docker's `--privileged` has no direct Apple Containerization equivalent; granting
