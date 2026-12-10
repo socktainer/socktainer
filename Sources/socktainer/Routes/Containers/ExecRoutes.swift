@@ -10,6 +10,7 @@ actor ExecManager {
     static let shared = ExecManager()
 
     struct ExecConfig {
+        /// The container's native ID, resolved at create time whatever reference the client used.
         let containerId: String
         let cmd: [String]
         let attachStdin: Bool
@@ -40,6 +41,14 @@ actor ExecManager {
         storage.removeValue(forKey: id)
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
+    }
+
+    // Drops every exec belonging to a removed container. waitForExitCode polls and holds no continuations, so a
+    // concurrent waiter just times out and returns nil.
+    func removeAll(forContainer nativeId: String) {
+        for (id, config) in storage where config.containerId == nativeId {
+            remove(id: id)
+        }
     }
 
     // Marks an exec as started. Returns false if it doesn't exist or was already
@@ -223,7 +232,7 @@ struct ExecRoute: RouteCollection {
             }
 
             let config = ExecManager.ExecConfig(
-                containerId: containerId,
+                containerId: container.id,
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,

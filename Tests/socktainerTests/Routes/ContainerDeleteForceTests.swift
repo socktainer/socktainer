@@ -44,7 +44,7 @@ struct ContainerDeleteForceTests {
         arguments: ["force=1", "force=true"])
     func runningWithForceStopsAndDeletes(forceParam: String) async throws {
         let log = CallLog()
-        let mock = RecordingDeleteMock(snapshot: Self.snapshot(id: "running-ctr", status: .running), log: log)
+        let mock = RecordingDeleteMock(snapshot: Self.snapshot(id: "force-delete-ctr", status: .running), log: log)
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -53,7 +53,7 @@ struct ContainerDeleteForceTests {
             app.storage[EventBroadcasterKey.self] = EventBroadcaster()
             try app.register(collection: ContainerDeleteRoute(client: mock))
 
-            try await app.testing().test(.DELETE, "/v1.51/containers/running-ctr?\(forceParam)") { res async in
+            try await app.testing().test(.DELETE, "/v1.51/containers/force-delete-ctr?\(forceParam)") { res async in
                 #expect(res.status == .noContent)
             }
         }
