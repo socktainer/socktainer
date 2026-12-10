@@ -14,7 +14,7 @@ import VaporTesting
 struct ContainerDeleteExecCleanupTests {
 
     @Test(
-        "Deleting a container purges its execs and leaves other containers' execs",
+        "Deleting a container purges its execs and leaves other containers' and a same-name replacement's execs",
         arguments: ["name", "Docker ID"])
     func deletePurgesExecs(reference form: String) async throws {
         let suffix = UUID().uuidString.lowercased()
@@ -35,13 +35,20 @@ struct ContainerDeleteExecCleanupTests {
             configuration: ContainerConfiguration(id: nativeId, image: img, process: proc),
             status: .stopped, networks: [])
 
-        func makeConfig(_ containerId: String) -> ExecManager.ExecConfig {
+        func makeConfig(_ containerId: String, hexId: String) -> ExecManager.ExecConfig {
             ExecManager.ExecConfig(
                 containerId: containerId, cmd: ["true"], attachStdin: false, attachStdout: true,
-                attachStderr: true, tty: false, detach: false, env: [], user: nil, workingDir: nil)
+                attachStderr: true, tty: false, detach: false, env: [], user: nil, workingDir: nil,
+                containerHexId: hexId)
         }
-        let doomed = await ExecManager.shared.create(config: makeConfig(nativeId))
-        let kept = await ExecManager.shared.create(config: makeConfig(otherId))
+        let doomed = await ExecManager.shared.create(
+            config: makeConfig(nativeId, hexId: DockerContainerID.hexId(for: snapshot)))
+        let kept = await ExecManager.shared.create(
+            config: makeConfig(otherId, hexId: DockerContainerID.hexId(nativeId: otherId, createdAt: nil)))
+        // A new container that reused the name while the delete was still removing volumes.
+        let replacement = await ExecManager.shared.create(
+            config: makeConfig(
+                nativeId, hexId: DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 1))))
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -58,7 +65,12 @@ struct ContainerDeleteExecCleanupTests {
 
         #expect(await ExecManager.shared.get(id: doomed) == nil, "exec must not outlive its container")
         #expect(await ExecManager.shared.get(id: kept) != nil, "other containers' execs must survive")
+        #expect(await ExecManager.shared.get(id: replacement) != nil, "a same-name replacement's execs must survive")
+        // The purged exec's observer may still report its exit after the purge.
+        await ExecManager.shared.setExitCode(id: doomed, code: 0)
+        #expect(await ExecManager.shared.exitCode(id: doomed) == nil, "a late exit code must not re-create state")
         await ExecManager.shared.remove(id: kept)
+        await ExecManager.shared.remove(id: replacement)
     }
 }
 
