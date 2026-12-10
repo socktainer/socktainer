@@ -105,7 +105,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     // /images
     try app.register(collection: ImageDeleteRoute(client: imageClient))
     try app.register(collection: ImageHistoryRoute(systemConfig: systemConfig))
-    try app.register(collection: ImageListRoute(client: imageClient))
+    try app.register(collection: ImageListRoute(client: imageClient, systemConfig: systemConfig))
     try app.register(collection: ImagePruneRoute(client: imageClient))
     try app.register(collection: ImageCreateRoute(client: imageClient))
     try app.register(collection: ImagePushRoute(client: imageClient))

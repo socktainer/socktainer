@@ -201,28 +201,6 @@ struct ClientImageServiceLoadTests {
         #expect(loaded == ["docker.io/library/crafted-short:latest"])
     }
 
-    @Test("loading over a legacy short key leaves one tagged key and the old image dangling")
-    func loadSupersedesShortKey() async throws {
-        let fixture = try ImageTarballFixture()
-        defer { fixture.cleanUp() }
-        let store = try ImageStore(path: fixture.storeDir)
-
-        // A store written by an older socktainer: the image only under the short key.
-        let old = try fixture.writeImage(content: "old\n")
-        try fixture.writeTopIndex(manifests: [fixture.tagged(old, as: "crafted-dup:latest")])
-        _ = try await fixture.load(fixture.makeTarball())
-        _ = try await store.tag(existing: "docker.io/library/crafted-dup:latest", new: "crafted-dup:latest")
-        try await store.delete(reference: "docker.io/library/crafted-dup:latest", performCleanup: false)
-        let oldDigest = try await store.get(reference: "crafted-dup:latest").digest
-
-        let new = try fixture.writeImage(content: "new\n")
-        try fixture.writeTopIndex(manifests: [fixture.tagged(new, as: "crafted-dup:latest")])
-        _ = try await fixture.load(fixture.makeTarball())
-
-        let keys = Set(try await store.list().map(\.reference))
-        #expect(keys == ["docker.io/library/crafted-dup:latest", "untagged@\(oldDigest)"])
-    }
-
     @Test("the canonical name is stamped into the Apple name annotation")
     func stampsCanonicalAnnotation() {
         let config = ContainerSystemConfig()

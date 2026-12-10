@@ -18,14 +18,6 @@ enum ImageListFilter {
         reference.isEmpty || reference.hasPrefix("untagged@") ? [] : [reference]
     }
 
-    /// Drops `untagged@<digest>` keys whose digest another key still names: moby lists an image once,
-    /// and an image that still has a tag is not dangling. Such a key is left behind when a tag move
-    /// preserves the old image (`ImageReferenceCanonicalizer.supersede`) for a digest that is also tagged.
-    static func hidingRedundantUntagged<T>(_ items: [T], reference: (T) -> String, digest: (T) -> String) -> [T] {
-        let tagged = Set(items.filter { !reference($0).hasPrefix("untagged@") }.map(digest))
-        return items.filter { !reference($0).hasPrefix("untagged@") || !tagged.contains(digest($0)) }
-    }
-
     /// moby matches `reference=<pattern>` with `reference.FamiliarMatch`, which
     /// runs `path.Match(pattern, x)` for exactly two forms of each repo tag: the
     /// familiar string (`alpine:latest`) and the familiar name with no tag or
@@ -97,5 +89,27 @@ enum ImageListFilter {
         }
         while pi < p.count && p[pi] == "*" { pi += 1 }
         return pi == p.count
+    }
+
+    /// How `GET /images/json` presents one store key.
+    enum LegacyKeyView: Equatable {
+        case show
+        case hide
+        case untagged
+    }
+
+    /// View rule for legacy short keys (`foo:latest`) that coexist with their canonical form
+    /// (`docker.io/library/foo:latest`) in the flat key store; the store itself is never rewritten.
+    /// `canonicalDigests` maps each stored reference to its digest. A key shadowed by a canonical key of the
+    /// same digest is hidden (the image is listed under its canonical name); one shadowed by a canonical key of
+    /// another digest is the old image of a moved tag and is listed untagged, like Docker. A lone legacy key is
+    /// still that image's name.
+    static func legacyShadowRule(
+        reference: String, digest: String, canonicalDigests: [String: String], canonical: (String) -> String?
+    ) -> LegacyKeyView {
+        if reference.hasPrefix("untagged@") || reference.contains("@sha256:") { return .show }
+        guard let canonicalReference = canonical(reference), canonicalReference != reference else { return .show }
+        guard let canonicalDigest = canonicalDigests[canonicalReference] else { return .show }
+        return canonicalDigest == digest ? .hide : .untagged
     }
 }

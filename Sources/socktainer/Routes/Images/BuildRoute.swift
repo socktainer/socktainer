@@ -600,10 +600,6 @@ extension BuildRoute {
             loadedImages[index] = try await image.tag(new: "untagged@\(image.digest)")
             try await ClientImage.delete(reference: image.reference, garbageCollect: false)
         }
-        if let imageName {
-            await ImageReferenceCanonicalizer.supersede(
-                canonical: imageName, containerSystemConfig: systemConfig, store: ClientImageReferenceStore(), logger: logger)
-        }
 
         for image in loadedImages {
             sendStreamMessage(" ---> Unpacking image layers")

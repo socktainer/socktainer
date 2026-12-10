@@ -318,8 +318,6 @@ struct ClientImageService: ClientImageProtocol {
                         }
                     )
                     logger.info("Successfully pulled image \(reference) for platform \(platform.description)")
-                    await ImageReferenceCanonicalizer.supersede(
-                        canonical: reference, containerSystemConfig: containerSystemConfig, store: ClientImageReferenceStore(), logger: logger)
                     continuation.yield(.message("Image digest: \(image.digest)"))
                     continuation.yield(.message(ClientImageService.pulledStatusMessage(for: reference)))
                     continuation.finish()
@@ -340,8 +338,6 @@ struct ClientImageService: ClientImageProtocol {
                             )
                             try await fallbackImage.unpack(platform: amd64, progressUpdate: nil)
                             logger.info("Successfully pulled \(reference) for amd64 (Rosetta)")
-                            await ImageReferenceCanonicalizer.supersede(
-                                canonical: reference, containerSystemConfig: containerSystemConfig, store: ClientImageReferenceStore(), logger: logger)
                             continuation.yield(.message("Image digest: \(fallbackImage.digest)"))
                             continuation.yield(.message(ClientImageService.pulledStatusMessage(for: reference)))
                             continuation.finish()
@@ -675,11 +671,6 @@ struct ClientImageService: ClientImageProtocol {
         }
 
         let loadedImages = images.map { $0.reference }
-        let localStore = LocalImageReferenceStore(store: imageStore)
-        for reference in Set(loadedImages) {
-            await ImageReferenceCanonicalizer.supersede(
-                canonical: reference, containerSystemConfig: containerSystemConfig, store: localStore, logger: logger)
-        }
         for image in loadedImages {
             logger.info("Loaded image: \(image)")
         }
@@ -825,10 +816,6 @@ struct ClientImageService: ClientImageProtocol {
         }
 
         logger.info("Imported image \(image.reference) (\(image.digest))")
-        if let reference {
-            await ImageReferenceCanonicalizer.supersede(
-                canonical: reference, containerSystemConfig: containerSystemConfig, store: LocalImageReferenceStore(store: imageStore), logger: logger)
-        }
         return (reference, image.digest)
     }
 
