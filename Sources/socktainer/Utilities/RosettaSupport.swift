@@ -1,3 +1,4 @@
+import Containerization
 import Virtualization
 
 /// Which container VMs get Rosetta. colima and Docker Desktop register x86_64 emulation once for their shared VM, so
@@ -29,6 +30,21 @@ enum RosettaSupport {
     static func enabled(hostArchitecture: String, containerArchitecture: String, availability: Availability) -> Bool {
         guard hostArchitecture == "arm64" else { return false }
         return containerArchitecture == "amd64" || availability == .installed
+    }
+
+    /// Where BuildKit (`moby/buildkit`) and Dagger's engine ship their bundled x86_64 QEMU. Both run amd64 steps
+    /// under it whenever their amd64 self-check fails, and that check always fails under Rosetta: it runs in an
+    /// empty chroot, where Rosetta cannot open `/proc/self/exe` (moby/buildkit#7110). With the file masked, the
+    /// emulator lookup finds nothing executable and the step runs natively, which the kernel hands to Rosetta.
+    static let bundledX86EmulatorPaths = ["/usr/bin/buildkit-qemu-x86_64", "/usr/local/bin/buildkit-qemu-x86_64"]
+
+    /// The masked paths for a container: `requested` (nil means the runtime default) plus the bundled x86_64
+    /// emulators when a non-amd64 container has Rosetta. The runtime bind-mounts `/dev/null` over a masked file and
+    /// skips a path the image does not have, so images without the emulators are unaffected.
+    static func maskedPaths(_ requested: [String]?, rosetta: Bool, containerArchitecture: String) -> [String]? {
+        guard rosetta, containerArchitecture != "amd64" else { return requested }
+        let base = requested ?? LinuxContainer.defaultMaskedPaths()
+        return base + bundledX86EmulatorPaths.filter { !base.contains($0) }
     }
 
     /// The startup log line describing what `availability` means for containers.

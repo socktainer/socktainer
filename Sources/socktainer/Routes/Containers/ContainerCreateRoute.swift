@@ -368,7 +368,14 @@ extension ContainerCreateRoute {
                 containerArchitecture: requestedPlatform.architecture,
                 availability: RosettaSupport.hostAvailability
             )
-            req.logger.debug("Rosetta \(containerConfiguration.rosetta ? "enabled" : "disabled") for \(id) (\(requestedPlatform.architecture))")
+            containerConfiguration.maskedPaths = RosettaSupport.maskedPaths(
+                containerConfiguration.maskedPaths,
+                rosetta: containerConfiguration.rosetta,
+                containerArchitecture: requestedPlatform.architecture
+            )
+            req.logger.debug(
+                "Rosetta \(containerConfiguration.rosetta ? "enabled" : "disabled") for \(id) (\(requestedPlatform.architecture)); masked paths: \(containerConfiguration.maskedPaths.map { $0.joined(separator: ",") } ?? "runtime default")"
+            )
 
             // Apple Container requires attachment hostnames to be unique across all containers, and
             // sets the guest hostname to the part before the first dot. A requested hostname gets a
