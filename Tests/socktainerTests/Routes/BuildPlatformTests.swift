@@ -40,6 +40,16 @@ struct BuildRequestedPlatformTests {
         #expect(platform.architecture == architecture)
     }
 
+    @Test(
+        "Lone 32-bit ARM aliases get containerd's variants",
+        arguments: [("armel", "v6"), ("armhf", "v7"), ("arm", "v7")])
+    func loneArmVariant(value: String, variant: String) throws {
+        let platform = try BuildRoute.requestedPlatform(value)
+        #expect(platform.os == "linux")
+        #expect(platform.architecture == "arm")
+        #expect(platform.variant == variant)
+    }
+
     @Test("A lone OS is that OS on the host architecture, as containerd parses it")
     func loneOperatingSystem() throws {
         let platform = try BuildRoute.requestedPlatform("linux")

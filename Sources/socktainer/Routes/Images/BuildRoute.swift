@@ -332,6 +332,10 @@ extension BuildRoute {
         if loneOperatingSystems.contains(value) {
             return "\(value)/\(Arch.hostArchitecture().rawValue)"
         }
+        // containerd's `normalizeArch` makes `armel` arm/v6, where `Platform(from:)` would make it arm/v7.
+        if value == "armel" {
+            return "linux/arm/v6"
+        }
         if loneArchitectures.contains(value) {
             return "linux/\(value)"
         }
