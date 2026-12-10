@@ -1,5 +1,9 @@
+import ContainerAPIClient
+import ContainerResource
 import Foundation
 import Testing
+import Vapor
+import VaporTesting
 
 @testable import socktainer
 
@@ -47,5 +51,45 @@ struct ContainerDeleteExecCleanupTests {
         #expect(await ExecManager.shared.exitCode(id: doomed) == nil, "a late exit code must not re-create state")
         await ExecManager.shared.remove(id: kept)
         await ExecManager.shared.remove(id: replacement)
+    }
+
+    @Test("Deleting a container that is already gone natively still drops the cached instance's execs")
+    func deleteOfVanishedContainerPurgesExecs() async throws {
+        let suffix = UUID().uuidString.lowercased()
+        let nativeId = "delete-exec-gone-\(suffix)"
+        let hexId = DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 200))
+        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "alpine:latest", labels: [:])
+        let exec = await ExecManager.shared.create(config: Self.makeConfig(nativeId, hexId: hexId))
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerDeleteRoute(client: VanishedContainerMock()))
+            try await app.testing().test(.DELETE, "/v1.51/containers/\(nativeId)") { res async in
+                #expect(res.status == .notFound)
+            }
+        }
+
+        #expect(await ExecManager.shared.get(id: exec) == nil, "exec must not outlive a container removed elsewhere")
+    }
+}
+
+/// A container removed outside socktainer: lookups find nothing and the delete reports it missing.
+private struct VanishedContainerMock: ClientContainerProtocol {
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
+    func getContainer(id: String) async throws -> ContainerSnapshot? { nil }
+    func enforceContainerRunning(container: ContainerSnapshot) throws {}
+    func start(id: String, detachKeys: String?) async throws {}
+    func stop(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func kill(id: String, signal: String?) async throws {}
+    func delete(id: String) async throws { throw ClientContainerError.notFound(id: id) }
+    func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
+        RESTContainerWait(statusCode: 0)
+    }
+    func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) {
+        ([], 0)
     }
 }
