@@ -308,6 +308,21 @@ extension BuildRoute {
         return "\(error)"
     }
 
+    /// The build's target platform: the `platform` query value, or the host's Linux platform when it is empty.
+    /// A value that does not parse is the client's error, so it is a 400, matching moby.
+    static func requestedPlatform(_ platform: String) throws -> Platform {
+        guard !platform.isEmpty else {
+            return try Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")
+        }
+        do {
+            return try platformOrThrow(platform)
+        } catch let abort as Abort {
+            throw abort
+        } catch {
+            throw Abort(.badRequest, reason: "invalid platform \"\(platform)\": \(errorMessage(for: error))")
+        }
+    }
+
     static func handler(client: ClientContainerProtocol, builderClient: ClientBuilderProtocol, systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> Response
     {
         { req in
@@ -332,7 +347,7 @@ extension BuildRoute {
             let noCache = query.nocache!
             let pull = query.pull.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
             let target = query.target!
-            let platform = query.platform!
+            let platform = try BuildRoute.requestedPlatform(query.platform!)
             let memory = query.memory ?? 2_048_000_000  // 2GB default
 
             do {
@@ -438,7 +453,7 @@ extension BuildRoute {
         noCache: Bool,
         pull: Bool,
         target: String,
-        platform: String,
+        platform: Platform,
         memory: Int,
         quiet: Bool,
         builderClient: ClientBuilderProtocol,
@@ -538,14 +553,6 @@ extension BuildRoute {
             return exp
         }
 
-        // Parse platforms
-        let platforms: Set<Platform> = {
-            guard platform.isEmpty else {
-                return [try! Platform(from: platform)]
-            }
-            return [try! Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")]
-        }()
-
         let config = buildConfig(
             buildID: buildID,
             buildArgs: buildArgs,
@@ -553,7 +560,7 @@ extension BuildRoute {
             dockerfile: dockerfileData,
             labels: labels,
             noCache: noCache,
-            platforms: [Platform](platforms),
+            platforms: [platform],
             tag: buildName,
             target: target,
             exports: exports,
@@ -605,7 +612,7 @@ extension BuildRoute {
         // The image ID is the built platform's config digest, the same `Id` image inspect reports.
         let builtImage = loadedImages.first { $0.reference == imageName } ?? loadedImages.first
         var imageID: String?
-        if let builtImage, let platform = platforms.first {
+        if let builtImage {
             imageID = try? await builtImage.manifest(for: platform).config.digest
         }
         if imageID == nil {
