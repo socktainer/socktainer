@@ -45,6 +45,8 @@ extension ImageTagRoute {
 
         do {
             _ = try await sourceImage.tag(new: targetReference)
+            await ImageReferenceCanonicalizer.supersede(
+                canonical: targetReference, containerSystemConfig: systemConfig, store: ClientImageReferenceStore(), logger: req.logger)
             if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
                 // moby's tag event uses the image digest as Actor.ID and the new
                 // reference as the `name` attribute (no `image`/`from` for image events).

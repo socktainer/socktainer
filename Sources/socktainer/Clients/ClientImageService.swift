@@ -318,6 +318,8 @@ struct ClientImageService: ClientImageProtocol {
                         }
                     )
                     logger.info("Successfully pulled image \(reference) for platform \(platform.description)")
+                    await ImageReferenceCanonicalizer.supersede(
+                        canonical: reference, containerSystemConfig: containerSystemConfig, store: ClientImageReferenceStore(), logger: logger)
                     continuation.yield(.message("Image digest: \(image.digest)"))
                     continuation.yield(.message(ClientImageService.pulledStatusMessage(for: reference)))
                     continuation.finish()
@@ -338,6 +340,8 @@ struct ClientImageService: ClientImageProtocol {
                             )
                             try await fallbackImage.unpack(platform: amd64, progressUpdate: nil)
                             logger.info("Successfully pulled \(reference) for amd64 (Rosetta)")
+                            await ImageReferenceCanonicalizer.supersede(
+                                canonical: reference, containerSystemConfig: containerSystemConfig, store: ClientImageReferenceStore(), logger: logger)
                             continuation.yield(.message("Image digest: \(fallbackImage.digest)"))
                             continuation.yield(.message(ClientImageService.pulledStatusMessage(for: reference)))
                             continuation.finish()
@@ -658,7 +662,7 @@ struct ClientImageService: ClientImageProtocol {
 
         var images: [Containerization.Image] = []
         for descriptor in descriptors {
-            index.manifests = [descriptor]
+            index.manifests = [Self.canonicallyNamed(descriptor, containerSystemConfig: containerSystemConfig)]
             try JSONEncoder().encode(index).write(to: indexURL)
             images +=
                 try await imageStore.load(
@@ -671,6 +675,11 @@ struct ClientImageService: ClientImageProtocol {
         }
 
         let loadedImages = images.map { $0.reference }
+        let localStore = LocalImageReferenceStore(store: imageStore)
+        for reference in Set(loadedImages) {
+            await ImageReferenceCanonicalizer.supersede(
+                canonical: reference, containerSystemConfig: containerSystemConfig, store: localStore, logger: logger)
+        }
         for image in loadedImages {
             logger.info("Loaded image: \(image)")
         }
@@ -680,12 +689,37 @@ struct ClientImageService: ClientImageProtocol {
         return loadedImages
     }
 
+    /// `descriptor` with its `com.apple.containerization.image.name` set to the canonical form of the name
+    /// Apple's `ImageStore.load` would key it under (Apple name, then containerd name, then OCI ref name),
+    /// so the store key is canonical from the start. Docker qualifies `io.containerd.image.name` but not the
+    /// `RepoTags` a legacy archive carries, and the builder shim writes the tag it was given verbatim.
+    /// An OCI ref name holding only a tag (`latest`, `1.0`: no `:`, `/` or `@`) is not a name and is left
+    /// alone, as is a name that does not parse.
+    static func canonicallyNamed(_ descriptor: Descriptor, containerSystemConfig: ContainerSystemConfig) -> Descriptor {
+        guard var annotations = descriptor.annotations else { return descriptor }
+        let raw: String
+        if let name = annotations[AnnotationKeys.containerizationImageName] ?? annotations[AnnotationKeys.containerdImageName] {
+            raw = name
+        } else if let name = annotations[AnnotationKeys.openContainersImageName], name.contains(where: { ":/@".contains($0) }) {
+            raw = name
+        } else {
+            return descriptor
+        }
+        guard let canonical = try? ImageReferenceCanonicalizer.canonical(raw, containerSystemConfig: containerSystemConfig) else {
+            return descriptor
+        }
+        annotations[AnnotationKeys.containerizationImageName] = canonical
+        var stamped = descriptor
+        stamped.annotations = annotations
+        return stamped
+    }
+
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL {
         var resolvedRefs: [String] = []
 
         for reference in references {
             do {
-                let image = try await ClientImage.get(reference: reference, containerSystemConfig: containerSystemConfig)
+                let image = try await ImageIDResolver.get(reference, containerSystemConfig: containerSystemConfig)
                 logger.debug("Image exists: \(image.reference)")
                 resolvedRefs.append(image.reference)
             } catch {
@@ -791,6 +825,10 @@ struct ClientImageService: ClientImageProtocol {
         }
 
         logger.info("Imported image \(image.reference) (\(image.digest))")
+        if let reference {
+            await ImageReferenceCanonicalizer.supersede(
+                canonical: reference, containerSystemConfig: containerSystemConfig, store: LocalImageReferenceStore(store: imageStore), logger: logger)
+        }
         return (reference, image.digest)
     }
 
