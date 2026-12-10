@@ -142,4 +142,69 @@ struct ContainerStatsRouteTests {
         }
         #expect(await sampled.ids.isEmpty)
     }
+
+    /// Counts samples, and throws once stopped so a sampling loop that outlives the test still ends.
+    private actor SampleCounter {
+        private(set) var count = 0
+        private var stopped = false
+        struct Stopped: Error {}
+        func next() throws {
+            if stopped { throw Stopped() }
+            count += 1
+        }
+        func stop() { stopped = true }
+    }
+
+    /// Regression: the streaming body discarded each write's future, so after the client went away it kept sampling
+    /// once per interval until the container stopped.
+    @Test("A streaming stats response stops sampling once the client disconnects")
+    func streamStopsSamplingAfterDisconnect() async throws {
+        let container = Self.makeSnapshot(id: "web")
+        let counter = SampleCounter()
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            let route = ContainerStatsRoute(
+                client: ResolvingClient(containers: [container]),
+                sample: { id in
+                    try await counter.next()
+                    return ContainerStats(
+                        id: id, memoryUsageBytes: 1024, memoryLimitBytes: 4096, cpuUsageUsec: 10,
+                        networkRxBytes: nil, networkTxBytes: nil, blockReadBytes: nil, blockWriteBytes: nil,
+                        numProcesses: 1)
+                },
+                sampleInterval: .milliseconds(10))
+            try app.register(collection: route)
+            app.http.server.configuration.shutdownTimeout = .milliseconds(100)
+            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+
+            let outcome: Result<Bool, any Error>
+            do {
+                let port = try #require(app.http.server.shared.localAddress?.port)
+                let conn = try RawHTTPConnection(port: port)
+                try conn.send("GET /v1.51/containers/web/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                _ = try await Task.detached { try conn.read(until: "}\n", timeout: 3) }.value
+                conn.close()
+
+                // Once the handler sees a failed write it stops, so the count holds still.
+                let deadline = ContinuousClock.now + .seconds(3)
+                var settled = false
+                while !settled, ContinuousClock.now < deadline {
+                    let before = await counter.count
+                    try await Task.sleep(for: .milliseconds(200))
+                    settled = await counter.count == before
+                }
+                outcome = .success(settled)
+            } catch {
+                outcome = .failure(error)
+            }
+
+            await counter.stop()
+            await app.server.shutdown()
+            let samples = await counter.count
+            #expect(try outcome.get(), "still sampling after disconnect: \(samples) samples")
+        }
+    }
 }
