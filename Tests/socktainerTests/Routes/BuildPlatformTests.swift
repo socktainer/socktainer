@@ -11,8 +11,9 @@ import VaporTesting
 
 @testable import socktainer
 
-/// `POST /build?platform=` used to be parsed with `try!`, so a value `Platform(from:)` rejects (an unknown OS such as
-/// `amd64` or `bogus`, or a missing architecture such as `linux`) crashed the daemon. moby answers 400.
+/// `POST /build?platform=` used to be parsed with `try!`, so a value `Platform(from:)` rejects crashed the daemon. That
+/// included a lone OS or architecture (`linux`, `amd64`), which moby accepts because containerd's `platforms.Parse`
+/// fills in the other half. moby answers 400 only for what containerd cannot parse.
 @Suite("BuildRoute.requestedPlatform")
 struct BuildRequestedPlatformTests {
 
@@ -30,7 +31,23 @@ struct BuildRequestedPlatformTests {
         #expect(platform.architecture == "amd64")
     }
 
-    @Test("A platform that does not parse is a 400", arguments: ["bogus", "amd64", "linux"])
+    @Test(
+        "A lone architecture is Linux on that architecture, as containerd parses it",
+        arguments: [("amd64", "amd64"), ("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("arm64", "arm64")])
+    func loneArchitecture(value: String, architecture: String) throws {
+        let platform = try BuildRoute.requestedPlatform(value)
+        #expect(platform.os == "linux")
+        #expect(platform.architecture == architecture)
+    }
+
+    @Test("A lone OS is that OS on the host architecture, as containerd parses it")
+    func loneOperatingSystem() throws {
+        let platform = try BuildRoute.requestedPlatform("linux")
+        #expect(platform.os == "linux")
+        #expect(platform.architecture == Platform.current.architecture)
+    }
+
+    @Test("A platform that does not parse is a 400", arguments: ["bogus", "bogus/amd64", "linux/"])
     func malformedIsBadRequest(platform: String) {
         let error = #expect(throws: Abort.self) { try BuildRoute.requestedPlatform(platform) }
         #expect(error?.status == .badRequest)
