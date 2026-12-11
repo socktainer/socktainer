@@ -4,8 +4,8 @@ import ContainerPersistence
 /// Image keys are written in canonical form (`ClientImage.normalizeReference`: default registry domain,
 /// `library/`, `:latest`), so a rebuild through any path replaces the same key. Apple's store is a flat key
 /// map, so a short key written before this (`foo:latest`) stays a separate key; the store is not rewritten.
-/// `ImageIDResolver` prefers the canonical key, so lookups pick the newer image; the old short key stays listed
-/// as its own entry.
+/// `ImageIDResolver` prefers the canonical key, so lookups return the image last written under it (by a build,
+/// pull, load or tag), not necessarily the newest image; the old short key stays listed as its own entry.
 enum ImageReferenceCanonicalizer {
     /// `ClientImage.normalizeReference` (default registry domain, `library/`, `:latest`), except that the
     /// store's `untagged@<digest>` keys and `repo@sha256:` digest references are returned unchanged.
