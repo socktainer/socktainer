@@ -188,6 +188,35 @@ struct ClientImageServiceLoadTests {
             ])
     }
 
+    @Test("a domain-less name in the tarball is stored under its canonical key")
+    func shortNameStoredCanonical() async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+
+        let manifest = try fixture.writeImage()
+        try fixture.writeTopIndex(manifests: [fixture.named(manifest, ["io.containerd.image.name": "crafted-short:latest"])])
+
+        let loaded = try await fixture.load(fixture.makeTarball())
+
+        #expect(loaded == ["docker.io/library/crafted-short:latest"])
+    }
+
+    @Test("the canonical name is stamped into the Apple name annotation")
+    func stampsCanonicalAnnotation() {
+        let config = ContainerSystemConfig()
+        func stamped(_ annotations: [String: String]?) -> String? {
+            let descriptor = Descriptor(
+                mediaType: MediaTypes.imageManifest, digest: "sha256:" + String(repeating: "a", count: 64), size: 1, annotations: annotations)
+            return ClientImageService.canonicallyNamed(descriptor, containerSystemConfig: config).annotations?[AnnotationKeys.containerizationImageName]
+        }
+        #expect(
+            stamped([AnnotationKeys.containerizationImageName: "mongo", AnnotationKeys.containerdImageName: "docker.io/library/other:1"])
+                == "docker.io/library/mongo:latest")
+        #expect(stamped([AnnotationKeys.containerdImageName: "docker.io/library/mongo:7"]) == "docker.io/library/mongo:7")
+        #expect(stamped([AnnotationKeys.openContainersImageName: "busybox:latest"]) == "docker.io/library/busybox:latest")
+        #expect(stamped([AnnotationKeys.openContainersImageName: "latest"]) == nil)
+        #expect(stamped(nil) == nil)
+    }
 }
 
 private struct ImageTarballFixture {
@@ -210,8 +239,8 @@ private struct ImageTarballFixture {
         try? FileManager.default.removeItem(at: workDir)
     }
 
-    func writeImage() throws -> Descriptor {
-        let layer = try writeLayerBlob()
+    func writeImage(content: String = "hello from crafted image\n") throws -> Descriptor {
+        let layer = try writeLayerBlob(content: content)
         let config = try writeBlob(
             Data(#"{"architecture":"arm64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["\#(layer.digest)"]}}"#.utf8))
         let manifest = Manifest(
@@ -225,6 +254,12 @@ private struct ImageTarballFixture {
             size: written.size,
             platform: Platform(arch: "arm64", os: "linux")
         )
+    }
+
+    func named(_ descriptor: Descriptor, _ annotations: [String: String]) -> Descriptor {
+        Descriptor(
+            mediaType: descriptor.mediaType, digest: descriptor.digest, size: descriptor.size, annotations: annotations,
+            platform: descriptor.platform)
     }
 
     func tagged(_ descriptor: Descriptor, as reference: String) -> Descriptor {
@@ -310,10 +345,10 @@ private struct ImageTarballFixture {
         )
     }
 
-    private func writeLayerBlob() throws -> (digest: String, size: Int64) {
+    private func writeLayerBlob(content: String) throws -> (digest: String, size: Int64) {
         let rootfs = workDir.appendingPathComponent("rootfs")
         try FileManager.default.createDirectory(at: rootfs, withIntermediateDirectories: true)
-        try Data("hello from crafted image\n".utf8).write(to: rootfs.appendingPathComponent("hello.txt"))
+        try Data(content.utf8).write(to: rootfs.appendingPathComponent("hello.txt"))
         let layerTar = workDir.appendingPathComponent("layer.tar")
         try ArchiveUtility.create(tarPath: layerTar, from: rootfs)
         return try writeBlob(Data(contentsOf: layerTar))
