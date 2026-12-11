@@ -191,11 +191,27 @@ struct DockerfileChangeApplierTests {
         #expect(config.workingDir == "/srv/app")
     }
 
-    @Test("an instruction this endpoint does not support (e.g. STOPSIGNAL) is rejected, not silently dropped")
+    @Test("STOPSIGNAL sets the stop signal")
+    func stopSignal() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["STOPSIGNAL SIGINT"], to: &config)
+        #expect(config.stopSignal == "SIGINT")
+        #expect(config.toDict()["StopSignal"] as? String == "SIGINT")
+    }
+
+    @Test("an invalid STOPSIGNAL is rejected")
+    func invalidStopSignal() throws {
+        var config = SynthesizedImageConfig()
+        #expect(throws: DockerfileChangeError.self) {
+            try DockerfileChangeApplier.apply(["STOPSIGNAL BOGUS"], to: &config)
+        }
+    }
+
+    @Test("an instruction this endpoint does not support (e.g. ONBUILD) is rejected, not silently dropped")
     func unsupportedInstructionIsRejected() throws {
         var config = SynthesizedImageConfig()
         #expect(throws: DockerfileChangeError.self) {
-            try DockerfileChangeApplier.apply(["STOPSIGNAL SIGTERM"], to: &config)
+            try DockerfileChangeApplier.apply(["ONBUILD RUN true"], to: &config)
         }
     }
 

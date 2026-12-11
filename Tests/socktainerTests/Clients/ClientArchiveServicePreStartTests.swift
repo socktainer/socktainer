@@ -33,6 +33,24 @@ struct ClientArchiveServicePreStartTests {
         #expect(try String(contentsOf: file, encoding: .utf8) == "root:x:0:0:root\n")
     }
 
+    @Test("exporting a created-never-started container reads its image snapshot")
+    func neverStartedContainerExportsSnapshot() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(digest: "abc123", files: ["/etc/passwd": "root:x:0:0:root\n"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+
+        let tarURL = try await fixture.service.exportRootfs(container: container)
+        defer { try? FileManager.default.removeItem(at: tarURL) }
+
+        let extracted = try fixture.extractTar(try Data(contentsOf: tarURL))
+        defer { try? FileManager.default.removeItem(at: extracted) }
+        let file = try #require(firstFile(named: "passwd", under: extracted))
+        #expect(try String(contentsOf: file, encoding: .utf8) == "root:x:0:0:root\n")
+    }
+
     @Test("a path absent from the snapshot throws pathNotFound")
     func missingPathInSnapshotThrowsPathNotFound() async throws {
         let fixture = PreStartFixture()

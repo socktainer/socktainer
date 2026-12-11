@@ -192,7 +192,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
 
     // --- miscellaneous ---
     try app.register(collection: AuthRoute(client: registryClient))
-    try app.register(collection: CommitRoute())
+    try app.register(collection: CommitRoute(containerClient: containerClient, archiveClient: archiveClient, imageClient: imageClient))
     try app.register(
         collection: SystemDFRoute(
             imageClient: imageClient, containerClient: containerClient, volumeClient: volumeClient, builderClient: builderClient,

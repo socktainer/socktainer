@@ -155,12 +155,17 @@ enum ContainerImageUtility {
         platform: Platform,
         config: SynthesizedImageConfig,
         message: String?,
+        author: String? = nil,
         reference: String?,
         logger: Logger,
-        maxExpandedLayerSize: Int = ContainerImageUtility.maxExpandedLayerSize
+        maxExpandedLayerSize: Int = ContainerImageUtility.maxExpandedLayerSize,
+        trustedLayer: Bool = false
     ) throws -> String {
-        try rejectForeignFormat(at: tarPath)
-        try validateTar(at: tarPath, maxExpandedLayerSize: maxExpandedLayerSize)
+        // A tar socktainer exported itself needs neither the checks nor the size cap meant for uploads.
+        if !trustedLayer {
+            try rejectForeignFormat(at: tarPath)
+            try validateTar(at: tarPath, maxExpandedLayerSize: maxExpandedLayerSize)
+        }
 
         let blobsDir = ociLayoutPath.appendingPathComponent("blobs/sha256")
         try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
@@ -180,16 +185,16 @@ enum ContainerImageUtility {
                 "type": "layers",
                 "diff_ids": ["sha256:\(layer.diffID)"],
             ],
-            "history": [
-                [
-                    "created": createdAt,
-                    "comment": message ?? "",
-                ]
-            ],
         ]
         if let variant = platform.variant {
             imageConfigDict["variant"] = variant
         }
+        var history: [String: Any] = ["created": createdAt, "comment": message ?? ""]
+        if let author, !author.isEmpty {
+            imageConfigDict["author"] = author
+            history["author"] = author
+        }
+        imageConfigDict["history"] = [history]
 
         let configData = try JSONSerialization.data(withJSONObject: imageConfigDict, options: [])
         let configDigest = configData.sha256Hex()

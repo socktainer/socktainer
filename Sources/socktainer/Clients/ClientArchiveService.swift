@@ -149,7 +149,8 @@ protocol ClientArchiveProtocol: Sendable {
 
     /// Export the container's entire root filesystem as an uncompressed tar
     /// (docker export). The caller owns the returned file and deletes it when done.
-    func exportRootfs(containerId: String) async throws -> URL
+    /// A running guest's page cache is flushed first.
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL
 }
 
 /// Service for performing archive operations on container filesystems
@@ -514,11 +515,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// snapshot — the same guarantee moby gives when exporting a running
     /// container's mounted layer. The export runs detached because it is
     /// synchronous I/O that can take minutes for large filesystems.
-    func exportRootfs(containerId: String) async throws -> URL {
-        let rootfsPath = getRootfsPath(containerId: containerId)
-        guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
-            throw ClientArchiveError.rootfsNotFound(id: containerId)
-        }
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL {
+        await flushIfRunning(container)
+        let containerId = container.id
+        // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
+        let rootfsPath = try resolveRootfsPath(container: container)
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path

@@ -26,7 +26,9 @@ struct ClientImageServiceImportTests {
             repo: "crafted-import",
             tag: "latest",
             message: nil,
-            changes: [],
+            author: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -52,7 +54,9 @@ struct ClientImageServiceImportTests {
             repo: nil,
             tag: nil,
             message: nil,
-            changes: [],
+            author: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -77,7 +81,9 @@ struct ClientImageServiceImportTests {
             repo: "crafted-default-tag",
             tag: nil,
             message: nil,
-            changes: [],
+            author: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -100,7 +106,9 @@ struct ClientImageServiceImportTests {
                 repo: digestRepo,
                 tag: nil,
                 message: nil,
-                changes: [],
+                author: nil,
+                config: SynthesizedImageConfig(),
+                trustedLayer: false,
                 platform: Platform(arch: "arm64", os: "linux"),
                 appleContainerAppSupportUrl: fixture.storeDir,
                 logger: fixture.logger

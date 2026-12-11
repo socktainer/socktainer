@@ -343,6 +343,26 @@ struct ContainerImageImportTests {
         }
     }
 
+    @Test("a trusted plain tar (socktainer's own export) is not held to the upload cap")
+    func trustedLayerSkipsCap() async throws {
+        let fixture = try ImportFixture()
+        defer { fixture.cleanUp() }
+
+        let tarPath = try fixture.makeTar(fileContents: "committed rootfs\n")
+        let digest = try ContainerImageUtility.buildSingleLayerOCILayout(
+            tarPath: tarPath,
+            ociLayoutPath: fixture.ociLayoutDir,
+            platform: Platform(arch: "arm64", os: "linux"),
+            config: SynthesizedImageConfig(),
+            message: nil,
+            reference: nil,
+            logger: fixture.logger,
+            maxExpandedLayerSize: 10,
+            trustedLayer: true
+        )
+        #expect(!digest.isEmpty)
+    }
+
     @Test("many empty entries are still bounded by the cap even though their content bytes alone round to zero")
     func manyEmptyEntriesAreBoundedByHeaderAccounting() async throws {
         let fixture = try ImportFixture()

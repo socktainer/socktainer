@@ -11,7 +11,7 @@ struct ContainerInspectRoute: RouteCollection {
 }
 
 extension ContainerInspectRoute {
-    private static func getUserString(from user: ProcessConfiguration.User) -> String? {
+    static func getUserString(from user: ProcessConfiguration.User) -> String? {
         switch user {
         case .raw(let userString):
             return userString.isEmpty ? nil : userString

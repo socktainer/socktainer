@@ -505,6 +505,19 @@ extension ContainerCreateRoute {
                 }
             }
 
+            // Apple Container keeps one command line and no image metadata; record what
+            // `docker commit` needs to rebuild the image config.
+            let createRecord = CommitImageConfig.CreateRecord(
+                Entrypoint: entrypoint,
+                Cmd: command,
+                ExposedPorts: Array(Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys)).sorted(),
+                Volumes: Array(Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys)).sorted(),
+                ImageLabels: imageConfig?.labels ?? [:],
+                ImageStopSignal: imageConfig?.stopSignal
+            )
+            // Assigned even when nil so a request label of the same key cannot stand in for it.
+            containerLabels[CommitImageConfig.CreateRecord.label] = createRecord.labelValue()
+
             // Apple Container has no native restart-policy concept; persist the requested
             // policy the same way as Healthcheck so the start route's die observer can honor it.
             if let restartPolicyLabel = ContainerCreateRoute.restartPolicyLabel(for: body.HostConfig?.RestartPolicy, logger: req.logger) {

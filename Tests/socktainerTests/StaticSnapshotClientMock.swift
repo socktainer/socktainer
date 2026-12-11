@@ -3,17 +3,17 @@ import ContainerResource
 
 @testable import socktainer
 
-/// A `ClientContainerProtocol` mock that always returns the same fixed snapshot for
+/// A `ClientContainerProtocol` mock that always returns the same fixed snapshot (nil: no such container) for
 /// `list`/`getContainer` and no-ops every mutating call except `start`, which clears any
 /// stale exit code so a test's own `ContainerExitCodeStore.shared.set(...)` starts fresh.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
-    private let snapshot: ContainerSnapshot
+    private let snapshot: ContainerSnapshot?
 
-    init(snapshot: ContainerSnapshot) {
+    init(snapshot: ContainerSnapshot?) {
         self.snapshot = snapshot
     }
 
-    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { snapshot.map { [$0] } ?? [] }
     func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {

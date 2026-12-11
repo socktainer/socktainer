@@ -22,7 +22,7 @@ enum DockerfileChangeError: Error, LocalizedError {
 /// including `ExposedPorts`/`Volumes`, which `ContainerizationOCI.ImageConfig`
 /// does not model but which `ImageStore.load` decodes past without error (extra
 /// JSON keys are simply ignored), so they still round-trip through the store.
-struct SynthesizedImageConfig {
+struct SynthesizedImageConfig: Sendable {
     var user: String?
     var exposedPorts: Set<String> = []
     var env: [String] = []
@@ -31,6 +31,8 @@ struct SynthesizedImageConfig {
     var volumes: Set<String> = []
     var workingDir: String?
     var labels: [String: String] = [:]
+    var stopSignal: String?
+    var healthcheck: HealthcheckConfig?
 
     mutating func setEnv(key: String, value: String) {
         let prefix = "\(key)="
@@ -51,6 +53,12 @@ struct SynthesizedImageConfig {
         if !volumes.isEmpty { dict["Volumes"] = emptyObjectMap(for: volumes) }
         if let workingDir, !workingDir.isEmpty { dict["WorkingDir"] = workingDir }
         if !labels.isEmpty { dict["Labels"] = labels }
+        if let stopSignal, !stopSignal.isEmpty { dict["StopSignal"] = stopSignal }
+        if let healthcheck, let data = try? JSONEncoder().encode(healthcheck),
+            let object = try? JSONSerialization.jsonObject(with: data)
+        {
+            dict["Healthcheck"] = object
+        }
         return dict
     }
 
@@ -61,8 +69,8 @@ struct SynthesizedImageConfig {
 
 /// Applies `docker import --change` directives (one Dockerfile instruction per
 /// entry) to a `SynthesizedImageConfig`. Supports the instructions the
-/// import route offers: CMD, ENTRYPOINT, ENV, EXPOSE, LABEL, USER, VOLUME, WORKDIR.
-/// Anything else (ONBUILD, STOPSIGNAL, HEALTHCHECK, or a genuinely unknown
+/// import route offers: CMD, ENTRYPOINT, ENV, EXPOSE, LABEL, STOPSIGNAL, USER, VOLUME, WORKDIR.
+/// Anything else (ONBUILD, HEALTHCHECK, or a genuinely unknown
 /// instruction) is rejected rather than silently dropped.
 enum DockerfileChangeApplier {
     static func apply(_ changes: [String], to config: inout SynthesizedImageConfig) throws {
@@ -93,6 +101,9 @@ enum DockerfileChangeApplier {
         case "WORKDIR": config.workingDir = rest
         case "EXPOSE": config.exposedPorts.formUnion(parsePorts(rest))
         case "VOLUME": config.volumes.formUnion(try parseVolumes(instruction: instruction, rest))
+        case "STOPSIGNAL":
+            guard DockerSignal.isValid(rest) else { throw DockerfileChangeError.invalidValue(instruction: instruction, value: rest) }
+            config.stopSignal = rest
         default:
             throw DockerfileChangeError.invalidInstruction(instruction)
         }

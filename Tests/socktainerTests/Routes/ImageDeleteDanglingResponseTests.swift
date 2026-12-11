@@ -116,7 +116,7 @@ private struct FixedResultImageMock: ClientImageProtocol {
         URL(fileURLWithPath: "/dev/null")
     }
     func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, changes: [String], platform: Platform,
+        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
         appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         (nil, "sha256:0000000000000000000000000000000000000000000000000000000000000000")

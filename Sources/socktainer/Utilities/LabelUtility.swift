@@ -130,6 +130,8 @@ enum LabelNormalization {
     static func restore(_ labels: [String: String]) -> [String: String] {
         var labelsWithoutMappingKey = labels
         labelsWithoutMappingKey.removeValue(forKey: mappingKey)
+        // Internal, and large: kept out of inspect, list and events.
+        labelsWithoutMappingKey.removeValue(forKey: CommitImageConfig.CreateRecord.label)
 
         guard let mappingJSON = labels[mappingKey],
             let mappingData = mappingJSON.data(using: .utf8),

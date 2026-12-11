@@ -30,12 +30,16 @@ protocol ClientImageProtocol: Sendable {
     func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64)
     func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String]
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL
+    /// Stores `tarPath` as a single-layer image with `config`. A `trustedLayer` (socktainer's own export)
+    /// skips the checks and size cap applied to uploaded tars.
     func importImage(
         tarPath: URL,
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
@@ -757,15 +761,14 @@ struct ClientImageService: ClientImageProtocol {
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         let reference = try resolveImportReference(repo: repo, tag: tag)
-
-        var config = SynthesizedImageConfig()
-        try DockerfileChangeApplier.apply(changes, to: &config)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -780,8 +783,10 @@ struct ClientImageService: ClientImageProtocol {
             platform: platform,
             config: config,
             message: message,
+            author: author,
             reference: reference,
-            logger: logger
+            logger: logger,
+            trustedLayer: trustedLayer
         )
 
         let imageStore = try ImageStore(path: appleContainerAppSupportUrl)
