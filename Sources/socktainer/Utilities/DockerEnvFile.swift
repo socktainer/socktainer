@@ -10,9 +10,10 @@ import Foundation
 /// engine as Podman, and socktainer presents itself to clients as Docker.
 ///
 /// The host file holds nothing specific to a container, so all containers share one,
-/// mounted read-only so that no container can change it for the others. It is never
-/// removed: a container's configuration keeps the mount, and a missing source would
-/// stop the container from starting.
+/// mounted read-only so that no container can change it for the others. socktainer never
+/// removes it: a container's configuration keeps the mount, and a missing source stops
+/// the container from booting. Something else may still delete it, so `restore(for:)`
+/// recreates it before each start.
 enum DockerEnvFile {
     static let guestPath = "/.dockerenv"
     static let fileName = "dockerenv"
@@ -44,6 +45,15 @@ enum DockerEnvFile {
         // Not atomic: concurrent creates all write the same empty content.
         try Data().write(to: file)
         return file
+    }
+
+    /// Recreates the shared file before a container boots if its mounts include the marker.
+    /// A file deleted after the container was created (a manual clean, a cleanup tool, a
+    /// restore from backup) otherwise fails the boot with a bare "errno 2". The file is
+    /// always empty, so recreating it is safe.
+    static func restore(for mounts: [Filesystem], root: URL = DockerEnvFile.root) throws {
+        guard mounts.contains(where: { isMarker($0, root: root) }) else { return }
+        _ = try ensureFile(in: root)
     }
 
     /// True for the mount `mount(existing:readOnlyRootfs:)` adds. Inspect and list hide it, as Docker

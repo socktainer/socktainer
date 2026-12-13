@@ -109,10 +109,32 @@ struct DockerEnvFileTests {
         #expect(DockerEnvFile.isMarker(marker, root: root))
         #expect(!DockerEnvFile.isMarker(own, root: root))
         #expect(!DockerEnvFile.isMarker(data, root: root))
-        let markerAtDefaultRoot = Filesystem.virtiofs(
-            source: DockerEnvFile.root.appendingPathComponent(DockerEnvFile.fileName).path,
-            destination: DockerEnvFile.guestPath, options: ["ro"])
         #expect(DockerEnvFile.reported([data, markerAtDefaultRoot, own]).map(\.source) == ["/tmp/host-dir", "/tmp/my-dockerenv"])
+    }
+
+    @Test("Recreates a deleted host file before a container that mounts it starts")
+    func restoresDeletedHostFile() throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let marker = try #require(try DockerEnvFile.mount(existing: [], readOnlyRootfs: false, root: root))
+        let file = root.appendingPathComponent(DockerEnvFile.fileName)
+        try FileManager.default.removeItem(at: root)
+
+        try DockerEnvFile.restore(for: [marker], root: root)
+
+        #expect(try Data(contentsOf: file).isEmpty)
+    }
+
+    @Test("Creates no host file for a container without the marker")
+    func restoreIgnoresContainersWithoutMarker() throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let own = Filesystem.virtiofs(source: "/tmp/my-dockerenv", destination: "/.dockerenv", options: [])
+        try DockerEnvFile.restore(for: [own], root: root)
+
+        #expect(!FileManager.default.fileExists(atPath: root.path))
     }
 
     private var markerAtDefaultRoot: Filesystem {

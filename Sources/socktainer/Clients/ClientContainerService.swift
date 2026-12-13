@@ -445,6 +445,7 @@ struct ClientContainerService: ClientContainerProtocol {
 
         let process: ClientProcess
         do {
+            try DockerEnvFile.restore(for: container.configuration.mounts)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexContainerId)
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
