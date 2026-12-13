@@ -4,18 +4,25 @@ import ContainerResource
 @testable import socktainer
 
 /// A `ClientContainerProtocol` mock that always returns the same fixed snapshot for
-/// `list`/`getContainer` and no-ops every mutating call except `start`, which clears any
-/// stale exit code so a test's own `ContainerExitCodeStore.shared.set(...)` starts fresh,
-/// or throws `startError`, and `delete`, which is recorded or throws `deleteError`.
+/// `list`/`getContainer` and no-ops every mutating call except:
+/// - `start`, which throws `startError`, or clears any stale exit code so a test's own
+///   `ContainerExitCodeStore.shared.set(...)` starts fresh;
+/// - `restart`, which throws `restartError`;
+/// - `delete`, which throws `deleteError` or records the id.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
     private let snapshot: ContainerSnapshot
     private let startError: (any Error)?
+    private let restartError: (any Error)?
     private let deleteError: (any Error)?
     private(set) var deleted: [String] = []
 
-    init(snapshot: ContainerSnapshot, startError: (any Error)? = nil, deleteError: (any Error)? = nil) {
+    init(
+        snapshot: ContainerSnapshot, startError: (any Error)? = nil, restartError: (any Error)? = nil,
+        deleteError: (any Error)? = nil
+    ) {
         self.snapshot = snapshot
         self.startError = startError
+        self.restartError = restartError
         self.deleteError = deleteError
     }
 
@@ -27,7 +34,9 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         await ContainerExitCodeStore.shared.remove(id: id)
     }
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
-    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {
+        if let restartError { throw restartError }
+    }
     func kill(id: String, signal: String?) async throws {}
     func delete(id: String) async throws {
         if let deleteError { throw deleteError }

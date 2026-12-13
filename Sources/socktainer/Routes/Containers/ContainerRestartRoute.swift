@@ -1,3 +1,4 @@
+import ContainerResource
 import Vapor
 
 struct ContainerRestartRoute: RouteCollection {
@@ -23,7 +24,16 @@ extension ContainerRestartRoute {
             let signal = query.signal
             let timeout = query.t
 
-            let snapshot = try? await client.getContainer(id: id)
+            // Failed-start handling needs the snapshot, so a failed lookup fails the restart.
+            let snapshot: ContainerSnapshot?
+            do {
+                snapshot = try await client.getContainer(id: id)
+            } catch ClientContainerError.notFound {
+                throw Abort(.notFound, reason: "No such container: \(id)")
+            } catch ClientContainerError.ambiguousId(let reference, let matches) {
+                let matchList = matches.joined(separator: ", ")
+                throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            }
 
             if let nativeId = snapshot?.id {
                 await ContainerRestartState.shared.reset(id: nativeId)
@@ -36,6 +46,18 @@ extension ContainerRestartRoute {
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            } catch ClientContainerError.startFailed(let error, let stopped) {
+                req.logger.error("Failed to restart container \(id): \(error)")
+                // Handled like a failed `/start`, as moby does.
+                if let snapshot {
+                    await ContainerStartRoute.handleFailedStart(
+                        container: snapshot, error: error, client: client, stoppedRun: stopped, req: req)
+                }
+                if case ClientContainerError.notFound = error {
+                    // Removed while restarting, e.g. by a failed pre-start rebuild.
+                    throw Abort(.notFound, reason: "No such container: \(id)")
+                }
+                throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error, action: "restart"))
             } catch {
                 req.logger.error("Failed to restart container \(id): \(error)")
                 throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")

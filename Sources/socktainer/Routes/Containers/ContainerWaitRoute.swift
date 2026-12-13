@@ -36,14 +36,25 @@ struct ContainerWaitRoute: RouteCollection {
             // Preflight before flushing headers so a missing container returns a
             // real 404 instead of a streamed `200 {"StatusCode":0}` — the latter
             // would make "no such container" indistinguishable from a clean exit.
+            let nativeId: String
             do {
-                guard try await client.getContainer(id: containerId) != nil else {
+                guard let snapshot = try await client.getContainer(id: containerId) else {
                     throw Abort(.notFound, reason: "No such container: \(containerId)")
                 }
+                nativeId = snapshot.id
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             }
+
+            // Before the headers: once they arrive the client may start the container.
+            // Read for the native id too, which failed starts and detached runs record under.
+            let store = ContainerExitCodeStore.shared
+            var readBaselines: [String: Int?] = [:]
+            for id in Set([containerId, nativeId]) {
+                readBaselines[id] = .some(condition == .nextExit ? await store.nextExitBaseline(id: id) : nil)
+            }
+            let baselines = readBaselines
 
             var headers = HTTPHeaders()
             headers.add(name: "Content-Type", value: "application/json")
@@ -88,6 +99,7 @@ struct ContainerWaitRoute: RouteCollection {
                             containerId: containerId,
                             client: client,
                             condition: condition,
+                            baselines: baselines,
                             events: events
                         )
                     }
@@ -131,6 +143,9 @@ extension ContainerWaitRoute {
         containerId: String,
         client: ClientContainerProtocol,
         condition: ContainerWaitCondition = .notRunning,
+        /// The ids to poll `ContainerExitCodeStore` for (default: `containerId`), with their
+        /// `next-exit` baselines (`nextExitBaseline`), read before the response began.
+        baselines: [String: Int?]? = nil,
         events: AsyncStream<DockerEvent>? = nil,
         storeTimeoutNs: UInt64 = 30_000_000_000
     ) async -> RESTContainerWait {
@@ -138,11 +153,14 @@ extension ContainerWaitRoute {
             group.addTask {
                 try? await client.wait(id: containerId, condition: condition)
             }
+            let polled = baselines ?? [containerId: nil]
             group.addTask {
                 let maxPolls = Int(storeTimeoutNs / waitPollIntervalNs)
                 for _ in 0..<maxPolls {
-                    if let code = await ContainerExitCodeStore.shared.get(id: containerId) {
-                        return RESTContainerWait(statusCode: Int64(code))
+                    for (id, baseline) in polled {
+                        if let code = await ContainerExitCodeStore.shared.get(id: id, after: baseline) {
+                            return RESTContainerWait(statusCode: Int64(code))
+                        }
                     }
                     // Cancellation must end this loop: swallowing it would keep polling for the
                     // rest of the timeout after a sibling source already answered.
