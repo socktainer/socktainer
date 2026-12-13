@@ -76,7 +76,10 @@ extension ContainerStartRoute {
 
                 guard isAlreadyRunning else {
                     req.logger.error("Failed to start container \(id): \(error)")
-                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
+                    if let container = preStartSnapshot {
+                        await ContainerStartRoute.removeAfterFailedStart(container: container, error: error, client: client, req: req)
+                    }
+                    throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
                 // Started by whoever won the race — the attach path — so join its run.
@@ -436,6 +439,86 @@ extension ContainerStartRoute {
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
         }
+    }
+
+    /// Docker removes an `AutoRemove` container whose start failed; Apple Container removes
+    /// one only after it ran, so `docker run --rm` would wait forever for the removal.
+    /// The exit code is recorded first, as moby does, so a waiting client returns at once.
+    static func removeAfterFailedStart(container: ContainerSnapshot, error: any Error, client: ClientContainerProtocol, req: Request) async {
+        // No exit observer was armed for a start that failed, so this path owns the mark.
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
+        let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
+        guard marked || recorded else { return }
+        let hexId = DockerContainerID.hexId(for: container)
+        // Give the mark back when the container stays: its exit observers claim it later.
+        let keep = {
+            if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
+        }
+        // An error the "already running" check missed can leave the container running.
+        if await Self.lookup(container.id, client: client) == .running {
+            await keep()
+            return
+        }
+        await ContainerExitCodeStore.shared.set(id: container.id, code: startFailureExitCode(error))
+        do {
+            try await client.delete(id: container.id)
+        } catch ClientContainerError.notFound {
+            // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
+            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
+        } catch {
+            // The native delete may have succeeded before a later cleanup step threw.
+            if await Self.lookup(container.id, client: client) != .gone {
+                req.logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
+                // Stopped (checked above), so no waiter records a code under this generation.
+                await ContainerExitCodeStore.shared.remove(id: container.id)
+                await keep()
+                return
+            }
+        }
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: hexId,
+            nativeId: container.id,
+            fallbackImage: container.configuration.image.reference,
+            fallbackLabels: LabelNormalization.restore(container.configuration.labels),
+            dnsServer: req.application.storage[SocktainerDNSServerKey.self],
+            broadcaster: req.application.storage[EventBroadcasterKey.self]
+        )
+    }
+
+    enum Presence { case running, present, gone }
+
+    /// Whether a container is still there; a lookup that fails for another reason counts as present.
+    static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
+        do {
+            guard let snapshot = try await client.getContainer(id: id) else { return .gone }
+            return snapshot.status == .running ? .running : .present
+        } catch ClientContainerError.notFound {
+            return .gone
+        } catch {
+            return .present
+        }
+    }
+
+    /// moby's exit code for a container whose start failed: 127 when the executable is
+    /// missing, 126 when it may not be run, 255 otherwise. vmexec reports a missing
+    /// executable as "failed to find target executable".
+    static func startFailureExitCode(_ error: any Error) -> Int32 {
+        let message = String(describing: error).lowercased()
+        let missing = ["failed to find target executable", "executable file not found", "no such file or directory", "not a directory"]
+        if missing.contains(where: message.contains) { return 127 }
+        if message.contains("permission denied") { return 126 }
+        return 255
+    }
+
+    /// The start error as the daemon reports it. The docker CLI exits 127 only when the message
+    /// says "executable file not found" or "no such file or directory", so add that wording.
+    static func startFailureReason(_ error: any Error) -> String {
+        let reason = "Failed to start container: \(error)"
+        let lowered = reason.lowercased()
+        guard startFailureExitCode(error) == 127,
+            !["executable file not found", "no such file or directory"].contains(where: lowered.contains)
+        else { return reason }
+        return reason + ": executable file not found"
     }
 
     /// Refreshes `ContainerInfoCache` (when `refreshCache` is true) and arms `observeExit`

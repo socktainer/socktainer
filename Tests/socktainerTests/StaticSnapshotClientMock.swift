@@ -5,24 +5,34 @@ import ContainerResource
 
 /// A `ClientContainerProtocol` mock that always returns the same fixed snapshot for
 /// `list`/`getContainer` and no-ops every mutating call except `start`, which clears any
-/// stale exit code so a test's own `ContainerExitCodeStore.shared.set(...)` starts fresh.
+/// stale exit code so a test's own `ContainerExitCodeStore.shared.set(...)` starts fresh,
+/// or throws `startError`, and `delete`, which is recorded or throws `deleteError`.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
     private let snapshot: ContainerSnapshot
+    private let startError: (any Error)?
+    private let deleteError: (any Error)?
+    private(set) var deleted: [String] = []
 
-    init(snapshot: ContainerSnapshot) {
+    init(snapshot: ContainerSnapshot, startError: (any Error)? = nil, deleteError: (any Error)? = nil) {
         self.snapshot = snapshot
+        self.startError = startError
+        self.deleteError = deleteError
     }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
     func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {
+        if let startError { throw startError }
         await ContainerExitCodeStore.shared.remove(id: id)
     }
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
     func restart(id: String, signal: String?, timeout: Int?) async throws {}
     func kill(id: String, signal: String?) async throws {}
-    func delete(id: String) async throws {}
+    func delete(id: String) async throws {
+        if let deleteError { throw deleteError }
+        deleted.append(id)
+    }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
         RESTContainerWait(statusCode: 0)
     }
