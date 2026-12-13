@@ -768,7 +768,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let stdinWriter = pipes.stdin!.write
         let feedTask = Task.detached { try await Self.streamFileToStdin(writer: stdinWriter, source: source) }
 
-        let stderrTask = Self.drainCapped(pipes.stderr!.read)
+        let stderrTask = GuestCommand.drainCapped(pipes.stderr!.read)
 
         let exitCode: Int32
         do {
@@ -792,23 +792,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
         } catch {
             throw ClientArchiveError.operationFailed(
                 message: "Failed to send \(guestPath) into running container: \(error.localizedDescription)")
-        }
-    }
-
-    /// Read `reader` to EOF on a detached task, keeping at most about `limit`
-    /// bytes, and close it when done. Draining to the end keeps a chatty guest
-    /// process from blocking on a full stderr pipe; the cap keeps its output
-    /// from growing daemon memory without bound.
-    static func drainCapped(_ reader: FileHandle, limit: Int = 16 * 1024) -> Task<Data, Never> {
-        Task.detached {
-            defer { try? reader.close() }
-            var collected = Data()
-            while let chunk = try? reader.read(upToCount: 4096), !chunk.isEmpty {
-                if collected.count < limit {
-                    collected.append(chunk)
-                }
-            }
-            return collected
         }
     }
 
@@ -1040,7 +1023,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // Drain stderr concurrently (capped at 16 KiB) while waiting.
         // collectOutput() is not used here because it reads unboundedly via
         // readDataToEndOfFile(); this capped reader prevents runaway memory growth.
-        let stderrTask = Self.drainCapped(pipes.stderr!.read)
+        let stderrTask = GuestCommand.drainCapped(pipes.stderr!.read)
 
         let exitCode: Int32
         do {
@@ -1264,13 +1247,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
         return check + "tar -cf - -C \(shellSingleQuoted(parent.isEmpty ? "/" : parent)) \(shellSingleQuoted(name))"
     }
 
-    /// Run `/bin/sh -c <command>` in the RUNNING container as root, capturing
-    /// stdout in full and stderr capped at 16 KiB.
-    /// The exec in `runGuestCommand` could not be created or started.
-    private struct GuestExecLaunchFailure: Error {
-        let message: String
-    }
-
     /// `runGuestCommand` for reads that must succeed: a launch failure is an
     /// operation failure.
     private func runGuestCommandOrFail(
@@ -1279,69 +1255,24 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
         do {
             return try await runGuestCommand(container: container, shellCommand: shellCommand)
-        } catch let failure as GuestExecLaunchFailure {
+        } catch let failure as GuestCommand.LaunchFailure {
             throw ClientArchiveError.operationFailed(message: failure.message)
         }
     }
 
-    /// Run `shellCommand` with `/bin/sh -c` as root in the running container
-    /// and collect its exit code, stdout, and stderr (capped by `drainCapped`).
+    /// Run `shellCommand` with `/bin/sh -c` as root in the running container.
     private func runGuestCommand(
         container: ContainerSnapshot,
         shellCommand: String
     ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
-        var processConfig = container.configuration.initProcess
-        processConfig.executable = "/bin/sh"
-        processConfig.arguments = ["-c", shellCommand]
-        processConfig.terminal = false
-        processConfig.workingDirectory = "/"
-        processConfig.user = .id(uid: 0, gid: 0)
-
-        guard let pipes = StdioPipes.make([.stdout, .stderr]) else {
+        do {
+            return try await GuestCommand.run(container: container, shellArguments: ["-c", shellCommand])
+        } catch is GuestCommand.PipeFailure {
             throw ClientArchiveError.operationFailed(message: "Failed to create stdio pipes")
+        } catch let failure as GuestCommand.WaitFailure {
+            throw ClientArchiveError.operationFailed(
+                message: "Failed waiting for exec in running container: \(failure.underlying.localizedDescription)")
         }
-
-        let process: ClientProcess
-        do {
-            process = try await ContainerClient().createProcess(
-                containerId: container.id,
-                processId: UUID().uuidString.lowercased(),
-                configuration: processConfig,
-                stdio: pipes.stdioArray
-            )
-        } catch {
-            pipes.closeAll()
-            throw GuestExecLaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
-        }
-        do {
-            try await process.start()
-        } catch {
-            pipes.closeAfterHandoff()
-            throw GuestExecLaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
-        }
-
-        let stdoutReader = pipes.stdout!.read
-        let stdoutTask = Task.detached { () -> Data in
-            defer { try? stdoutReader.close() }
-            var collected = Data()
-            while let chunk = try? stdoutReader.read(upToCount: 1 << 16), !chunk.isEmpty {
-                collected.append(chunk)
-            }
-            return collected
-        }
-        let stderrTask = Self.drainCapped(pipes.stderr!.read)
-
-        let exitCode: Int32
-        do {
-            exitCode = try await process.wait()
-        } catch {
-            throw ClientArchiveError.operationFailed(message: "Failed waiting for exec in running container: \(error.localizedDescription)")
-        }
-        let stdout = await stdoutTask.value
-        let stderr =
-            String(data: await stderrTask.value, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return (exitCode, stdout, stderr)
     }
 
     /// Stat a path inside the running container's mount namespace.
@@ -1349,7 +1280,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let result: (exitCode: Int32, stdout: Data, stderr: String)
         do {
             result = try await runGuestCommand(container: container, shellCommand: guestStatScript(path: path))
-        } catch is GuestExecLaunchFailure {
+        } catch is GuestCommand.LaunchFailure {
             // The exec could not start (an image without /bin/sh fails here
             // rather than with exit 127): the path cannot be shown to exist.
             throw ClientArchiveError.pathNotFound(path: path)

@@ -97,7 +97,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     try app.register(collection: ContainerStartRoute(client: containerClient))
     try app.register(collection: ContainerStatsRoute(client: containerClient))
     try app.register(collection: ContainerStopRoute(client: containerClient))
-    try app.register(collection: ContainerTopRoute())
+    try app.register(collection: ContainerTopRoute(client: containerClient))
     try app.register(collection: ContainerUnpauseRoute())
     try app.register(collection: ContainerUpdateRoute(client: containerClient))
     try app.register(collection: ContainerWaitRoute(client: containerClient))
