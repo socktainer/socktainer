@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerResource
+import ContainerizationError
 import Foundation
 import Logging
 import Vapor
@@ -41,47 +42,43 @@ extension ContainerStartRoute {
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             }
 
-            let runEpoch: Int
-            do {
-                guard let container = preStartSnapshot else {
-                    throw Abort(.notFound, reason: "No such container: \(id)")
-                }
+            guard let container = preStartSnapshot else {
+                throw Abort(.notFound, reason: "No such container: \(id)")
+            }
 
-                await ContainerRestartState.shared.reset(id: container.id)
+            await ContainerRestartState.shared.reset(id: container.id)
 
-                await ContainerStartRoute.ensureDNSSidecarBeforeStart(for: container, req: req)
+            await ContainerStartRoute.ensureDNSSidecarBeforeStart(for: container, req: req)
 
-                // If container is already running, return success (Docker CLI behavior)
-                if container.status == .running {
-                    req.logger.debug("Container \(id) is already running")
-                    // Joins the run the attach route opened rather than starting a new one:
-                    // `docker run` bootstraps through attach and then starts, and both observers
-                    // must land on the same run for one of them to lose.
-                    runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                } else {
-                    // Try to start the container
+            // If container is already running, return success (Docker CLI behavior)
+            if container.status == .running {
+                req.logger.debug("Container \(id) is already running")
+            } else {
+                // A start that lost a race to another request returns normally: the client
+                // swallows that error (`isBenignStartRace`), so any error here failed.
+                do {
                     try await client.start(id: id, detachKeys: detachKeys)
-                    // Executing now, and this request caused it: open a run so the exit is
-                    // claimable.
-                    runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                    req.logger.debug("Started container \(id)")
-                }
-
-            } catch {
-                // Check if error indicates container is already running/bootstrapped
-                let errorMessage = error.localizedDescription
-                let isAlreadyRunning =
-                    errorMessage.contains("booted") || errorMessage.contains("expected to be in created state") || errorMessage.contains("invalidState")
-                    || errorMessage.contains("already running")
-
-                guard isAlreadyRunning else {
+                } catch ClientContainerError.notFound {
+                    // Removed since the lookup above, or lost by a failed pre-start rebuild.
+                    throw Abort(.notFound, reason: "No such container: \(id)")
+                } catch let error as ContainerizationError where error.code == .notFound {
+                    // Something is missing: the container (removed since the lookup above), or
+                    // something it needs, such as its network or the default kernel.
+                    if await ContainerStartRoute.isGone(id, client: client) {
+                        throw Abort(.notFound, reason: "No such container: \(id)")
+                    }
+                    req.logger.error("Failed to start container \(id): \(error)")
+                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
+                } catch {
                     req.logger.error("Failed to start container \(id): \(error)")
                     throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
                 }
-                req.logger.debug("Container \(id) was already running or bootstrapped")
-                // Started by whoever won the race — the attach path — so join its run.
-                runEpoch = await DieEventOwnership.shared.beginRun(id: preStartSnapshot?.id ?? id)
+                req.logger.debug("Started container \(id)")
             }
+            // Joins the run an attached client (`docker run`, `docker start -a`) opened while the
+            // start booted with its pipes, so both observers land on the same run and one of them
+            // loses; otherwise this request opens the run.
+            let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
 
             let startedSnapshot = await ContainerStartRoute.performPostStartSetup(
                 id: id,
@@ -435,6 +432,17 @@ extension ContainerStartRoute {
             await broadcaster.broadcast(
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
+        }
+    }
+
+    /// Whether the container is gone; a lookup that fails for another reason says it is not.
+    static func isGone(_ id: String, client: ClientContainerProtocol) async -> Bool {
+        do {
+            return try await client.getContainer(id: id) == nil
+        } catch ClientContainerError.notFound {
+            return true
+        } catch {
+            return false
         }
     }
 

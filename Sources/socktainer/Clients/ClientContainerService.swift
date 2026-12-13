@@ -439,49 +439,77 @@ struct ClientContainerService: ClientContainerProtocol {
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
             if let attached {
-                attached.closeAll()
+                // `bootstrap` hands the fds to the XPC message, which closes its copies, before
+                // anything can fail; closing them again could close a reused fd.
+                attached.closeAfterHandoff()
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             // A container that is already booted was started by an earlier request.
-            if Self.isAlreadyStarted(error) { return }
+            if isBenignStartRace(error) { return }
             throw error
         }
 
-        let codeGeneration: Int
+        try await Self.launchBooted(process, containerId: container.id, hexId: hexContainerId, attached: attached)
+    }
+
+    /// Starts a booted container's init process and arranges for its exit code to be recorded:
+    /// by the attach stream when a client attached (`attached`), else by a background waiter.
+    ///
+    /// The previous run's exit code is cleared only once the init process is launched: a start
+    /// that fails, or loses the race to launch it (`isBenignStartRace`), leaves the winner's
+    /// run, its code and its waiter alone. A parked attach still gets the process.
+    ///
+    /// `beforeStart` is injectable for tests.
+    static func launchBooted(
+        _ process: any ClientProcess,
+        containerId: String,
+        hexId: String,
+        attached: StdioPipes?,
+        beforeStart: (String) async throws -> Void = { try await ExtraHostsFile.refresh(containerId: $0) }
+    ) async throws {
+        let launched: Bool
         do {
-            // Clear any exit code recorded by a previous run of this container so
-            // /wait blocks for the new init process rather than immediately
-            // returning the stale code (e.g. after a restart).
-            await ContainerExitCodeStore.shared.remove(id: container.id)
-            codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-            try await ExtraHostsFile.refresh(containerId: container.id)
-            try await process.start()
-            try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
-            // An automatic restart (the restart-policy observer marks the instance
-            // pending before it calls start) must spend one unit of the same durable
-            // budget instead of resetting it, so the retry count survives this daemon.
-            if await ContainerRestartState.shared.isPendingRestart(id: container.id) {
-                let attempt = await ContainerRestartState.shared.count(id: container.id)
-                try? await RestartPolicyOverrideStore.shared.recordRestarted(id: hexContainerId, attempt: attempt)
+            try await beforeStart(containerId)
+            do {
+                try await process.start()
+                launched = true
+            } catch  where isBenignStartRace(error) {
+                launched = false
+            }
+            if launched {
+                try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
+                // An automatic restart (the restart-policy observer marks the instance
+                // pending before it calls start) must spend one unit of the same durable
+                // budget instead of resetting it, so the retry count survives this daemon.
+                if await ContainerRestartState.shared.isPendingRestart(id: containerId) {
+                    let attempt = await ContainerRestartState.shared.count(id: containerId)
+                    try? await RestartPolicyOverrideStore.shared.recordRestarted(id: hexId, attempt: attempt)
+                }
             }
         } catch {
             if let attached {
                 attached.closeAfterHandoff()
-                await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
+                await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
             }
-            if Self.isAlreadyStarted(error) { return }
             throw error
         }
 
+        // Clear the exit code of the previous run so /wait blocks for this one rather than
+        // returning the stale code (e.g. after a restart). Before the attach handoff: its exit
+        // monitor records under the generation current when it begins.
+        if launched { await ContainerExitCodeStore.shared.remove(id: containerId) }
+        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: containerId)
+
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
-            await PendingAttachStart.shared.finish(containerId: container.id, result: .success(process))
+            await PendingAttachStart.shared.finish(containerId: containerId, result: .success(process))
             return
         }
+        // The winner's waiter records this run's exit.
+        guard launched else { return }
 
         // Wait for the init process in the background so we can capture its
         // real exit code without blocking the /start response.
-        let containerId = container.id
         let exitLogger = Logger(label: "socktainer.exitcode")
         Task.detached {
             let code = await ContainerExitCodeStore.resolveExitCode(logger: exitLogger) {
@@ -492,13 +520,8 @@ struct ClientContainerService: ClientContainerProtocol {
             guard await ContainerExitCodeStore.shared.set(id: containerId, code: code, generation: codeGeneration) else {
                 return
             }
-            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexContainerId, code: code)
+            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
         }
-    }
-
-    private static func isAlreadyStarted(_ error: Error) -> Bool {
-        let errorMessage = error.localizedDescription
-        return errorMessage.contains("booted") || errorMessage.contains("expected to be in created state")
     }
 
     func stop(id: String, signal: String?, timeout: Int?) async throws {
