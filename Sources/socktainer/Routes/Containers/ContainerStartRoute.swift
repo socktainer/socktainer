@@ -550,10 +550,10 @@ extension ContainerStartRoute {
     }
 
     /// moby's `exitUnknown`.
-    static let unknownExitCode: Int32 = 255
+    static let unknownExitCode: Int32 = 128
 
     /// moby's exit code for a container whose start failed: 127 when the executable is
-    /// missing, 126 when it may not be run, 255 otherwise. vmexec reports a missing
+    /// missing or a mount is not a directory, 126 when it may not be run, 128 otherwise. vmexec reports a missing
     /// executable as "failed to find target executable".
     static func startFailureExitCode(_ error: any Error) -> Int32 {
         let message = String(describing: error).lowercased()
@@ -568,6 +568,10 @@ extension ContainerStartRoute {
     static func startFailureReason(_ error: any Error, action: String = "start") -> String {
         let reason = "Failed to \(action) container: \(error)"
         let lowered = reason.lowercased()
+        if lowered.contains("not a directory") {
+            return reason
+                + ": Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"
+        }
         guard startFailureExitCode(error) == 127,
             !["executable file not found", "no such file or directory"].contains(where: lowered.contains)
         else { return reason }

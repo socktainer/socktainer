@@ -51,7 +51,7 @@ struct ContainerProcessExitMonitorTests {
             wait: {
                 // A restart's start failed while this run's exit was being resolved.
                 let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
-                _ = await ContainerExitCodeStore.shared.recordFailedStart(id: nativeId, code: 255, generation: generation)
+                _ = await ContainerExitCodeStore.shared.recordFailedStart(id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: generation)
                 return 0
             },
             hexId: hexId,
@@ -66,7 +66,7 @@ struct ContainerProcessExitMonitorTests {
         )
 
         #expect(code == 0)
-        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
         #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }

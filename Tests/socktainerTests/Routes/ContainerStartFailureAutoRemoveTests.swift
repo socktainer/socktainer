@@ -60,7 +60,7 @@ struct ContainerStartFailureAutoRemoveTests {
         #expect(await mock.deleted == [nativeId])
         #expect(await broadcaster.emittedRecently(id: hexId, action: "destroy", within: 60))
         #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: nativeId) == false)
-        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == 128)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }
 
@@ -73,7 +73,7 @@ struct ContainerStartFailureAutoRemoveTests {
 
         #expect(await mock.deleted == [container.id])
         #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: container), action: "destroy", within: 60))
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 128)
         await ContainerExitCodeStore.shared.remove(id: container.id)
         try await PreStartInjectionStore.shared.clear(containerId: container.id)
     }
@@ -87,7 +87,7 @@ struct ContainerStartFailureAutoRemoveTests {
         let (_, broadcaster) = try await startFailing(container, deleteError: ClientContainerError.notFound(id: container.id))
 
         #expect(await broadcaster.emittedRecently(id: hexId, action: "destroy", within: 60))
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 128)
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
@@ -101,7 +101,7 @@ struct ContainerStartFailureAutoRemoveTests {
         let (_, broadcaster) = try await startFailing(container, deleteError: StartFailed())
 
         #expect(await broadcaster.emittedRecently(id: hexId, action: "destroy", within: 60) == false)
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 255, "it stays, like any container whose start failed")
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 128, "it stays, like any container whose start failed")
         #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: container.id), "the exit observers still own the --rm mark")
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
@@ -129,9 +129,10 @@ struct ContainerStartFailureAutoRemoveTests {
             ("internalError: \"failed to find target executable nope\"", Int32(127)),
             ("exec: \"nope\": executable file not found in $PATH", Int32(127)),
             ("open /entry: permission denied", Int32(126)),
-            ("Exec format error", Int32(255)),
-            ("container web not found", Int32(255)),
-            ("vm failed to boot", Int32(255)),
+            ("mount /etc/hosts to /usr: not a directory", Int32(127)),
+            ("Exec format error", Int32(128)),
+            ("container web not found", Int32(128)),
+            ("vm failed to boot", Int32(128)),
         ])
     func exitCodes(message: String, code: Int32) {
         struct Failure: Error, CustomStringConvertible { let description: String }
@@ -148,6 +149,10 @@ struct ContainerStartFailureAutoRemoveTests {
             ("exec: \"nope\": executable file not found in $PATH", "Failed to start container: exec: \"nope\": executable file not found in $PATH"),
             ("stat /nope: no such file or directory", "Failed to start container: stat /nope: no such file or directory"),
             ("Exec format error", "Failed to start container: Exec format error"),
+            (
+                "mount /etc/hosts to /usr: not a directory",
+                "Failed to start container: mount /etc/hosts to /usr: not a directory: Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"
+            ),
         ])
     func reasons(message: String, reason: String) {
         struct Failure: Error, CustomStringConvertible { let description: String }
@@ -161,7 +166,7 @@ struct ContainerStartFailureAutoRemoveTests {
 
         #expect(await mock.deleted.isEmpty)
         #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: container), action: "destroy", within: 60) == false)
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 128)
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
@@ -184,7 +189,7 @@ struct ContainerStartFailureAutoRemoveTests {
         let (mock, _) = try await startFailing(container, restartError: Self.restartStartFailed)
 
         #expect(await mock.deleted.isEmpty)
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 255)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 128)
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
@@ -248,23 +253,23 @@ struct ContainerExitCodeStoreFailedStartTests {
         await store.set(id: "c", code: 3)
         await store.remove(id: "c")  // the failed start got past bootstrap
         let generation = await store.currentGeneration(id: "c")
-        #expect(await store.recordFailedStart(id: "c", code: 255, generation: generation) == 3)
+        #expect(await store.recordFailedStart(id: "c", code: 128, generation: generation) == 3)
     }
 
-    @Test("a missing executable replaces an earlier code; 0 is replaced by 255")
+    @Test("a missing executable replaces an earlier code; 0 is replaced by 128")
     func replacesCode() async {
         let store = ContainerExitCodeStore()
         await store.set(id: "c", code: 3)
         #expect(await store.recordFailedStart(id: "c", code: 127, generation: await store.currentGeneration(id: "c")) == 127)
         await store.set(id: "d", code: 0)
-        #expect(await store.recordFailedStart(id: "d", code: 255, generation: await store.currentGeneration(id: "d")) == 255)
+        #expect(await store.recordFailedStart(id: "d", code: 128, generation: await store.currentGeneration(id: "d")) == 128)
     }
 
     @Test("the wait-failure sentinel is not kept: it stands for an unknown code")
     func sentinelNotKept() async {
         let store = ContainerExitCodeStore()
         await store.set(id: "c", code: ContainerExitCodeStore.waitFailureSentinel)
-        #expect(await store.recordFailedStart(id: "c", code: 255, generation: await store.currentGeneration(id: "c")) == 255)
+        #expect(await store.recordFailedStart(id: "c", code: 128, generation: await store.currentGeneration(id: "c")) == 128)
     }
 
     @Test("a container reusing a deleted one's name keeps none of its codes")
@@ -273,7 +278,7 @@ struct ContainerExitCodeStoreFailedStartTests {
         await store.set(id: "c", code: 1)
         await store.remove(id: "c")  // a start of the deleted container
         await store.forget(id: "c")  // created again under the same name
-        #expect(await store.recordFailedStart(id: "c", code: 255, generation: await store.currentGeneration(id: "c")) == 255)
+        #expect(await store.recordFailedStart(id: "c", code: 128, generation: await store.currentGeneration(id: "c")) == 128)
     }
 
     @Test("a start that began since the generation was read wins")
@@ -281,7 +286,7 @@ struct ContainerExitCodeStoreFailedStartTests {
         let store = ContainerExitCodeStore()
         let generation = await store.currentGeneration(id: "c")
         await store.remove(id: "c")
-        #expect(await store.recordFailedStart(id: "c", code: 255, generation: generation) == nil)
+        #expect(await store.recordFailedStart(id: "c", code: 128, generation: generation) == nil)
         #expect(await store.get(id: "c") == nil)
     }
 
@@ -291,10 +296,10 @@ struct ContainerExitCodeStoreFailedStartTests {
         await store.set(id: "c", code: 0)
         let runGeneration = await store.currentGeneration(id: "c")
         let baseline = await store.nextExitBaseline(id: "c")
-        _ = await store.recordFailedStart(id: "c", code: 255, generation: runGeneration)
-        #expect(await store.get(id: "c", after: baseline) == 255)
+        _ = await store.recordFailedStart(id: "c", code: 128, generation: runGeneration)
+        #expect(await store.get(id: "c", after: baseline) == 128)
         #expect(await store.set(id: "c", code: 0, generation: runGeneration) == false)
-        #expect(await store.get(id: "c") == 255)
+        #expect(await store.get(id: "c") == 128)
     }
 }
 
