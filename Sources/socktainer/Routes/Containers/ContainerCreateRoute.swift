@@ -513,7 +513,9 @@ extension ContainerCreateRoute {
                 ExposedPorts: Array(Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys)).sorted(),
                 Volumes: Array(Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys)).sorted(),
                 ImageLabels: imageConfig?.labels ?? [:],
-                ImageStopSignal: imageConfig?.stopSignal
+                ImageStopSignal: imageConfig?.stopSignal,
+                // moby commits the env as requested, not as rewritten.
+                Env: finalEnv == mergedEnv ? nil : mergedEnv
             )
             // Request labels of the record's keys cannot stand in for it.
             containerLabels = containerLabels.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }

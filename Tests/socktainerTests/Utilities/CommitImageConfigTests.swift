@@ -97,6 +97,20 @@ struct CommitImageConfigTests {
         #expect(config.stopSignal == "SIGQUIT")
     }
 
+    @Test("the env recorded before the create route's rewrites is committed, not the rewritten one")
+    func recordedEnvWins() {
+        var container = makeProcessSnapshot(executable: "/bin/sh", arguments: [])
+        container.configuration.initProcess.environment = ["DB=postgres://192.168.64.1:5432"]
+        var record = CommitImageConfig.CreateRecord(
+            Entrypoint: [], Cmd: ["/bin/sh"], ExposedPorts: [], Volumes: [], ImageLabels: [:], ImageStopSignal: nil)
+        container.configuration.labels = record.labels()
+        #expect(CommitImageConfig.fromContainer(container, image: nil).env == ["DB=postgres://192.168.64.1:5432"])
+
+        record.Env = ["DB=postgres://127.0.0.1:5432"]
+        container.configuration.labels = record.labels()
+        #expect(CommitImageConfig.fromContainer(container, image: nil).env == ["DB=postgres://127.0.0.1:5432"])
+    }
+
     @Test("without a record the source image's labels and stop signal are used")
     func sourceImageLabelsAndStopSignal() {
         var container = makeProcessSnapshot(executable: "/bin/sh", arguments: [])

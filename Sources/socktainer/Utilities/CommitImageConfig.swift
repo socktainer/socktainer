@@ -15,6 +15,8 @@ enum CommitImageConfig {
         var ImageLabels: [String: String]
         /// The image's STOPSIGNAL; a requested one is on the container.
         var ImageStopSignal: String?
+        /// Env before the create route's opt-in rewrites; nil when none applied.
+        var Env: [String]? = nil
 
         /// The record as labels: `label`, then `label.1`, `label.2`, ... for what does not
         /// fit within Apple Container's label length limit.
@@ -72,7 +74,7 @@ enum CommitImageConfig {
 
         var config = SynthesizedImageConfig()
         config.user = userString(process.user)
-        config.env = process.environment
+        config.env = record?.Env ?? process.environment
         // Apple Container stores the default working directory as "/"; moby leaves it unset.
         config.workingDir = ["", "/"].contains(process.workingDirectory) ? nil : process.workingDirectory
         config.stopSignal = container.configuration.stopSignal ?? record?.ImageStopSignal ?? image?.stopSignal
