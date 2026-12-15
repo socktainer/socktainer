@@ -202,7 +202,7 @@ extension ContainerInspectRoute {
 
             // Recorded when the init process exits; absent for a container that never ran
             // under this daemon, which Docker reports as 0.
-            let exitCode = container.status == .stopped ? Int(await ContainerExitCodeStore.shared.get(id: container.id) ?? 0) : 0
+            let exitCode = container.status == .stopped ? Int(await ContainerExitCodeStore.shared.lastRecorded(id: container.id) ?? 0) : 0
 
             let containerState: ContainerState = ContainerState(
                 Status: isPendingRestart ? "restarting" : container.mobyState,

@@ -48,6 +48,26 @@ struct ContainerExitCodeStoreTests {
         let code = await waiter.value
         #expect(code == 42, "must deliver the recorded code, not a 0 fallback")
     }
+
+    @Test("a launch that loses the race keeps the previous code hidden; a failed one shows it")
+    func launchOutcomes() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "lost", code: 9)
+        await store.beginLaunch(id: "lost")
+        await store.endLaunch(id: "lost", .lostRace)
+        #expect(await store.get(id: "lost") == nil)
+        #expect(await store.lastRecorded(id: "lost") == 9)
+        await store.set(id: "lost", code: 3)
+        #expect(await store.get(id: "lost") == 3)
+
+        await store.set(id: "failed", code: 9)
+        await store.beginLaunch(id: "failed")
+        await store.beginLaunch(id: "failed")
+        await store.endLaunch(id: "failed", .failed)
+        #expect(await store.get(id: "failed") == nil, "another launch is still in flight")
+        await store.endLaunch(id: "failed", .failed)
+        #expect(await store.get(id: "failed") == 9)
+    }
 }
 
 private struct WaitError: Error {}

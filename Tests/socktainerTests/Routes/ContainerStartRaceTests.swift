@@ -131,41 +131,56 @@ private actor ReadsDuringStart {
 struct LaunchBootedRaceTests {
     static let lostRace = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: running")
 
+    /// Begins the launch as `startInternal` does before bootstrap, then launches.
+    private func launch(
+        _ process: RacingProcess, _ id: String, attached: StdioPipes? = nil,
+        beforeStart: (String) async throws -> Void = { _ in }
+    ) async throws {
+        await ContainerExitCodeStore.shared.beginLaunch(id: id)
+        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: attached, beforeStart: beforeStart)
+    }
+
     @Test("leaves the winner's run alone: its exit code and its waiter's generation")
     func leavesWinnerAlone() async throws {
         let id = "launch-race-wait"
         let generation = await ContainerExitCodeStore.shared.currentGeneration(id: id)
-        let process = RacingProcess(startError: Self.lostRace, code: 7)
-        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
+        try await launch(RacingProcess(startError: Self.lostRace, code: 7), id)
         #expect(await ContainerExitCodeStore.shared.set(id: id, code: 3, generation: generation))
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 
     @Test(
-        "hides the previous run's code while launching; a lost race then shows the winner's",
+        "hides the previous run's code from a launch until the new run records its own",
         arguments: [nil, lostRace] as [(any Error)?])
-    func hidesCodeWhileLaunching(startError: (any Error)?) async throws {
+    func hidesPreviousCode(startError: (any Error)?) async throws {
         // Cases run in parallel: one container each.
         let id = startError == nil ? "launch-hides-code" : "launch-hides-code-lost"
         await ContainerExitCodeStore.shared.set(id: id, code: 9)
         let seen = ReadsDuringStart()
         var process = RacingProcess(startError: startError, code: 7)
-        process.onStart = { await seen.record(await ContainerExitCodeStore.shared.get(id: id)) }
-        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
-        #expect(await seen.codes == [nil])
-        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 9))
+        process.onStart = {
+            await seen.record(await ContainerExitCodeStore.shared.get(id: id))
+            await seen.record(await ContainerExitCodeStore.shared.lastRecorded(id: id))
+        }
+        try await launch(process, id)
+        #expect(await seen.codes == [nil, 9])
+        if startError != nil {
+            // Lost: the winner's run, not this one, records the next code.
+            #expect(await ContainerExitCodeStore.shared.get(id: id) == nil)
+            await ContainerExitCodeStore.shared.set(id: id, code: 3)
+        }
+        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 3))
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 
-    @Test("a start that fails before launching leaves the previous run's code")
-    func failureKeepsCode() async throws {
-        let id = "launch-fails-early"
+    @Test("a start that fails leaves the previous run's code", arguments: [true, false])
+    func failureKeepsCode(beforeStartFails: Bool) async throws {
+        let id = beforeStartFails ? "launch-fails-early" : "launch-fails-start"
         await ContainerExitCodeStore.shared.set(id: id, code: 9)
-        let process = RacingProcess(startError: nil, code: 7)
+        let error = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: stopped")
+        let process = RacingProcess(startError: beforeStartFails ? nil : error, code: 7)
         await #expect(throws: ContainerizationError.self) {
-            try await ClientContainerService.launchBooted(
-                process, containerId: id, hexId: id, attached: nil,
-                beforeStart: { _ in throw ContainerizationError(.internalError, message: "lookup failed") })
+            try await launch(process, id) { _ in if beforeStartFails { throw error } }
         }
         #expect(await ContainerExitCodeStore.shared.get(id: id) == 9)
         await ContainerExitCodeStore.shared.remove(id: id)
@@ -178,8 +193,7 @@ struct LaunchBootedRaceTests {
         let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
         #expect(await PendingAttachStart.shared.adopt(containerId: id, token: token))
         let claimed = try #require(await PendingAttachStart.shared.claim(containerId: id))
-        let process = RacingProcess(startError: Self.lostRace, code: 0)
-        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: claimed, beforeStart: { _ in })
+        try await launch(RacingProcess(startError: Self.lostRace, code: 0), id, attached: claimed)
         let started = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
         #expect(started.id == "init")
         pipes.closeAll()
@@ -195,7 +209,7 @@ struct LaunchBootedRaceTests {
         let error = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: stopped")
         let process = RacingProcess(startError: error, code: 0)
         await #expect(throws: ContainerizationError.self) {
-            try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: claimed, beforeStart: { _ in })
+            try await launch(process, id, attached: claimed)
         }
         await #expect(throws: ContainerizationError.self) {
             _ = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
