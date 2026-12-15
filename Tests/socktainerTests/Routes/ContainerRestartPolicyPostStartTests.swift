@@ -423,6 +423,11 @@ struct ContainerRestartPolicyPostStartTests {
         try await startWithDNS(mock, nativeId: nativeId, dnsServer: dnsServer)
         #expect(dnsServer.listEntries()[nativeId] == "192.168.65.91")
 
+        // Widen the backoff the observer will sleep for from the base 100ms to 1.6s (the
+        // crash-loop doubling), so the stop below lands inside it even on a loaded runner.
+        for _ in 0..<4 {
+            _ = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(id: nativeId, ranAtLeast10Seconds: false)
+        }
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
         // The observer marks the restart pending just before its backoff sleep; a stop then
         // cancels it when the sleep ends.
@@ -451,8 +456,9 @@ struct ContainerRestartPolicyPostStartTests {
 
         await mock.setSnapshot(try makeSnapshot(nativeId: nativeId, ip: "192.168.65.93", network: network, restartPolicyName: "always"))
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
-        let refreshed = try await pollUntil(timeoutSeconds: 5) { dnsServer.listEntries()[nativeId] == "192.168.65.93" }
-        try #require(refreshed)
+        // The connected aliases are replayed after the container name, so wait for the alias itself.
+        let refreshed = try await pollUntil(timeoutSeconds: 5) { dnsServer.listEntries()["connected-api"] == "192.168.65.93" }
+        try #require(refreshed, "the connected alias must be re-registered with the new address")
 
         // Removing the restarted run's address must leave nothing: the old address was replaced.
         dnsServer.unregisterIfOwned(hostname: "connected-api", expectedIP: "192.168.65.93")
