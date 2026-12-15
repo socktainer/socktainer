@@ -619,6 +619,47 @@ struct SocktainerDNSMultiHomedTests {
         #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5])
     }
 
+    @Test("Two containers sharing a name on one network: the newest answers, the other survives its removal (#579)")
+    func sharedNameOnOneNetworkKeepsBothOwners() {
+        let server = SocktainerDNSServer()
+        // Compose replicas: both carry the service name on the project network.
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6])
+
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.6")
+        #expect(
+            server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5],
+            "the remaining replica still answers")
+
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == nil)
+    }
+
+    @Test("A container re-registering with a new address replaces its own old entry")
+    func reregistrationWithNewAddressReplacesOwnEntry() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5", container: "web-1")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6", container: "web-2")
+        // web-1 restarts with a fresh lease, without being unregistered first.
+        server.register(hostname: "web", ips: ["192.168.10.7/24"], owner: "192.168.10.7", container: "web-1")
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.7")
+        #expect(
+            server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6],
+            "web-1's pre-restart address must not resurface")
+    }
+
+    @Test("A container re-registering on a subnet replaces only its own entry there")
+    func reregistrationReplacesOnlyOwnEntry() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        server.register(hostname: "web", ips: ["192.168.10.6/24"], owner: "192.168.10.6")
+        server.register(hostname: "web", ips: ["192.168.10.5/24"], owner: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 5], "re-registered last, so newest")
+        server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 10, 6])
+    }
+
     @Test("Registering a second network for a hostname does not evict the first")
     func registeringSecondNetworkKeepsFirst() {
         let server = SocktainerDNSServer()

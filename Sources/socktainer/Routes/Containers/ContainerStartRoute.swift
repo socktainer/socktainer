@@ -769,7 +769,7 @@ extension ContainerStartRoute {
             attachments: attachments
         )
         for registration in registrations {
-            dnsServer.register(hostname: registration.hostname, ips: registration.cidrs, owner: owner)
+            dnsServer.register(hostname: registration.hostname, ips: registration.cidrs, owner: owner, container: container.id)
             logger.info("[dns] registered '\(registration.hostname)' → \(registration.cidrs.joined(separator: ", "))")
         }
     }

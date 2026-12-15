@@ -31,11 +31,14 @@ final class SocktainerDNSServer: @unchecked Sendable {
     /// `subnet` is nil for a bare-IP registration. `owner` is the container's primary
     /// address (by default the first of the registering batch), so `unregisterIfOwned`
     /// removes all of a container's addresses, and entries sharing an owner tell which
-    /// networks that container is on.
+    /// networks that container is on. `container` is the registering container's id, when
+    /// known, so a container that re-registers with a new address (a restart's fresh lease)
+    /// replaces its own earlier entry instead of leaving it behind.
     private struct AddressEntry {
         let ip: [UInt8]
         let subnet: Subnet?
         let owner: [UInt8]
+        let container: String?
     }
 
     private let lock = NSLock()
@@ -93,13 +96,18 @@ final class SocktainerDNSServer: @unchecked Sendable {
     }
 
     /// Registers one container's addresses for `hostname`, each optionally a CIDR such as
-    /// "192.168.1.5/24". An address replaces any entry on the same subnet (bare IPs share
-    /// one slot) and is added alongside entries on other subnets.
+    /// "192.168.1.5/24". An address replaces the same owner's entry on that subnet and is
+    /// kept alongside other owners' entries there (bare IPs share one slot). Lookups answer
+    /// with the newest entry, so when two containers share a name on one network (Compose
+    /// replicas, a recreate) the older one resurfaces if the newer is unregistered, instead
+    /// of the name vanishing while a container that holds it still runs (#579).
     ///
     /// `owner` is the container's primary address, which `unregisterIfOwned` is later called
     /// with. It defaults to the first of `ips`; pass it when `ips` holds only some of the
-    /// container's networks, as for a network-scoped alias.
-    func register(hostname: String, ips: [String], owner explicitOwner: String? = nil) {
+    /// container's networks, as for a network-scoped alias. `container` identifies the
+    /// registering container, so its entry on a subnet is replaced even after its address
+    /// changed.
+    func register(hostname: String, ips: [String], owner explicitOwner: String? = nil, container: String? = nil) {
         let parsed = ips.compactMap(Self.parseIPv4WithSubnet)
         guard let first = parsed.first?.address else { return }
         let owner = explicitOwner.flatMap { Self.parseIPv4($0) } ?? first
@@ -108,8 +116,13 @@ final class SocktainerDNSServer: @unchecked Sendable {
         let key = Self.normalize(hostname)
         var routes = entries[key] ?? []
         for (addr, subnet) in parsed {
-            routes.removeAll { $0.subnet == subnet }
-            routes.append(AddressEntry(ip: addr, subnet: subnet, owner: owner))
+            routes.removeAll { entry in
+                guard entry.subnet == subnet else { return false }
+                if subnet == nil || entry.owner == owner { return true }
+                if let container, entry.container == container { return true }
+                return false
+            }
+            routes.append(AddressEntry(ip: addr, subnet: subnet, owner: owner, container: container))
         }
         entries[key] = routes
         log.info("[dns] registered \(key) → \(ips.joined(separator: ", "))")
@@ -151,8 +164,8 @@ final class SocktainerDNSServer: @unchecked Sendable {
     }
 
     /// The address of `hostname` for a query from `clientIP` (the querying sidecar), in order:
-    /// the entry on the subnet containing `clientIP`; else the first entry on a subnet that
-    /// some container on `clientIP`'s subnet is also attached to; else a bare-IP entry.
+    /// the newest entry on the subnet containing `clientIP`; else the newest entry on a subnet
+    /// that some container on `clientIP`'s subnet is also attached to; else a bare-IP entry.
     /// Nil otherwise: the name isn't on any network the querying side can reach.
     /// `hostname` must already be normalized.
     ///
@@ -162,11 +175,11 @@ final class SocktainerDNSServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let routes = entries[hostname] else { return nil }
-        if let match = routes.first(where: { Self.contains($0.subnet, clientIP) }) {
+        if let match = routes.last(where: { Self.contains($0.subnet, clientIP) }) {
             return match.ip
         }
         let reachable = reachableSubnetsLocked(from: clientIP)
-        if let shared = routes.first(where: { $0.subnet.map(reachable.contains) ?? false }) {
+        if let shared = routes.last(where: { $0.subnet.map(reachable.contains) ?? false }) {
             return shared.ip
         }
         return routes.first { $0.subnet == nil }?.ip

@@ -43,7 +43,7 @@ struct NetworkConnectRoute: RouteCollection {
                 // Registered on every attachment, primary first, as create-time aliases are,
                 // so the cleanup paths' ownership check by primary IP matches them.
                 for name in aliases {
-                    dnsServer.register(hostname: name, ips: cidrs)
+                    dnsServer.register(hostname: name, ips: cidrs, container: container.id)
                 }
             }
             return Response(status: .ok)
