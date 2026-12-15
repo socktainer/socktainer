@@ -129,14 +129,14 @@ struct ClientVolumeService: ClientVolumeProtocol {
         return Self.convert(result)
     }
 
-    private static func convert(_ v: ContainerResource.VolumeConfiguration) -> Volume {
+    static func convert(_ v: ContainerResource.VolumeConfiguration) -> Volume {
         Volume(
             Name: v.name,
             Driver: v.driver,
             Mountpoint: v.source,
             CreatedAt: ISO8601DateFormatter().string(from: v.creationDate),
             Status: nil,  // we have no mechanism to report status for the time being
-            Labels: LabelNormalization.restore(v.labels),
+            Labels: LabelNormalization.restore(v.labels, hidingCreateRecord: false),
             Scope: "local",  // Assuming local for now
             ClusterVolume: nil,
             Options: v.options,

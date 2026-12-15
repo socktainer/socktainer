@@ -156,6 +156,16 @@ struct CommitImageConfigTests {
         #expect(restored == ["app": "web"])
     }
 
+    @Test("volume and network labels keep a user label named like the create record")
+    func recordKeptForOtherResources() {
+        let labels = [CommitImageConfig.CreateRecord.label: "mine"]
+        #expect(LabelNormalization.restore(labels, hidingCreateRecord: false) == labels)
+        #expect(
+            ClientVolumeService.convert(
+                ContainerResource.VolumeConfiguration(name: "v", source: "/tmp/v", labels: labels)
+            ).Labels == labels)
+    }
+
     @Test("a published port range exposes every port in it")
     func publishedPortRange() throws {
         var container = makeProcessSnapshot(executable: "/bin/sh", arguments: [])

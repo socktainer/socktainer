@@ -127,11 +127,14 @@ enum LabelNormalization {
     /// Restores original label keys using the hidden mapping label, then strips it.
     /// Resources created before this feature have no mapping → returns labels unchanged
     /// (the mapping key is always stripped regardless).
-    static func restore(_ labels: [String: String]) -> [String: String] {
+    /// `hidingCreateRecord` is for containers: other resources keep a user label of that key.
+    static func restore(_ labels: [String: String], hidingCreateRecord: Bool = true) -> [String: String] {
         var labelsWithoutMappingKey = labels
         labelsWithoutMappingKey.removeValue(forKey: mappingKey)
-        // Internal, and large: kept out of inspect, list and events.
-        labelsWithoutMappingKey = labelsWithoutMappingKey.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
+        if hidingCreateRecord {
+            // Internal, and large: kept out of inspect, list and events.
+            labelsWithoutMappingKey = labelsWithoutMappingKey.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
+        }
 
         guard let mappingJSON = labels[mappingKey],
             let mappingData = mappingJSON.data(using: .utf8),
