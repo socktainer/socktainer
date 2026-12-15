@@ -658,38 +658,10 @@ extension ContainerStartRoute {
             // container's attachments qualify, rather than falling back to the first attachment.
             let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: snapshot)
             if !cidrs.isEmpty {
-                let addresses = cidrs.joined(separator: ", ")
-                if !snapshot.id.isEmpty {
-                    dnsServer.register(hostname: snapshot.id, ips: cidrs)
-                    logger.info("[dns] registered container name '\(snapshot.id)' → \(addresses)")
-                }
-
-                // Names stored at create time (Compose service aliases via socktainer.dns.names)
-                if let namesLabel = snapshot.configuration.labels["socktainer.dns.names"] {
-                    for name in namesLabel.split(separator: ",").map(String.init) where !name.isEmpty {
-                        dnsServer.register(hostname: name, ips: cidrs)
-                    }
-                }
-
-                // Register Docker Compose service names so that containers in the same
-                // project can resolve each other by service name (e.g. "db") or the
-                // project-qualified form (e.g. "db.myapp").
-                //
-                // The qualified form (service.project) matches Docker's own DNS behaviour
-                // and avoids collisions when multiple Compose projects run concurrently.
-                if let serviceName = snapshot.configuration.labels["com.docker.compose.service"],
-                    !serviceName.isEmpty
-                {
-                    dnsServer.register(hostname: serviceName, ips: cidrs)
-                    if let projectName = snapshot.configuration.labels["com.docker.compose.project"],
-                        !projectName.isEmpty
-                    {
-                        dnsServer.register(hostname: "\(serviceName).\(projectName)", ips: cidrs)
-                        logger.info("[dns] registered compose aliases '\(serviceName)' and '\(serviceName).\(projectName)' → \(addresses)")
-                    } else {
-                        logger.info("[dns] registered compose alias '\(serviceName)' → \(addresses)")
-                    }
-                }
+                // The container name on every network; endpoint aliases and the Compose
+                // service name only on the networks they were given for (#579); the
+                // project-qualified "service.project" on every network.
+                ContainerStartRoute.registerDNSNames(container: snapshot, dnsServer: dnsServer, logger: logger)
                 let connected = ConnectedNetworkAliases.shared.all(nativeId: snapshot.id)
                 if !connected.isEmpty, let primary = ContainerStartRoute.dnsAttachmentIP(in: snapshot) {
                     ConnectedNetworkAliases.shared.setOwner(nativeId: snapshot.id, ip: primary)
@@ -724,7 +696,8 @@ extension ContainerStartRoute {
             let dnsManager = req.application.storage[NetworkDNSManagerKey.self],
             let network = sidecarNetwork(
                 configuredNetworks: container.configuration.networks.map { $0.network },
-                roleLabel: container.configuration.labels[NetworkDNSManager.roleLabel]
+                roleLabel: container.configuration.labels[NetworkDNSManager.roleLabel],
+                recorded: container.configuration.labels[NetworkScopedDNSNames.sidecarNetworkLabel]
             )
         else { return }
         do {
@@ -734,8 +707,12 @@ extension ContainerStartRoute {
         }
     }
 
-    static func sidecarNetwork(configuredNetworks: [String], roleLabel: String?) -> String? {
+    /// The network whose DNS sidecar to ensure before start: the one recorded at create
+    /// (`NetworkScopedDNSNames.sidecarNetworkLabel`) while the container is still on it,
+    /// else the first user-defined network.
+    static func sidecarNetwork(configuredNetworks: [String], roleLabel: String?, recorded: String? = nil) -> String? {
         if roleLabel == NetworkDNSManager.dnsRole { return nil }
+        if let recorded, !NetworkScopedDNSNames.isReserved(recorded), configuredNetworks.contains(recorded) { return recorded }
         let reserved: Set<String> = ["default", "bridge", "host", "none"]
         return configuredNetworks.first { !$0.isEmpty && !reserved.contains($0) }
     }
@@ -769,19 +746,31 @@ extension ContainerStartRoute {
     static func registerDNSAliasesOnResume(container: ContainerSnapshot, dnsServer: SocktainerDNSServer, logger: Logger) {
         let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: container)
         guard !cidrs.isEmpty else { return }
-
-        dnsServer.register(hostname: container.id, ips: cidrs)
-        if let namesLabel = container.configuration.labels["socktainer.dns.names"] {
-            for name in namesLabel.split(separator: ",").map(String.init) where !name.isEmpty {
-                dnsServer.register(hostname: name, ips: cidrs)
-            }
-        }
-        if let serviceName = container.configuration.labels["com.docker.compose.service"], !serviceName.isEmpty {
-            dnsServer.register(hostname: serviceName, ips: cidrs)
-            if let projectName = container.configuration.labels["com.docker.compose.project"], !projectName.isEmpty {
-                dnsServer.register(hostname: "\(serviceName).\(projectName)", ips: cidrs)
-            }
-        }
+        registerDNSNames(container: container, dnsServer: dnsServer, logger: logger)
         logger.info("[dns] re-registered '\(container.id)' → \(cidrs.joined(separator: ", ")) on resume")
+    }
+
+    /// Every non-reserved attachment as (network, "address/prefix"), in `dnsAttachmentCIDRs` order.
+    static func dnsAttachments(in snapshot: ContainerSnapshot?) -> [(network: String, cidr: String)] {
+        (snapshot?.networks ?? [])
+            .filter { !NetworkScopedDNSNames.isReserved($0.network) }
+            .map { (network: $0.network, cidr: $0.ipv4Address.description) }
+    }
+
+    /// Registers the names `NetworkScopedDNSNames.registrations` gives for `container`, all
+    /// owned by its primary address so `unregisterIfOwned` removes them whichever networks
+    /// each name was registered on.
+    static func registerDNSNames(container: ContainerSnapshot, dnsServer: SocktainerDNSServer, logger: Logger) {
+        let attachments = dnsAttachments(in: container)
+        guard let owner = attachments.first?.cidr else { return }
+        let registrations = NetworkScopedDNSNames.registrations(
+            containerName: container.id,
+            labels: container.configuration.labels,
+            attachments: attachments
+        )
+        for registration in registrations {
+            dnsServer.register(hostname: registration.hostname, ips: registration.cidrs, owner: owner)
+            logger.info("[dns] registered '\(registration.hostname)' → \(registration.cidrs.joined(separator: ", "))")
+        }
     }
 }

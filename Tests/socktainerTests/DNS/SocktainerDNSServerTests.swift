@@ -606,13 +606,38 @@ struct SocktainerDNSMultiHomedTests {
         #expect(server.lookupAddress("web", clientIP: [192, 168, 20, 42]) == [192, 168, 20, 7], "netB's entry must be untouched")
     }
 
-    @Test("Falls back to the first-registered address when no subnet matches")
-    func fallsBackToFirstRegisteredAddressWhenNoSubnetMatches() {
+    @Test("Doesn't answer a client whose network shares nothing with the name's networks (#579)")
+    func noAnswerWhenNoSubnetIsReachable() {
         let server = SocktainerDNSServer()
         server.register(hostname: "web", ips: ["192.168.10.5/24", "192.168.20.7/24"])
 
-        #expect(server.lookupAddress("web", clientIP: [10, 0, 0, 1]) == [192, 168, 10, 5])
+        #expect(server.lookupAddress("web", clientIP: [10, 0, 0, 1]) == nil)
         #expect(server.listEntries()["web"] == "192.168.10.5")
+    }
+
+    @Test("Answers from a network that a container on the client's network is also on")
+    func answersFromNetworkSharedWithClientsNetwork() {
+        let server = SocktainerDNSServer()
+        // "client" is on 30 and 20; "web" is on 10 and 20. A query relayed from 30 gets web's 20 address.
+        server.register(hostname: "client", ips: ["192.168.30.4/24", "192.168.20.4/24"])
+        server.register(hostname: "web", ips: ["192.168.10.5/24", "192.168.20.7/24"])
+
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 30, 2]) == [192, 168, 20, 7])
+    }
+
+    @Test("A bare-IP registration still answers any client")
+    func bareIPAnswersAnyClient() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "legacy", ip: "192.168.10.5")
+        #expect(server.lookupAddress("legacy", clientIP: [10, 0, 0, 1]) == [192, 168, 10, 5])
+    }
+
+    @Test("An explicit owner lets unregisterIfOwned remove a name registered on only some networks")
+    func explicitOwnerRemovesPartialRegistration() {
+        let server = SocktainerDNSServer()
+        server.register(hostname: "db", ips: ["192.168.20.7/24"], owner: "192.168.10.5/24")
+        server.unregisterIfOwned(hostname: "db", expectedIP: "192.168.10.5")
+        #expect(server.listEntries()["db"] == nil)
     }
 
     @Test("unregisterIfOwned with the first address removes every address of that container")
@@ -631,7 +656,7 @@ struct SocktainerDNSMultiHomedTests {
         server.unregisterIfOwned(hostname: "web", expectedIP: "192.168.10.5")
 
         #expect(server.listEntries()["web"] == "192.168.20.7")
-        #expect(server.lookupAddress("web", clientIP: [192, 168, 10, 99]) == [192, 168, 20, 7])
+        #expect(server.lookupAddress("web", clientIP: [192, 168, 20, 99]) == [192, 168, 20, 7])
     }
 
     // The test client always sends from 127.0.0.1. The loopback entry is registered first
