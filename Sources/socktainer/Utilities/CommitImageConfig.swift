@@ -11,32 +11,48 @@ enum CommitImageConfig {
         var Cmd: [String]
         var ExposedPorts: [String]
         var Volumes: [String]
-        /// The image's labels; the request's are on the container. nil when they did not fit.
-        var ImageLabels: [String: String]?
+        /// The image's labels; the request's are on the container.
+        var ImageLabels: [String: String]
         /// The image's STOPSIGNAL; a requested one is on the container.
         var ImageStopSignal: String?
 
-        /// The label value, within Apple Container's label length limit: image labels are
-        /// dropped first, then the whole record (commit then falls back to the source image).
-        func labelValue() -> String? {
-            var record = self
-            for attempt in 0..<2 {
-                if attempt == 1 { record.ImageLabels = nil }
-                guard let json = try? JSONEncoder().encode(record) else { return nil }
-                let value = String(decoding: json, as: UTF8.self)
-                if (try? ResourceLabels.validateLabel(key: Self.label, value: value)) != nil { return value }
+        /// The record as labels: `label`, then `label.1`, `label.2`, ... for what does not
+        /// fit within Apple Container's label length limit.
+        func labels() -> [String: String] {
+            guard let json = try? JSONEncoder().encode(self) else { return [:] }
+            var remaining = Substring(String(decoding: json, as: UTF8.self))
+            var result: [String: String] = [:]
+            var index = 0
+            while index == 0 || !remaining.isEmpty {
+                let key = index == 0 ? Self.label : "\(Self.label).\(index)"
+                let size = ResourceLabels.labelLengthMax - key.count - 1
+                result[key] = String(remaining.prefix(size))
+                remaining = remaining.dropFirst(size)
+                index += 1
             }
-            return nil
+            return result
+        }
+
+        /// Whether `key` is one of the labels `labels()` writes.
+        static func isRecordLabel(_ key: String) -> Bool {
+            key == label || (key.hasPrefix(label + ".") && Int(key.dropFirst(label.count + 1)) != nil)
         }
 
         static func read(_ container: ContainerSnapshot) -> CreateRecord? {
-            container.configuration.labels[label].flatMap { try? JSONDecoder().decode(CreateRecord.self, from: Data($0.utf8)) }
+            let labels = container.configuration.labels
+            guard var json = labels[label] else { return nil }
+            var index = 1
+            while let part = labels["\(label).\(index)"] {
+                json += part
+                index += 1
+            }
+            return try? JSONDecoder().decode(CreateRecord.self, from: Data(json.utf8))
         }
     }
 
-    /// Whether `fromContainer` needs the source image: no record, or one without the image's labels.
+    /// Whether `fromContainer` needs the source image: containers created before the record.
     static func needsSourceImage(_ container: ContainerSnapshot) -> Bool {
-        CreateRecord.read(container)?.ImageLabels == nil
+        CreateRecord.read(container) == nil
     }
 
     /// The source image's config: the fallback for what a `CreateRecord` lacks.

@@ -515,8 +515,9 @@ extension ContainerCreateRoute {
                 ImageLabels: imageConfig?.labels ?? [:],
                 ImageStopSignal: imageConfig?.stopSignal
             )
-            // Assigned even when nil so a request label of the same key cannot stand in for it.
-            containerLabels[CommitImageConfig.CreateRecord.label] = createRecord.labelValue()
+            // Request labels of the record's keys cannot stand in for it.
+            containerLabels = containerLabels.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
+            containerLabels.merge(createRecord.labels()) { _, record in record }
 
             // Apple Container has no native restart-policy concept; persist the requested
             // policy the same way as Healthcheck so the start route's die observer can honor it.

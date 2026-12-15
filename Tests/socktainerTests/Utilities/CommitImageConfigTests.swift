@@ -86,7 +86,7 @@ struct CommitImageConfigTests {
         let record = CommitImageConfig.CreateRecord(
             Entrypoint: [], Cmd: ["sh", "-c", "true"], ExposedPorts: ["9000/tcp"], Volumes: ["/cache"],
             ImageLabels: ["from": "image", "both": "image"], ImageStopSignal: "SIGQUIT")
-        container.configuration.labels = [CommitImageConfig.CreateRecord.label: try #require(record.labelValue()), "both": "container"]
+        container.configuration.labels = record.labels().merging(["both": "container"]) { _, new in new }
 
         let config = CommitImageConfig.fromContainer(container, image: .init(entrypoint: ["/docker-entrypoint.sh"]))
         #expect(config.entrypoint == nil)
@@ -107,20 +107,26 @@ struct CommitImageConfigTests {
         #expect(config.stopSignal == "SIGQUIT")
     }
 
-    @Test("an oversized record drops image labels first, then is not stored")
-    func recordLabelValueStaysWithinLimit() throws {
-        var record = CommitImageConfig.CreateRecord(
-            Entrypoint: ["/e"], Cmd: [], ExposedPorts: [], Volumes: [],
+    @Test("an oversized record is split over labels within the length limit and read back whole")
+    func oversizedRecordSplitsOverLabels() throws {
+        let record = CommitImageConfig.CreateRecord(
+            Entrypoint: ["/e"], Cmd: [String(repeating: "y", count: 5000)],
+            ExposedPorts: (1...1000).map { "\($0)/tcp" }, Volumes: ["/cache"],
             ImageLabels: ["big": String(repeating: "x", count: 5000)], ImageStopSignal: nil)
-        let value = try #require(record.labelValue())
-        #expect(!value.contains("big"))
+        let labels = record.labels()
+        #expect(labels.count > 1)
+        for (key, value) in labels {
+            #expect(CommitImageConfig.CreateRecord.isRecordLabel(key))
+            try ResourceLabels.validateLabel(key: key, value: value)
+        }
         var container = makeProcessSnapshot(executable: "/e", arguments: [])
-        container.configuration.labels = [CommitImageConfig.CreateRecord.label: value]
-        #expect(CommitImageConfig.needsSourceImage(container), "dropped image labels come from the source image")
-        let config = CommitImageConfig.fromContainer(container, image: .init(labels: ["from": "image"]))
-        #expect(config.labels == ["from": "image"])
-        record.Cmd = [String(repeating: "y", count: 5000)]
-        #expect(record.labelValue() == nil)
+        container.configuration.labels = labels
+        #expect(CommitImageConfig.CreateRecord.read(container) == record)
+        #expect(!CommitImageConfig.needsSourceImage(container))
+        let config = CommitImageConfig.fromContainer(container, image: nil)
+        #expect(config.exposedPorts.count == 1000)
+        #expect(config.volumes == ["/cache"])
+        #expect(config.labels == ["big": String(repeating: "x", count: 5000)])
     }
 
     @Test("a partial requested healthcheck is merged over the container's")
@@ -144,7 +150,9 @@ struct CommitImageConfigTests {
 
     @Test("the create record is hidden from restored labels")
     func recordHiddenFromRestore() {
-        let restored = LabelNormalization.restore([CommitImageConfig.CreateRecord.label: "{}", "app": "web"])
+        let restored = LabelNormalization.restore([
+            CommitImageConfig.CreateRecord.label: "{", CommitImageConfig.CreateRecord.label + ".1": "}", "app": "web",
+        ])
         #expect(restored == ["app": "web"])
     }
 

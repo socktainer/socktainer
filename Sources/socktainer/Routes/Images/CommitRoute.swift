@@ -106,7 +106,7 @@ extension CommitRoute {
             throw Abort(.badRequest, reason: "invalid signal: \(signal)")
         }
         try ImageCreateRoute.applyChanges(query.changes ?? [], to: &requested)
-        // Without a full create record (older containers, oversized image labels), read the source image.
+        // Containers created without a record fall back to the source image.
         let needsSource = CommitImageConfig.needsSourceImage(container)
         async let source = needsSource ? sourceImage(container) : nil
 
