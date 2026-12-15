@@ -53,7 +53,7 @@ enum ClientArchiveError: Error, LocalizedError {
     case notADirectory(path: String)
     /// The uploaded archive is corrupt or truncated: the client's fault.
     case invalidArchive(reason: String)
-    /// Copies staged before first start are not in the image snapshot an export would read.
+    /// Copies staged before first start are mounts, not part of the filesystem an export reads.
     case stagedCopiesPending(id: String)
     case operationFailed(message: String)
 
@@ -72,7 +72,7 @@ enum ClientArchiveError: Error, LocalizedError {
         case .invalidArchive(let reason):
             return "Invalid archive: \(reason)"
         case .stagedCopiesPending(let id):
-            return "Container \(id) has files copied in before its first start; start it first"
+            return "Container \(id) has files copied in before its first start; they are mounted, not part of its filesystem"
         case .operationFailed(let message):
             return "Archive operation failed: \(message)"
         }
@@ -541,15 +541,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let containerId = container.id
         // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
         let rootfsPath = try resolveRootfsPath(container: container)
-        if rootfsPath != getRootfsPath(containerId: containerId) {
-            let staged: [PreStartInjectionStore.StagedFile]
-            do {
-                staged = try await stagedFiles(containerId)
-            } catch {
-                throw ClientArchiveError.operationFailed(message: "\(error)")
-            }
-            guard staged.isEmpty else { throw ClientArchiveError.stagedCopiesPending(id: containerId) }
+        // Copies staged before first start stay mounts after it; the export would omit them.
+        let staged: [PreStartInjectionStore.StagedFile]
+        do {
+            staged = try await stagedFiles(containerId)
+        } catch {
+            throw ClientArchiveError.operationFailed(message: "\(error)")
         }
+        guard staged.isEmpty else { throw ClientArchiveError.stagedCopiesPending(id: containerId) }
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path

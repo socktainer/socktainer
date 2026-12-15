@@ -76,6 +76,20 @@ struct ClientArchiveServicePreStartTests {
         }
     }
 
+    @Test("a started container's staged copies are mounts, so export refuses")
+    func startedContainerWithStagedCopiesRefusesExport() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeRootfs(containerId: "web", files: ["/etc/passwd": "root:x:0:0:root\n"])
+        let container = try fixture.makeContainer(id: "web", status: .stopped, startedDate: Date())
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in },
+            stagedFiles: { _ in [.init(guestPath: "/etc/app.conf", hostPath: "/staged/etc/app.conf")] })
+
+        await #expect(throws: ClientArchiveError.self) { _ = try await service.exportRootfs(container: container) }
+    }
+
     @Test("a failed staged-file lookup during export is an archive error")
     func stagedFileLookupFailureIsArchiveError() async throws {
         struct LookupFailed: Error {}
