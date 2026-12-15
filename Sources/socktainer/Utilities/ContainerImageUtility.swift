@@ -173,7 +173,11 @@ enum ContainerImageUtility {
         let ociLayout = "{\"imageLayoutVersion\": \"1.0.0\"}"
         try ociLayout.write(to: ociLayoutPath.appendingPathComponent("oci-layout"), atomically: true, encoding: .utf8)
 
-        let layer = try writeImportedLayerBlob(tarPath: tarPath, into: blobsDir, maxExpandedLayerSize: maxExpandedLayerSize)
+        // socktainer's own export is a plain tar; its file data must not be sniffed for a format.
+        let layer =
+            trustedLayer
+            ? try gzipCompressAndStore(plainTarPath: tarPath, into: blobsDir)
+            : try writeImportedLayerBlob(tarPath: tarPath, into: blobsDir, maxExpandedLayerSize: maxExpandedLayerSize)
 
         let createdAt = ISO8601DateFormatter().string(from: Date())
         var imageConfigDict: [String: Any] = [

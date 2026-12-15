@@ -363,6 +363,31 @@ struct ContainerImageImportTests {
         #expect(!digest.isEmpty)
     }
 
+    @Test("a trusted plain tar whose file data looks like an ISO 9660 descriptor is stored")
+    func trustedLayerSkipsFormatSniffing() async throws {
+        let fixture = try ImportFixture()
+        defer { fixture.cleanUp() }
+
+        // "CD001" one byte into every 512-byte block, so also at tar offset 32769.
+        let block = "x" + "CD001" + String(repeating: "y", count: 506)
+        let tarPath = try fixture.makeTar(fileContents: String(repeating: block, count: 128))
+        let handle = try FileHandle(forReadingFrom: tarPath)
+        try handle.seek(toOffset: 32769)
+        #expect(try handle.read(upToCount: 5) == Data("CD001".utf8))
+        try handle.close()
+        let digest = try ContainerImageUtility.buildSingleLayerOCILayout(
+            tarPath: tarPath,
+            ociLayoutPath: fixture.ociLayoutDir,
+            platform: Platform(arch: "arm64", os: "linux"),
+            config: SynthesizedImageConfig(),
+            message: nil,
+            reference: nil,
+            logger: fixture.logger,
+            trustedLayer: true
+        )
+        #expect(!digest.isEmpty)
+    }
+
     @Test("many empty entries are still bounded by the cap even though their content bytes alone round to zero")
     func manyEmptyEntriesAreBoundedByHeaderAccounting() async throws {
         let fixture = try ImportFixture()
