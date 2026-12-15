@@ -148,9 +148,7 @@ extension ImageCreateRoute {
                     // the `name` attribute — unlike pull/tag, the human-readable
                     // reference never appears in this event.
                     if let reference {
-                        // moby tags the imported image (an image tag event); the new reference is not a pull.
-                        await broadcaster.markEmitted(id: reference, action: "pull")
-                        await broadcaster.broadcast(DockerEvent.make(type: "image", action: "tag", actorID: digest, attributes: ["name": reference]))
+                        await broadcaster.broadcastCreatedTag(reference: reference, digest: digest)
                     }
                     await broadcaster.broadcast(
                         DockerEvent.make(type: "image", action: "import", actorID: digest, attributes: ["name": digest]))
@@ -170,13 +168,13 @@ extension ImageCreateRoute {
 
     /// Rejects a repo/tag that `docker import` and `docker commit` cannot create.
     static func validateReference(repo: String, tag: String) throws {
-        switch ClientImageService.validateImportReference(repo: repo, tag: tag) {
-        case .valid:
-            break
-        case .digestNotAllowed:
+        guard !repo.isEmpty else { return }
+        do {
+            _ = try ClientImageService.importReference(repo: repo, tag: tag)
+        } catch ClientImageError.digestReferenceNotAllowed {
             throw Abort(.badRequest, reason: "cannot reference \(repo) by digest")
-        case .malformed(let reason):
-            throw Abort(.badRequest, reason: "invalid reference format: \(reason)")
+        } catch {
+            throw Abort(.badRequest, reason: "invalid reference format: \(error)")
         }
     }
 

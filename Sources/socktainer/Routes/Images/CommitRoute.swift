@@ -54,11 +54,11 @@ struct RESTCommitConfig: Content {
     var synthesized: SynthesizedImageConfig {
         var config = SynthesizedImageConfig()
         config.user = User
-        config.exposedPorts = Set(ExposedPorts.map { Array($0.keys) } ?? [])
+        config.exposedPorts = ExposedPorts.map { Set($0.keys) } ?? []
         config.env = Env ?? []
         config.cmd = Cmd
         config.entrypoint = Entrypoint
-        config.volumes = Set(Volumes.map { Array($0.keys) } ?? [])
+        config.volumes = Volumes.map { Set($0.keys) } ?? []
         config.workingDir = WorkingDir
         config.labels = Labels ?? [:]
         config.stopSignal = StopSignal
@@ -115,9 +115,7 @@ extension CommitRoute {
         do {
             tarPath = try await archiveClient.exportRootfs(container: container)
         } catch let error as ClientArchiveError {
-            if case .rootfsNotFound = error { throw Abort(.notFound, reason: error.localizedDescription) }
-            if case .stagedCopiesPending = error { throw Abort(.conflict, reason: error.localizedDescription) }
-            throw Abort(.internalServerError, reason: "Error committing container \(reference): \(error.localizedDescription)")
+            throw error.exportAbort(action: "committing", container: reference)
         }
         defer { try? FileManager.default.removeItem(at: tarPath) }
         let sourceImage = await source
@@ -148,8 +146,7 @@ extension CommitRoute {
         if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
             // moby tags the new image first (an image tag event), then logs the commit.
             if let imageReference {
-                await broadcaster.markEmitted(id: imageReference, action: "pull")
-                await broadcaster.broadcast(DockerEvent.make(type: "image", action: "tag", actorID: digest, attributes: ["name": imageReference]))
+                await broadcaster.broadcastCreatedTag(reference: imageReference, digest: digest)
             }
             await broadcaster.broadcast(
                 DockerEvent.containerEvent(

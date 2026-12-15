@@ -510,8 +510,8 @@ extension ContainerCreateRoute {
             let createRecord = CommitImageConfig.CreateRecord(
                 Entrypoint: entrypoint,
                 Cmd: command,
-                ExposedPorts: Array(Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys)).sorted(),
-                Volumes: Array(Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys)).sorted(),
+                ExposedPorts: Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys).sorted(),
+                Volumes: Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys).sorted(),
                 ImageLabels: imageConfig?.labels ?? [:],
                 ImageStopSignal: imageConfig?.stopSignal,
                 // moby commits the env as requested, not as rewritten.

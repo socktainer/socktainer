@@ -131,9 +131,10 @@ enum LabelNormalization {
     static func restore(_ labels: [String: String], hidingCreateRecord: Bool = true) -> [String: String] {
         var labelsWithoutMappingKey = labels
         labelsWithoutMappingKey.removeValue(forKey: mappingKey)
-        if hidingCreateRecord {
-            // Internal, and large: kept out of inspect, list and events.
-            labelsWithoutMappingKey = labelsWithoutMappingKey.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
+        // Internal, and large: kept out of inspect, list and events.
+        if hidingCreateRecord, labelsWithoutMappingKey.removeValue(forKey: CommitImageConfig.CreateRecord.label) != nil {
+            var index = 1
+            while labelsWithoutMappingKey.removeValue(forKey: "\(CommitImageConfig.CreateRecord.label).\(index)") != nil { index += 1 }
         }
 
         guard let mappingJSON = labels[mappingKey],

@@ -809,7 +809,8 @@ struct ClientImageService: ClientImageProtocol {
         return try ClientImage.normalizeReference(raw, containerSystemConfig: containerSystemConfig)
     }
 
-    /// moby's `reference.WithTag`: `tag` replaces a tag already in `repo`. A digest is refused.
+    /// moby's `httputils.RepoTagReference`: `tag` replaces a tag already in `repo`; a digest is
+    /// refused. The import route validates with it before reading the body.
     static func importReference(repo: String, tag: String) throws -> String {
         let parsed = try Reference.parse(repo)
         guard parsed.digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: repo) }
@@ -817,31 +818,6 @@ struct ClientImageService: ClientImageProtocol {
         let raw = "\(parsed.name):\(tag)"
         _ = try Reference.parse(raw)
         return raw
-    }
-
-    enum ImportReferenceValidation: Equatable {
-        case valid
-        case digestNotAllowed
-        case malformed(reason: String)
-    }
-
-    /// Mirrors moby's early `httputils.RepoTagReference` validation
-    /// (api/server/router/image/image_routes.go's `postImagesCreate` validates
-    /// before the layer reader is even constructed): parses `repo`/`tag`
-    /// through the same reference grammar `normalizeReference` uses, so any
-    /// malformed reference — not just a digest — is rejected before the
-    /// request body is read, and both callers of this check (the route's
-    /// fail-fast and this file's own `resolveImportReference`) agree.
-    static func validateImportReference(repo: String, tag: String) -> ImportReferenceValidation {
-        guard !repo.isEmpty else { return .valid }
-        do {
-            _ = try importReference(repo: repo, tag: tag)
-            return .valid
-        } catch ClientImageError.digestReferenceNotAllowed {
-            return .digestNotAllowed
-        } catch {
-            return .malformed(reason: String(describing: error))
-        }
     }
 
     /// docker-java's `PullImageResultCallback.checkDockerClientPullSuccessful` only accepts

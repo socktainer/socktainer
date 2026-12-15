@@ -127,9 +127,14 @@ actor EventBroadcaster {
     /// Open `stream()` subscriptions; one drops once its stream is released.
     var subscriberCount: Int { continuations.count }
 
-    /// Records an event as reported without sending it, so `ExternalEventWatcher` skips it:
-    /// an image reference a route created itself must not show up as a `pull`.
-    func markEmitted(id: String, action: String) {
+    /// moby's `tag` event for a reference a route created (import, commit). The watcher
+    /// must not report the new reference as a `pull`.
+    func broadcastCreatedTag(reference: String, digest: String) {
+        markEmitted(id: reference, action: "pull")
+        broadcast(DockerEvent.make(type: "image", action: "tag", actorID: digest, attributes: ["name": reference]))
+    }
+
+    private func markEmitted(id: String, action: String) {
         let now = Date()
         recentEvents = recentEvents.filter { now.timeIntervalSince($0.value) < 60 }
         recentEvents["\(id)/\(action)"] = now

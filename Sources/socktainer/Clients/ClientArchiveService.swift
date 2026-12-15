@@ -79,6 +79,17 @@ enum ClientArchiveError: Error, LocalizedError {
     }
 }
 
+extension ClientArchiveError {
+    /// The HTTP error for a failed `exportRootfs` (export and commit).
+    func exportAbort(action: String, container: String) -> Abort {
+        switch self {
+        case .rootfsNotFound: Abort(.notFound, reason: localizedDescription)
+        case .stagedCopiesPending: Abort(.conflict, reason: localizedDescription)
+        default: Abort(.internalServerError, reason: "Error \(action) container \(container): \(localizedDescription)")
+        }
+    }
+}
+
 /// POSIX `st_mode` in Go's `os.FileMode` encoding, which is what the Docker API
 /// carries: permission bits are shared, but Go keeps the file type in the high
 /// bits rather than in `S_IFMT`.

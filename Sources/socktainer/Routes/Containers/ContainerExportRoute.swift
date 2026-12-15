@@ -38,14 +38,7 @@ struct ContainerExportRoute: RouteCollection {
             do {
                 tarPath = try await archiveClient.exportRootfs(container: container)
             } catch let error as ClientArchiveError {
-                switch error {
-                case .rootfsNotFound:
-                    throw Abort(.notFound, reason: error.localizedDescription)
-                case .stagedCopiesPending:
-                    throw Abort(.conflict, reason: error.localizedDescription)
-                default:
-                    throw Abort(.internalServerError, reason: "Error exporting container \(reference): \(error.localizedDescription)")
-                }
+                throw error.exportAbort(action: "exporting", container: reference)
             }
 
             let broadcaster = req.application.storage[EventBroadcasterKey.self]
