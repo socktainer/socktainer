@@ -354,15 +354,7 @@ extension ContainerStartRoute {
             // guard above so a stale, superseded observer can't unregister a live,
             // already-restarted container's alias.
             guard willRestart else {
-                if let dnsServer {
-                    let cached = await ContainerInfoCache.shared.get(id: nativeId)
-                    ContainerAliasCleanup.unregisterAllAliases(
-                        nativeId: nativeId,
-                        labels: cached?.labels ?? labels,
-                        cachedIP: cached?.ip,
-                        dnsServer: dnsServer
-                    )
-                }
+                await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 return
             }
 
@@ -389,6 +381,10 @@ extension ContainerStartRoute {
             guard stillWantsRestart else {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
+                // It stays stopped after all, so its DNS goes as on any other exit (#579).
+                if await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                }
                 return
             }
             // Record the attempt only once we're actually about to restart — a concurrent
@@ -406,17 +402,16 @@ extension ContainerStartRoute {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
                 // Its exit was reported above; staying stopped, it keeps no DNS aliases. A start
-                // that threw but left it running keeps them.
+                // that threw but left it running keeps them, and so does a newer lifecycle (a
+                // manual start) that took over, which may be why this start failed (#579).
                 var stopped = true
                 if let exitSnapshot {
                     stopped = await handleFailedStart(
                         container: exitSnapshot, error: error, client: client, logger: logger, dnsServer: dnsServer,
                         broadcaster: broadcaster)
                 }
-                if stopped, let dnsServer {
-                    let cached = await ContainerInfoCache.shared.get(id: nativeId)
-                    ContainerAliasCleanup.unregisterAllAliases(
-                        nativeId: nativeId, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
+                if stopped, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 }
                 return
             }
@@ -667,7 +662,7 @@ extension ContainerStartRoute {
                     ConnectedNetworkAliases.shared.setOwner(nativeId: snapshot.id, ip: primary)
                 }
                 for name in connected {
-                    dnsServer.register(hostname: name, ips: cidrs)
+                    dnsServer.register(hostname: name, ips: cidrs, container: snapshot.id)
                 }
             }
         }
@@ -748,6 +743,20 @@ extension ContainerStartRoute {
         guard !cidrs.isEmpty else { return }
         registerDNSNames(container: container, dnsServer: dnsServer, logger: logger)
         logger.info("[dns] re-registered '\(container.id)' → \(cidrs.joined(separator: ", ")) on resume")
+    }
+
+    /// Unregisters a container's DNS names once it is staying stopped. Moby tears down a
+    /// container's network sandbox, and its DNS resolution, on every exit that isn't
+    /// restarted; an abandoned restart (cancelled during backoff, or a failed start) counts.
+    static func unregisterDNSAfterExit(nativeId: String, labels: [String: String], dnsServer: SocktainerDNSServer?) async {
+        guard let dnsServer else { return }
+        let cached = await ContainerInfoCache.shared.get(id: nativeId)
+        ContainerAliasCleanup.unregisterAllAliases(
+            nativeId: nativeId,
+            labels: cached?.labels ?? labels,
+            cachedIP: cached?.ip,
+            dnsServer: dnsServer
+        )
     }
 
     /// Every non-reserved attachment as (network, "address/prefix"), in `dnsAttachmentCIDRs` order.
