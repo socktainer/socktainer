@@ -2,35 +2,38 @@ import ContainerAPIClient
 import ContainerResource
 import Foundation
 
-/// Runs `/bin/sh` with arguments as root in a running container and collects its exit
-/// code, stdout, and stderr (capped by `drainCapped`).
+/// Runs a `/bin/sh` script with positional arguments as root in a running container and
+/// collects its exit code, stdout, and stderr (capped by `drainCapped`).
 enum GuestCommand {
-    /// No pipes for the exec's output (file descriptors exhausted).
-    struct PipeFailure: Error {}
+    typealias Output = (exitCode: Int32, stdout: Data, stderr: String)
 
-    /// The exec could not be created or started.
-    struct LaunchFailure: Error {
-        let message: String
+    enum Failure: Error, CustomStringConvertible {
+        /// No pipes for the exec's output (file descriptors exhausted).
+        case pipes
+        /// The exec could not be created or started.
+        case launch(String)
+        /// Waiting for the exec's exit failed.
+        case wait(any Error)
+
+        var description: String {
+            switch self {
+            case .pipes: "Failed to create stdio pipes"
+            case .launch(let message): message
+            case .wait(let error): "Failed waiting for exec in running container: \(error.localizedDescription)"
+            }
+        }
     }
 
-    /// Waiting for the exec's exit failed.
-    struct WaitFailure: Error {
-        let underlying: any Error
-    }
-
-    static func run(
-        container: ContainerSnapshot,
-        shellArguments: [String]
-    ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+    static func run(container: ContainerSnapshot, script: String, arguments: [String] = []) async throws -> Output {
         var processConfig = container.configuration.initProcess
         processConfig.executable = "/bin/sh"
-        processConfig.arguments = shellArguments
+        processConfig.arguments = ["-c", script, "sh"] + arguments
         processConfig.terminal = false
         processConfig.workingDirectory = "/"
         processConfig.user = .id(uid: 0, gid: 0)
 
         guard let pipes = StdioPipes.make([.stdout, .stderr]) else {
-            throw PipeFailure()
+            throw Failure.pipes
         }
 
         let process: ClientProcess
@@ -43,31 +46,23 @@ enum GuestCommand {
             )
         } catch {
             pipes.closeAll()
-            throw LaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
+            throw Failure.launch("Failed to exec into running container: \(error.localizedDescription)")
         }
         do {
             try await process.start()
         } catch {
             pipes.closeAfterHandoff()
-            throw LaunchFailure(message: "Failed to exec into running container: \(error.localizedDescription)")
+            throw Failure.launch("Failed to exec into running container: \(error.localizedDescription)")
         }
 
-        let stdoutReader = pipes.stdout!.read
-        let stdoutTask = Task.detached { () -> Data in
-            defer { try? stdoutReader.close() }
-            var collected = Data()
-            while let chunk = try? stdoutReader.read(upToCount: 1 << 16), !chunk.isEmpty {
-                collected.append(chunk)
-            }
-            return collected
-        }
+        let stdoutTask = drainCapped(pipes.stdout!.read, limit: .max)
         let stderrTask = drainCapped(pipes.stderr!.read)
 
         let exitCode: Int32
         do {
             exitCode = try await process.wait()
         } catch {
-            throw WaitFailure(underlying: error)
+            throw Failure.wait(error)
         }
         let stdout = await stdoutTask.value
         let stderr =

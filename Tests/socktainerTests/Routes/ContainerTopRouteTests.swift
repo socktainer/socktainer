@@ -25,13 +25,15 @@ struct ContainerTopRouteTests {
 
     private func top(
         status: RuntimeStatus = .running,
+        client: ClientContainerProtocol? = nil,
+        broadcaster: EventBroadcaster? = nil,
         query: String = "",
-        result: Result<(exitCode: Int32, stdout: Data, stderr: String), any Error> = .success((0, Data(psOutput.utf8), "")),
+        result: Result<GuestCommand.Output, any Error> = .success((0, Data(psOutput.utf8), "")),
         calls: Calls = Calls(),
         check: @escaping @Sendable (TestingHTTPResponse) async throws -> Void
     ) async throws {
         let snapshot = try makeContainerSnapshot(nativeId: "top-ctr", ip: "192.168.65.90", network: "default", labels: [:], status: status)
-        let route = ContainerTopRoute(client: StaticSnapshotClientMock(snapshot: snapshot)) { _, args in
+        let route = ContainerTopRoute(client: client ?? StaticSnapshotClientMock(snapshot: snapshot)) { _, args in
             await calls.record(args)
             return try result.get()
         }
@@ -39,6 +41,7 @@ struct ContainerTopRouteTests {
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = broadcaster
             try app.register(collection: route)
             try await app.testing().test(.GET, "/v1.51/containers/top-ctr/top\(query)") { res async throws in
                 try await check(res)
@@ -76,17 +79,17 @@ struct ContainerTopRouteTests {
 
     @Test("parse fails without a PID column or without output")
     func parseWithoutPID() {
-        #expect(throws: ContainerTopRoute.PSOutputError.self) {
+        #expect(throws: Abort.self) {
             try ContainerTopRoute.parse("9\nUSER COMMAND\nroot sleep")
         }
-        #expect(throws: ContainerTopRoute.PSOutputError.self) {
+        #expect(throws: Abort.self) {
             try ContainerTopRoute.parse("9\n")
         }
     }
 
-    @Test("ps arguments reach ps as positional parameters, not shell text")
-    func shellArguments() {
-        #expect(ContainerTopRoute.shellArguments(psArgs: "aux; rm -rf /") == ["-c", ContainerTopRoute.script, "sh", "aux;", "rm", "-rf", "/"])
+    @Test("ps_args is split into ps arguments, not shell text")
+    func psArguments() {
+        #expect(ContainerTopRoute.psArguments("aux; rm -rf /") == ["aux;", "rm", "-rf", "/"])
     }
 
     /// Runs the script with `/bin/sh` against a fake `/proc` and a `PATH` of `tools`.
@@ -102,10 +105,8 @@ struct ContainerTopRouteTests {
         let files: [String: String] = [
             "1/stat": "1 (sh) S 0 1 1 0\n",
             "1/cmdline": "sh\0-c\0sleep 300\nwait\0",
-            "1/comm": "sh\n",
             "2/stat": "2 (k\n x) S 1 0 0 0\n",
             "2/cmdline": "",
-            "2/comm": "k\nx\n",
         ]
         for (path, content) in files {
             let url = proc.appendingPathComponent(path)
@@ -156,7 +157,7 @@ struct ContainerTopRouteTests {
             #expect(body.Titles.contains("PID"))
             #expect(body.Processes.map { $0[1] } == ["1", "7"])
         }
-        #expect(await calls.arguments == [ContainerTopRoute.shellArguments(psArgs: "-ef")])
+        #expect(await calls.arguments == [["-ef"]])
     }
 
     @Test("ps_args is passed to ps")
@@ -165,7 +166,7 @@ struct ContainerTopRouteTests {
         try await top(query: "?ps_args=aux", calls: calls) { res in
             #expect(res.status == .ok)
         }
-        #expect(await calls.arguments.first?.suffix(1) == ["aux"])
+        #expect(await calls.arguments == [["aux"]])
     }
 
     @Test("empty or blank ps_args fall back to -ef", arguments: ["?ps_args=", "?ps_args=%20%20"])
@@ -174,20 +175,13 @@ struct ContainerTopRouteTests {
         try await top(query: query, calls: calls) { res in
             #expect(res.status == .ok)
         }
-        #expect(await calls.arguments == [ContainerTopRoute.shellArguments(psArgs: "-ef")])
+        #expect(await calls.arguments == [["-ef"]])
     }
 
     @Test("an unknown container is not found")
     func notFound() async throws {
-        let route = ContainerTopRoute(client: MissingContainerClient()) { _, _ in (0, Data(), "") }
-        try await withApp(configure: { _ in }) { app in
-            let regexRouter = app.regexRouter(with: app.logger)
-            app.setRegexRouter(regexRouter)
-            regexRouter.installMiddleware(on: app)
-            try app.register(collection: route)
-            try await app.testing().test(.GET, "/v1.51/containers/nope/top") { res async in
-                #expect(res.status == .notFound)
-            }
+        try await top(client: MissingContainerClient()) { res in
+            #expect(res.status == .notFound)
         }
     }
 
@@ -209,19 +203,11 @@ struct ContainerTopRouteTests {
 
     @Test("a successful top emits a top event")
     func topEvent() async throws {
-        let snapshot = try makeContainerSnapshot(nativeId: "top-ev", ip: "192.168.65.91", network: "default", labels: [:], status: .running)
         let broadcaster = EventBroadcaster()
-        let route = ContainerTopRoute(client: StaticSnapshotClientMock(snapshot: snapshot)) { _, _ in (0, Data(Self.psOutput.utf8), "") }
-        try await withApp(configure: { _ in }) { app in
-            let regexRouter = app.regexRouter(with: app.logger)
-            app.setRegexRouter(regexRouter)
-            regexRouter.installMiddleware(on: app)
-            app.storage[EventBroadcasterKey.self] = broadcaster
-            try app.register(collection: route)
-            try await app.testing().test(.GET, "/v1.51/containers/top-ev/top") { res async in
-                #expect(res.status == .ok)
-            }
+        try await top(broadcaster: broadcaster) { res in
+            #expect(res.status == .ok)
         }
+        let snapshot = try makeContainerSnapshot(nativeId: "top-ctr", ip: "192.168.65.90", network: "default", labels: [:], status: .running)
         #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: snapshot), action: "top", within: 60))
     }
 
@@ -234,11 +220,11 @@ struct ContainerTopRouteTests {
 
     @Test("pipe and wait failures are server errors")
     func execFailures() async throws {
-        try await top(result: .failure(GuestCommand.PipeFailure())) { res in
+        try await top(result: .failure(GuestCommand.Failure.pipes)) { res in
             #expect(res.status == .internalServerError)
         }
         struct Lost: Error {}
-        try await top(result: .failure(GuestCommand.WaitFailure(underlying: Lost()))) { res in
+        try await top(result: .failure(GuestCommand.Failure.wait(Lost()))) { res in
             #expect(res.status == .internalServerError)
         }
     }
@@ -261,7 +247,7 @@ struct ContainerTopRouteTests {
 
     @Test("an image without a shell is a server error")
     func launchFails() async throws {
-        try await top(result: .failure(GuestCommand.LaunchFailure(message: "no shell"))) { res in
+        try await top(result: .failure(GuestCommand.Failure.launch("no shell"))) { res in
             #expect(res.status == .internalServerError)
             #expect(res.body.string.contains("no shell"))
         }

@@ -1252,35 +1252,34 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private func runGuestCommandOrFail(
         container: ContainerSnapshot,
         shellCommand: String
-    ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+    ) async throws -> GuestCommand.Output {
         do {
             return try await runGuestCommand(container: container, shellCommand: shellCommand)
-        } catch let failure as GuestCommand.LaunchFailure {
-            throw ClientArchiveError.operationFailed(message: failure.message)
+        } catch let failure as GuestCommand.Failure {
+            throw ClientArchiveError.operationFailed(message: failure.description)
         }
     }
 
-    /// Run `shellCommand` with `/bin/sh -c` as root in the running container.
+    /// Run `shellCommand` with `/bin/sh -c` as root in the running container. Only a
+    /// launch failure stays a `GuestCommand.Failure`.
     private func runGuestCommand(
         container: ContainerSnapshot,
         shellCommand: String
-    ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+    ) async throws -> GuestCommand.Output {
         do {
-            return try await GuestCommand.run(container: container, shellArguments: ["-c", shellCommand])
-        } catch is GuestCommand.PipeFailure {
-            throw ClientArchiveError.operationFailed(message: "Failed to create stdio pipes")
-        } catch let failure as GuestCommand.WaitFailure {
-            throw ClientArchiveError.operationFailed(
-                message: "Failed waiting for exec in running container: \(failure.underlying.localizedDescription)")
+            return try await GuestCommand.run(container: container, script: shellCommand)
+        } catch let failure as GuestCommand.Failure {
+            if case .launch = failure { throw failure }
+            throw ClientArchiveError.operationFailed(message: failure.description)
         }
     }
 
     /// Stat a path inside the running container's mount namespace.
     private func probeGuestPath(container: ContainerSnapshot, path: String) async throws -> GuestPathProbe {
-        let result: (exitCode: Int32, stdout: Data, stderr: String)
+        let result: GuestCommand.Output
         do {
             result = try await runGuestCommand(container: container, shellCommand: guestStatScript(path: path))
-        } catch is GuestCommand.LaunchFailure {
+        } catch GuestCommand.Failure.launch {
             // The exec could not start (an image without /bin/sh fails here
             // rather than with exit 127): the path cannot be shown to exist.
             throw ClientArchiveError.pathNotFound(path: path)
