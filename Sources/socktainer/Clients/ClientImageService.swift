@@ -30,7 +30,8 @@ protocol ClientImageProtocol: Sendable {
     func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64)
     func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String]
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL
-    /// Stores `tarPath` as a single-layer image with `config`. A `trustedLayer` (socktainer's own export)
+    /// Stores `tarPath` as a single-layer image with `config`; `message`, `author` and `createdBy`
+    /// go into its history entry. A `trustedLayer` (socktainer's own export)
     /// skips the checks and size cap applied to uploaded tars.
     func importImage(
         tarPath: URL,
@@ -38,6 +39,7 @@ protocol ClientImageProtocol: Sendable {
         tag: String?,
         message: String?,
         author: String?,
+        createdBy: String?,
         config: SynthesizedImageConfig,
         trustedLayer: Bool,
         platform: Platform,
@@ -762,6 +764,7 @@ struct ClientImageService: ClientImageProtocol {
         tag: String?,
         message: String?,
         author: String?,
+        createdBy: String?,
         config: SynthesizedImageConfig,
         trustedLayer: Bool,
         platform: Platform,
@@ -784,6 +787,7 @@ struct ClientImageService: ClientImageProtocol {
             config: config,
             message: message,
             author: author,
+            createdBy: createdBy,
             reference: reference,
             logger: logger,
             trustedLayer: trustedLayer

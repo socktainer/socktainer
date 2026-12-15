@@ -10,6 +10,7 @@ struct ImportCall: Sendable {
     let tag: String?
     let message: String?
     let author: String?
+    let createdBy: String?
     let config: SynthesizedImageConfig
     let tarExisted: Bool
 }
@@ -42,11 +43,11 @@ actor RecordingImageClient: ClientImageProtocol {
         FileManager.default.temporaryDirectory
     }
     func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, config: SynthesizedImageConfig, trustedLayer: Bool,
+        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, createdBy: String?, config: SynthesizedImageConfig, trustedLayer: Bool,
         platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         lastCall = ImportCall(
-            repo: repo, tag: tag, message: message, author: author, config: config,
+            repo: repo, tag: tag, message: message, author: author, createdBy: createdBy, config: config,
             tarExisted: FileManager.default.fileExists(atPath: tarPath.path))
         guard let digest else { throw ClientImageError.notFound(id: "import") }
         return (repo.map { "docker.io/\($0):\(tag ?? "latest")" }, digest)

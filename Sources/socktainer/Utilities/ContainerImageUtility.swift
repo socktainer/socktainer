@@ -156,6 +156,7 @@ enum ContainerImageUtility {
         config: SynthesizedImageConfig,
         message: String?,
         author: String? = nil,
+        createdBy: String? = nil,
         reference: String?,
         logger: Logger,
         maxExpandedLayerSize: Int = ContainerImageUtility.maxExpandedLayerSize,
@@ -197,6 +198,9 @@ enum ContainerImageUtility {
         if let author, !author.isEmpty {
             imageConfigDict["author"] = author
             history["author"] = author
+        }
+        if let createdBy, !createdBy.isEmpty {
+            history["created_by"] = createdBy
         }
         imageConfigDict["history"] = [history]
 

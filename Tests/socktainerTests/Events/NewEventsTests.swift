@@ -492,7 +492,7 @@ private struct StubImageClient: ClientImageProtocol {
         URL(fileURLWithPath: "/tmp")
     }
     func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
+        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, createdBy: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
         appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         (nil, "sha256:0000000000000000000000000000000000000000000000000000000000000000")

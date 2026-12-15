@@ -33,6 +33,7 @@ struct CommitRouteTests {
         #expect(call.tag == "v1")
         #expect(call.message == "snap")
         #expect(call.author == "me")
+        #expect(call.createdBy == "serve")
         #expect(call.config.entrypoint == ["/entry"])
         #expect(call.config.cmd == ["serve"])
         #expect(call.config.env == ["B=2", "A=1"])
@@ -63,6 +64,27 @@ struct CommitRouteTests {
         #expect(call.config.entrypoint == ["/entry"])
         #expect(call.config.cmd == ["debug"])
         #expect(call.config.labels == ["k": "v"])
+    }
+
+    @Test("a string Cmd or Entrypoint in the body is one argument, like moby's StrSlice")
+    func stringCmd() async throws {
+        let images = RecordingImageClient(digest: Self.digest)
+        let snapshot = makeProcessSnapshot(executable: "/bin/sh", arguments: [])
+
+        try await withCommitApp(snapshot: snapshot, archive: ExportArchiveClient(exportResult: .success(Data("rootfs".utf8))), images: images) { app in
+            try await app.testing().test(
+                .POST, "/v1.51/commit?container=web",
+                beforeRequest: { req in
+                    req.headers.contentType = .json
+                    req.body = ByteBuffer(string: #"{"Entrypoint":"/entry","Cmd":"echo hi"}"#)
+                }
+            ) { res async in
+                #expect(res.status == .created)
+            }
+        }
+        let call = try #require(await images.lastCall)
+        #expect(call.config.entrypoint == ["/entry"])
+        #expect(call.config.cmd == ["echo hi"])
     }
 
     @Test("a JSON null body is treated as no config")

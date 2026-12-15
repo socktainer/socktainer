@@ -134,6 +134,7 @@ extension ImageCreateRoute {
                         tag: tag.isEmpty ? nil : tag,
                         message: message,
                         author: nil,
+                        createdBy: nil,
                         config: config,
                         trustedLayer: false,
                         platform: platform,

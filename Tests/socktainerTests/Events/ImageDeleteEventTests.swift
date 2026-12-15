@@ -145,7 +145,7 @@ private struct DanglingImageDeleteMock: ClientImageProtocol {
     func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String] { [] }
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL { URL(fileURLWithPath: "/tmp") }
     func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
+        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, createdBy: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
         appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> (reference: String?, digest: String) { (nil, "sha256:0000000000000000000000000000000000000000000000000000000000000000") }
 }
@@ -178,7 +178,7 @@ private struct ImageDeleteMock: ClientImageProtocol {
         references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> URL { URL(fileURLWithPath: "/tmp") }
     func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
+        tarPath: URL, repo: String?, tag: String?, message: String?, author: String?, createdBy: String?, config: SynthesizedImageConfig, trustedLayer: Bool, platform: Platform,
         appleContainerAppSupportUrl: URL, logger: Logger
     ) async throws -> (reference: String?, digest: String) { (nil, "sha256:0000000000000000000000000000000000000000000000000000000000000000") }
 }

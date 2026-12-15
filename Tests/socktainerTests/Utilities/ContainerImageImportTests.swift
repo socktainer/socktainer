@@ -138,6 +138,7 @@ struct ContainerImageImportTests {
             platform: Platform(arch: "arm64", os: "linux"),
             config: SynthesizedImageConfig(),
             message: "Imported from -",
+            createdBy: "/bin/sh -c serve",
             reference: nil,
             logger: fixture.logger
         )
@@ -145,6 +146,7 @@ struct ContainerImageImportTests {
         let manifest = try fixture.manifest(try fixture.index().manifests[0])
         let config = try fixture.config(manifest)
         #expect(config.history?.first?.comment == "Imported from -")
+        #expect(config.history?.first?.createdBy == "/bin/sh -c serve")
     }
 
     @Test("changes (CMD, ENV, EXPOSE) are applied to the synthesized config")

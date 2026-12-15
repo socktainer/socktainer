@@ -43,8 +43,8 @@ struct RESTCommitConfig: Content {
     let User: String?
     let ExposedPorts: [String: EmptyObject]?
     let Env: [String]?
-    let Cmd: [String]?
-    let Entrypoint: [String]?
+    let Cmd: StrSlice?
+    let Entrypoint: StrSlice?
     let Volumes: [String: EmptyObject]?
     let WorkingDir: String?
     let Labels: [String: String]?
@@ -56,14 +56,33 @@ struct RESTCommitConfig: Content {
         config.user = User
         config.exposedPorts = ExposedPorts.map { Set($0.keys) } ?? []
         config.env = Env ?? []
-        config.cmd = Cmd
-        config.entrypoint = Entrypoint
+        config.cmd = Cmd?.values
+        config.entrypoint = Entrypoint?.values
         config.volumes = Volumes.map { Set($0.keys) } ?? []
         config.workingDir = WorkingDir
         config.labels = Labels ?? [:]
         config.stopSignal = StopSignal
         config.healthcheck = Healthcheck
         return config
+    }
+}
+
+/// moby's `strslice.StrSlice`: a JSON string or an array of strings.
+struct StrSlice: Codable, Sendable {
+    let values: [String]
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let single = try? container.decode(String.self) {
+            values = [single]
+        } else {
+            values = try container.decode([String].self)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(values)
     }
 }
 
@@ -122,7 +141,8 @@ extension CommitRoute {
         if needsSource && sourceImage == nil {
             req.logger.warning("commit \(reference): source image unreadable; its config is not carried over")
         }
-        let config = CommitImageConfig.merge(requested, container: CommitImageConfig.fromContainer(container, image: sourceImage))
+        let containerConfig = CommitImageConfig.fromContainer(container, image: sourceImage)
+        let config = CommitImageConfig.merge(requested, container: containerConfig)
 
         let imageReference: String?
         let digest: String
@@ -133,6 +153,8 @@ extension CommitRoute {
                 tag: tag.isEmpty ? nil : tag,
                 message: query.comment,
                 author: query.author,
+                // moby: the container's Cmd, before the request is merged in.
+                createdBy: containerConfig.cmd?.joined(separator: " "),
                 config: config,
                 trustedLayer: true,
                 platform: container.configuration.platform,
