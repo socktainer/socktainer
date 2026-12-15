@@ -164,8 +164,12 @@ struct LaunchBootedRaceTests {
         }
         try await launch(process, id)
         #expect(await seen.codes == [nil, 9])
-        // Lost to no socktainer launch: nothing records a new code, so the previous one shows.
-        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 9))
+        if startError != nil {
+            // Lost: the winner's run, not the previous one, records the next code.
+            #expect(await ContainerExitCodeStore.shared.get(id: id) == nil)
+            await ContainerExitCodeStore.shared.set(id: id, code: 3)
+        }
+        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 3))
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 

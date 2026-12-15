@@ -55,23 +55,46 @@ struct ContainerExitCodeStoreTests {
         await store.set(id: "race", code: 9)
         await store.beginLaunch(id: "race")
         await store.beginLaunch(id: "race")
-        await store.endLaunch(id: "race", launched: false)
-        #expect(await store.get(id: "race") == nil, "the other launch is still in flight")
-        #expect(await store.lastRecorded(id: "race") == 9)
-        let generation = await store.endLaunch(id: "race", launched: true)
+        let generation = await store.endLaunch(id: "race", .launched)
+        await store.endLaunch(id: "race", .lostRace)
         #expect(await store.get(id: "race") == nil)
         #expect(await store.set(id: "race", code: 3, generation: generation))
         #expect(await store.waitForCode(id: "race") == 3)
     }
 
-    @Test("a lone start that does not launch shows the previous code again")
-    func loneStartFails() async {
+    @Test("a lost race keeps a code the winning run recorded since the launch began")
+    func lostRaceKeepsWinnersCode() async {
         let store = ContainerExitCodeStore()
-        await store.set(id: "lone", code: 9)
-        await store.beginLaunch(id: "lone")
-        #expect(await store.get(id: "lone") == nil)
-        await store.endLaunch(id: "lone", launched: false)
-        #expect(await store.get(id: "lone") == 9)
+        await store.set(id: "won", code: 9)
+        await store.beginLaunch(id: "won")
+        await store.set(id: "won", code: 3)
+        await store.endLaunch(id: "won", .lostRace)
+        #expect(await store.get(id: "won") == 3)
+    }
+
+    @Test("a lost race to a start outside socktainer drops the previous code")
+    func lostRaceDropsPreviousCode() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "external", code: 9)
+        await store.beginLaunch(id: "external")
+        await store.endLaunch(id: "external", .lostRace)
+        #expect(await store.get(id: "external") == nil)
+        #expect(await store.lastRecorded(id: "external") == nil)
+    }
+
+    @Test("a failed start shows the previous code again, also to a waiter parked meanwhile")
+    func failedStartShowsCode() async throws {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "failed", code: 9)
+        await store.beginLaunch(id: "failed")
+        await store.beginLaunch(id: "failed")
+        let waiter = Task { await store.waitForCode(id: "failed") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await store.endLaunch(id: "failed", .failed)
+        #expect(await store.get(id: "failed") == nil, "the other launch is still in flight")
+        await store.endLaunch(id: "failed", .failed)
+        #expect(await store.get(id: "failed") == 9)
+        #expect(await waiter.value == 9)
     }
 }
 

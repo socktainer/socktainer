@@ -62,7 +62,7 @@ extension ContainerStartRoute {
                     // Something is missing: the container (removed since the lookup above, or
                     // lost by a failed pre-start rebuild), or something it needs, such as its
                     // network or the default kernel.
-                    if ContainerStartRoute.isNotFound(error), await ContainerStartRoute.isGone(id, client: client) {
+                    if ContainerStartRoute.isNotFound(error), await ContainerStartRoute.isGone(container.id, client: client) {
                         throw Abort(.notFound, reason: "No such container: \(id)")
                     }
                     req.logger.error("Failed to start container \(id): \(error)")
