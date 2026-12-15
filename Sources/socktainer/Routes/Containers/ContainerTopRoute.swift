@@ -28,8 +28,13 @@ struct ContainerTopRoute: RouteCollection {
         line.split { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\u{0B}" || $0 == "\u{0C}" }.map(String.init)
     }
 
-    /// `ps_args` split into the arguments of `ps`, `-ef` when there are none.
-    static func psArguments(_ psArgs: String) -> [String] {
+    /// `ps_args` split into the arguments of `ps`, `-ef` when there are none. Like moby's
+    /// `validatePSArgs`, renaming a column other than `pid` to `PID…` is refused, as it
+    /// would hide the real PID column from `parse`.
+    static func psArguments(_ psArgs: String) throws -> [String] {
+        for match in psArgs.matches(of: #/\s+([^\s]*)=\s*(PID[^\s]*)/#) where match.1 != "pid" {
+            throw Abort(.internalServerError, reason: "specifying \"\(match.1)=\(match.2)\" is not allowed")
+        }
         let args = fields(Substring(psArgs))
         return args.isEmpty ? ["-ef"] : args
     }
@@ -48,7 +53,7 @@ struct ContainerTopRoute: RouteCollection {
           p=${d#/proc/}
           s=$(tr '\\n' ' ' 2>/dev/null < "$d/stat") || continue
           set -- ${s##*) }
-          c=$(tr '\\000\\n' '  ' 2>/dev/null < "$d/cmdline")
+          c=$(tr '\\000\\n\\r' '   ' 2>/dev/null < "$d/cmdline")
           n=${s#*(}
           n=${n%) *}
           printf '%s %s %s\\n' "$p" "$2" "${c:-[$n]}"
@@ -60,7 +65,8 @@ struct ContainerTopRoute: RouteCollection {
     /// line is the PID of `ps` itself, whose row is dropped; then titles, and the last
     /// column takes the rest of each line.
     static func parse(_ output: String) throws -> RESTContainerTop {
-        var lines = output.split(separator: "\n", omittingEmptySubsequences: true)
+        // `\r\n` is one Character, so it is a line break of its own.
+        var lines = output.split { $0 == "\n" || $0 == "\r\n" }
         let selfPID = lines.isEmpty ? nil : String(lines.removeFirst()).trimmingCharacters(in: .whitespaces)
         let titles = lines.first.map(fields) ?? []
         guard let pidIndex = titles.firstIndex(of: "PID") else {
@@ -88,6 +94,7 @@ struct ContainerTopRoute: RouteCollection {
         guard let id = req.parameters.get("id") else {
             throw Abort(.badRequest, reason: "Container ID is required")
         }
+        let psArgs = try Self.psArguments((req.query["ps_args"] as String?) ?? "")
         let resolved: ContainerSnapshot?
         do {
             resolved = try await client.getContainer(id: id)
@@ -104,7 +111,7 @@ struct ContainerTopRoute: RouteCollection {
 
         let result: GuestCommand.Output
         do {
-            result = try await run(container, Self.psArguments((req.query["ps_args"] as String?) ?? ""))
+            result = try await run(container, psArgs)
         } catch let failure as GuestCommand.Failure {
             throw Abort(.internalServerError, reason: "Error running ps: \(failure)")
         }

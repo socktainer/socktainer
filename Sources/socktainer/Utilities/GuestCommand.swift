@@ -55,7 +55,7 @@ enum GuestCommand {
             throw Failure.launch("Failed to exec into running container: \(error.localizedDescription)")
         }
 
-        let stdoutTask = drainCapped(pipes.stdout!.read, limit: .max)
+        let stdoutTask = drainCapped(pipes.stdout!.read, limit: .max, chunkSize: 1 << 16)
         let stderrTask = drainCapped(pipes.stderr!.read)
 
         let exitCode: Int32
@@ -75,11 +75,11 @@ enum GuestCommand {
     /// bytes, and close it when done. Draining to the end keeps a chatty guest
     /// process from blocking on a full stderr pipe; the cap keeps its output
     /// from growing daemon memory without bound.
-    static func drainCapped(_ reader: FileHandle, limit: Int = 16 * 1024) -> Task<Data, Never> {
+    static func drainCapped(_ reader: FileHandle, limit: Int = 16 * 1024, chunkSize: Int = 4096) -> Task<Data, Never> {
         Task.detached {
             defer { try? reader.close() }
             var collected = Data()
-            while let chunk = try? reader.read(upToCount: 4096), !chunk.isEmpty {
+            while let chunk = try? reader.read(upToCount: chunkSize), !chunk.isEmpty {
                 if collected.count < limit {
                     collected.append(chunk)
                 }

@@ -88,8 +88,25 @@ struct ContainerTopRouteTests {
     }
 
     @Test("ps_args is split into ps arguments, not shell text")
-    func psArguments() {
-        #expect(ContainerTopRoute.psArguments("aux; rm -rf /") == ["aux;", "rm", "-rf", "/"])
+    func psArguments() throws {
+        #expect(try ContainerTopRoute.psArguments("aux; rm -rf /") == ["aux;", "rm", "-rf", "/"])
+        #expect(try ContainerTopRoute.psArguments("-o pid=PID,args") == ["-o", "pid=PID,args"])
+    }
+
+    @Test("ps_args renaming another column to PID is refused, as in moby")
+    func psArgsRenamePID() async throws {
+        let calls = Calls()
+        try await top(query: "?ps_args=-o%20user=PID,pid,args", calls: calls) { res in
+            #expect(res.status == .internalServerError)
+            #expect(res.body.string.contains("specifying \\\"user=PID,pid,args\\\" is not allowed"))
+        }
+        #expect(await calls.arguments.isEmpty)
+    }
+
+    @Test("CRLF ends a row")
+    func parseCRLF() throws {
+        let top = try ContainerTopRoute.parse("9\r\nPID CMD\r\n1 foo\r\n2 bar\r\n")
+        #expect(top.Processes == [["1", "foo"], ["2", "bar"]])
     }
 
     /// Runs the script with `/bin/sh` against a fake `/proc` and a `PATH` of `tools`.
@@ -104,7 +121,7 @@ struct ContainerTopRouteTests {
         }
         let files: [String: String] = [
             "1/stat": "1 (sh) S 0 1 1 0\n",
-            "1/cmdline": "sh\0-c\0sleep 300\nwait\0",
+            "1/cmdline": "sh\0-c\0sleep 300\nwait\r",
             "2/stat": "2 (k\n x) S 1 0 0 0\n",
             "2/cmdline": "",
         ]
