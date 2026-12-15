@@ -456,9 +456,8 @@ extension ContainerStartRoute {
     /// `AutoRemove` container. Apple Container removes one only after it ran, so
     /// `docker run --rm` would wait forever.
     ///
-    /// `stoppedRun`: the start followed the end of a run (`/restart`'s stop, or the exit a
-    /// restart-policy restart follows), whose observer no longer cleans up after it. Returns false when the container is running, or
-    /// a newer start has taken over.
+    /// `stoppedRun`: the start followed a run's end (`/restart`, restart policy), so this path
+    /// drops its aliases. Returns false if the container runs or a newer start took over.
     @discardableResult
     static func handleFailedStart(
         container: ContainerSnapshot,
@@ -475,6 +474,14 @@ extension ContainerStartRoute {
         let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
         // An error the "already running" check missed can leave the container running.
         if await Self.lookup(container.id, client: client) == .running { return false }
+        if stoppedRun {
+            // The stopped run's code may still be on its way; a generic failure keeps it.
+            var polls = 0
+            while await ContainerExitCodeStore.shared.get(id: container.id) == nil, polls < stoppedRunCodePolls {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                polls += 1
+            }
+        }
         guard
             let code = await ContainerExitCodeStore.shared.recordFailedStart(
                 id: container.id, code: startFailureExitCode(error), generation: generation)
@@ -499,7 +506,6 @@ extension ContainerStartRoute {
             try await client.delete(id: container.id)
         } catch ClientContainerError.notFound {
             // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
-            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
         } catch {
             // The native delete may have succeeded before a later cleanup step threw.
             if await Self.lookup(container.id, client: client) != .gone {
@@ -530,6 +536,9 @@ extension ContainerStartRoute {
             dnsServer: req.application.storage[SocktainerDNSServerKey.self],
             broadcaster: req.application.storage[EventBroadcasterKey.self])
     }
+
+    /// How many 100ms polls `handleFailedStart` waits for a stopped run's exit code.
+    static let stoppedRunCodePolls = 20
 
     enum Presence { case running, present, gone }
 

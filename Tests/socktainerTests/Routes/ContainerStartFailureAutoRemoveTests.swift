@@ -133,6 +133,60 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
+    @Test("a persisted --rm container an exit observer already cleaned up is not cleaned up again")
+    func recordedAutoRemoveAfterObserver() async throws {
+        let container = try snapshot("rm-recorded-observer-done")
+        let hexId = DockerContainerID.hexId(for: container)
+        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: container.id, autoRemove: true)
+        // The run's observer took the --rm mark and removed the reaped container.
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: hexId, nativeId: container.id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil,
+            broadcaster: nil, removeVolumes: { _ in })
+        let broadcaster = EventBroadcaster()
+        let mock = StaticSnapshotClientMock(snapshot: container, deleteError: ClientContainerError.notFound(id: container.id))
+
+        await ContainerStartRoute.handleFailedStart(
+            container: container, error: StartFailed(), client: mock, logger: Logger(label: "test"), dnsServer: nil,
+            broadcaster: broadcaster)
+
+        #expect(await broadcaster.emittedRecently(id: hexId, action: "destroy", within: 60) == false)
+        await ContainerExitCodeStore.shared.remove(id: container.id)
+    }
+
+    @Test("a failed restart keeps the stopped run's code that arrives after the failure")
+    func restartKeepsLateStoppedRunCode() async throws {
+        let container = try snapshot("restart-late-code")
+        // The stopped run's waiter records under its own generation.
+        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+        let recorder = Task {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            _ = await ContainerExitCodeStore.shared.set(id: container.id, code: 143, generation: generation)
+        }
+        await ContainerStartRoute.handleFailedStart(
+            container: container, error: StartFailed(), client: StaticSnapshotClientMock(snapshot: container),
+            stoppedRun: true, logger: Logger(label: "test"), dnsServer: nil, broadcaster: nil)
+        try await recorder.value
+
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 143)
+        await ContainerExitCodeStore.shared.remove(id: container.id)
+    }
+
+    @Test("a restart whose container lookup fails is a 500")
+    func restartLookupFails() async throws {
+        let container = try snapshot("restart-lookup-fails")
+        let mock = StaticSnapshotClientMock(snapshot: container, getError: StartFailed())
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            try app.register(collection: ContainerRestartRoute(client: mock))
+            try await app.testing().test(.POST, "/v1.51/containers/\(container.id)/restart") { res async in
+                #expect(res.status == .internalServerError)
+                #expect(res.body.string.contains("Failed to restart container"))
+            }
+        }
+    }
+
     @Test("a --rm container already gone is still cleaned up")
     func alreadyGone() async throws {
         let container = try snapshot("rm-gone-start-fails")
