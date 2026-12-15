@@ -82,6 +82,17 @@ struct ContainerExportRouteTests {
         }
     }
 
+    @Test("copies staged before first start, which the export cannot include, return 409")
+    func stagedCopiesConflict() async throws {
+        let archive = ExportArchiveClient(exportResult: .failure(.stagedCopiesPending(id: "web")))
+        let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
+        try await withExportApp(snapshot: snapshot, archive: archive) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/web/export") { res async in
+                #expect(res.status == .conflict)
+            }
+        }
+    }
+
     @Test("an ambiguous container reference is rejected with 400")
     func ambiguousReference() async throws {
         let archive = ExportArchiveClient(exportResult: .failure(.operationFailed(message: "not under test")))

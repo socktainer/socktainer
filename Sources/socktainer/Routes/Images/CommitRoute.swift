@@ -116,6 +116,7 @@ extension CommitRoute {
             tarPath = try await archiveClient.exportRootfs(container: container)
         } catch let error as ClientArchiveError {
             if case .rootfsNotFound = error { throw Abort(.notFound, reason: error.localizedDescription) }
+            if case .stagedCopiesPending = error { throw Abort(.conflict, reason: error.localizedDescription) }
             throw Abort(.internalServerError, reason: "Error committing container \(reference): \(error.localizedDescription)")
         }
         defer { try? FileManager.default.removeItem(at: tarPath) }

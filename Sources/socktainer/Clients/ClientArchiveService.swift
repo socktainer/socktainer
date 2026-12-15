@@ -53,6 +53,8 @@ enum ClientArchiveError: Error, LocalizedError {
     case notADirectory(path: String)
     /// The uploaded archive is corrupt or truncated: the client's fault.
     case invalidArchive(reason: String)
+    /// Copies staged before first start are not in the image snapshot an export would read.
+    case stagedCopiesPending(id: String)
     case operationFailed(message: String)
 
     var errorDescription: String? {
@@ -69,6 +71,8 @@ enum ClientArchiveError: Error, LocalizedError {
             return "Extraction point is not a directory: \(path)"
         case .invalidArchive(let reason):
             return "Invalid archive: \(reason)"
+        case .stagedCopiesPending(let id):
+            return "Container \(id) has files copied in before its first start; start it before exporting"
         case .operationFailed(let message):
             return "Archive operation failed: \(message)"
         }
@@ -160,6 +164,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushDeadline: @Sendable (Duration) async throws -> Void
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
+    private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -179,18 +184,23 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     this service share it; the server creates one service for its lifetime
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
+    ///   - stagedFiles: files copied into a never-started container, by container id.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
         flushDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         flushGuest: @escaping @Sendable (ContainerSnapshot) async throws -> Void = ClientArchiveService.syncGuest,
-        flushBreaker: GuestFlushBreaker = GuestFlushBreaker()
+        flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
+        stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
+            try await PreStartInjectionStore.shared.pending(containerId: $0)
+        }
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
         self.flushDeadline = flushDeadline
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
+        self.stagedFiles = stagedFiles
     }
 
     /// Get the path to a container's rootfs.ext4 file
@@ -520,6 +530,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let containerId = container.id
         // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
         let rootfsPath = try resolveRootfsPath(container: container)
+        if rootfsPath != getRootfsPath(containerId: containerId), try await !stagedFiles(containerId).isEmpty {
+            throw ClientArchiveError.stagedCopiesPending(id: containerId)
+        }
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path

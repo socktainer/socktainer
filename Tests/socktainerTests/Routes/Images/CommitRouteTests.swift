@@ -204,6 +204,17 @@ struct CommitRouteTests {
         }
     }
 
+    @Test("copies staged before first start return 409")
+    func stagedCopiesConflict() async throws {
+        let archive = ExportArchiveClient(exportResult: .failure(.stagedCopiesPending(id: "web")))
+        let snapshot = makeProcessSnapshot(executable: "/bin/sh", arguments: [])
+        try await withCommitApp(snapshot: snapshot, archive: archive, images: RecordingImageClient(digest: Self.digest)) { app in
+            try await app.testing().test(.POST, "/v1.51/commit?container=web") { res async in
+                #expect(res.status == .conflict)
+            }
+        }
+    }
+
     @Test("an image store failure returns 500 and still deletes the rootfs tar")
     func importFailure() async throws {
         let archive = ExportArchiveClient(exportResult: .success(Data("rootfs".utf8)))

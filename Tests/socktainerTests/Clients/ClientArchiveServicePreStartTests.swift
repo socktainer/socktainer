@@ -51,6 +51,31 @@ struct ClientArchiveServicePreStartTests {
         #expect(try String(contentsOf: file, encoding: .utf8) == "root:x:0:0:root\n")
     }
 
+    @Test("exporting a never-started container with staged copies throws instead of omitting them")
+    func neverStartedContainerWithStagedCopiesRefusesExport() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(digest: "abc123", files: ["/etc/passwd": "root:x:0:0:root\n"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in },
+            stagedFiles: { _ in [.init(guestPath: "/etc/app.conf", hostPath: "/staged/etc/app.conf")] })
+
+        do {
+            let tarURL = try await service.exportRootfs(container: container)
+            try? FileManager.default.removeItem(at: tarURL)
+            Issue.record("expected stagedCopiesPending")
+        } catch let error as ClientArchiveError {
+            guard case .stagedCopiesPending(let id) = error else {
+                Issue.record("expected stagedCopiesPending, got \(error)")
+                return
+            }
+            #expect(id == "web")
+        }
+    }
+
     @Test("a path absent from the snapshot throws pathNotFound")
     func missingPathInSnapshotThrowsPathNotFound() async throws {
         let fixture = PreStartFixture()
@@ -364,7 +389,7 @@ private struct PreStartFixture {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("prestart-\(UUID().uuidString)")
         // No real guest sync: a unit test must not reach XPC (the running-container
         // test would otherwise exec /bin/sync through ContainerClient).
-        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in })
+        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in }, stagedFiles: { _ in [] })
     }
 
     func cleanUp() {
