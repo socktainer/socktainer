@@ -91,6 +91,8 @@ struct ContainerTopRouteTests {
     func psArguments() throws {
         #expect(try ContainerTopRoute.psArguments("aux; rm -rf /") == ["aux;", "rm", "-rf", "/"])
         #expect(try ContainerTopRoute.psArguments("-o pid=PID,args") == ["-o", "pid=PID,args"])
+        // Go's `\s` is ASCII only.
+        #expect(try ContainerTopRoute.psArguments("-o\u{00A0}user=PID") == ["-o\u{00A0}user=PID"])
     }
 
     @Test("ps_args renaming another column to PID is refused, as in moby")
@@ -228,6 +230,13 @@ struct ContainerTopRouteTests {
         #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: snapshot), action: "top", within: 60))
     }
 
+    @Test("an exec that fails on a stopping container is a conflict")
+    func stoppingLaunchFails() async throws {
+        try await top(status: .stopping, result: .failure(GuestCommand.Failure.launch("gone"))) { res in
+            #expect(res.status == .conflict)
+        }
+    }
+
     @Test("a stopping container is listed")
     func stopping() async throws {
         try await top(status: .stopping) { res in
@@ -257,7 +266,7 @@ struct ContainerTopRouteTests {
     func psFails() async throws {
         try await top(result: .success((1, Data(), "ps: unrecognized option\nusage: ps"))) { res in
             #expect(res.status == .internalServerError)
-            #expect(res.body.string.contains("unrecognized option"))
+            #expect(res.body.string.contains("ps: ps: unrecognized option"))
             #expect(!res.body.string.contains("usage"))
         }
     }

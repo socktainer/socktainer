@@ -32,7 +32,7 @@ struct ContainerTopRoute: RouteCollection {
     /// `validatePSArgs`, renaming a column other than `pid` to `PID…` is refused, as it
     /// would hide the real PID column from `parse`.
     static func psArguments(_ psArgs: String) throws -> [String] {
-        for match in psArgs.matches(of: #/\s+([^\s]*)=\s*(PID[^\s]*)/#) where match.1 != "pid" {
+        for match in psArgs.matches(of: #/\s+([^\s]*)=\s*(PID[^\s]*)/#.asciiOnlyCharacterClasses()) where match.1 != "pid" {
             throw Abort(.internalServerError, reason: "specifying \"\(match.1)=\(match.2)\" is not allowed")
         }
         let args = fields(Substring(psArgs))
@@ -112,13 +112,16 @@ struct ContainerTopRoute: RouteCollection {
         let result: GuestCommand.Output
         do {
             result = try await run(container, psArgs)
+        } catch GuestCommand.Failure.launch where container.status == .stopping {
+            // The exec most likely lost the race with the stop.
+            throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
         } catch let failure as GuestCommand.Failure {
             throw Abort(.internalServerError, reason: "Error running ps: \(failure)")
         }
         guard result.exitCode == 0 else {
             // moby reports the first line of ps's stderr, or the exit status.
             let firstLine = result.stderr.split(separator: "\n").first.map(String.init)
-            throw Abort(.internalServerError, reason: firstLine ?? "ps: exit status \(result.exitCode)")
+            throw Abort(.internalServerError, reason: "ps: \(firstLine ?? "exit status \(result.exitCode)")")
         }
         let top = try Self.parse(String(decoding: result.stdout, as: UTF8.self))
         if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
