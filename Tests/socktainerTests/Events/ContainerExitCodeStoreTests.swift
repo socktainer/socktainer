@@ -49,24 +49,29 @@ struct ContainerExitCodeStoreTests {
         #expect(code == 42, "must deliver the recorded code, not a 0 fallback")
     }
 
-    @Test("a launch that loses the race keeps the previous code hidden; a failed one shows it")
-    func launchOutcomes() async {
+    @Test("a start that loses to a concurrent launch waits for that run's code, not the previous one")
+    func concurrentLaunches() async {
         let store = ContainerExitCodeStore()
-        await store.set(id: "lost", code: 9)
-        await store.beginLaunch(id: "lost")
-        await store.endLaunch(id: "lost", .lostRace)
-        #expect(await store.get(id: "lost") == nil)
-        #expect(await store.lastRecorded(id: "lost") == 9)
-        await store.set(id: "lost", code: 3)
-        #expect(await store.get(id: "lost") == 3)
+        await store.set(id: "race", code: 9)
+        await store.beginLaunch(id: "race")
+        await store.beginLaunch(id: "race")
+        await store.endLaunch(id: "race", launched: false)
+        #expect(await store.get(id: "race") == nil, "the other launch is still in flight")
+        #expect(await store.lastRecorded(id: "race") == 9)
+        let generation = await store.endLaunch(id: "race", launched: true)
+        #expect(await store.get(id: "race") == nil)
+        #expect(await store.set(id: "race", code: 3, generation: generation))
+        #expect(await store.waitForCode(id: "race") == 3)
+    }
 
-        await store.set(id: "failed", code: 9)
-        await store.beginLaunch(id: "failed")
-        await store.beginLaunch(id: "failed")
-        await store.endLaunch(id: "failed", .failed)
-        #expect(await store.get(id: "failed") == nil, "another launch is still in flight")
-        await store.endLaunch(id: "failed", .failed)
-        #expect(await store.get(id: "failed") == 9)
+    @Test("a lone start that does not launch shows the previous code again")
+    func loneStartFails() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "lone", code: 9)
+        await store.beginLaunch(id: "lone")
+        #expect(await store.get(id: "lone") == nil)
+        await store.endLaunch(id: "lone", launched: false)
+        #expect(await store.get(id: "lone") == 9)
     }
 }
 
