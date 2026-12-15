@@ -61,7 +61,7 @@ extension ContainerStartRoute {
                 } catch ClientContainerError.notFound {
                     // Removed since the lookup above, or lost by a failed pre-start rebuild.
                     throw Abort(.notFound, reason: "No such container: \(id)")
-                } catch let error as ContainerizationError where error.code == .notFound {
+                } catch  where ContainerStartRoute.isNotFound(error) {
                     // Something is missing: the container (removed since the lookup above), or
                     // something it needs, such as its network or the default kernel.
                     if await ContainerStartRoute.isGone(id, client: client) {
@@ -433,6 +433,16 @@ extension ContainerStartRoute {
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
         }
+    }
+
+    /// Whether `error`, or any error it wraps (e.g. a failed bootstrap), is `.notFound`.
+    static func isNotFound(_ error: any Error) -> Bool {
+        var next: (any Error)? = error
+        while let current = next as? ContainerizationError {
+            if current.code == .notFound { return true }
+            next = current.cause
+        }
+        return false
     }
 
     /// Whether the container is gone; a lookup that fails for another reason says it is not.

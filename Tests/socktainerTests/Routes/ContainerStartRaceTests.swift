@@ -97,6 +97,24 @@ struct ContainerStartAlreadyRunningTests {
         try await start(client, "removed-start", expect: .notFound)
     }
 
+    @Test("a not-found wrapped by a failed bootstrap is 404 once the container is gone")
+    func wrappedNotFound() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "wrapped-gone", ip: "192.168.65.95", network: "default", labels: [:])
+        let error = ContainerizationError(
+            .internalError, message: "failed to bootstrap container",
+            cause: ContainerizationError(.notFound, message: "container wrapped-gone not found"))
+        try await start(ThrowingStartClient(snapshot: snapshot, error: error, goneAfterStart: true), "wrapped-gone", expect: .notFound)
+    }
+
+    @Test("a wrapped not-found while the container exists stays 500")
+    func wrappedNotFoundExists() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "wrapped-net", ip: "192.168.65.96", network: "default", labels: [:])
+        let error = ContainerizationError(
+            .internalError, message: "failed to bootstrap container",
+            cause: ContainerizationError(.notFound, message: "network default not found"))
+        try await start(ThrowingStartClient(snapshot: snapshot, error: error), "wrapped-net", expect: .internalServerError)
+    }
+
     @Test("something else missing, such as the container's network, is not a missing container")
     func otherNotFound() async throws {
         let snapshot = try makeContainerSnapshot(nativeId: "no-network", ip: "192.168.65.94", network: "default", labels: [:])
@@ -105,15 +123,25 @@ struct ContainerStartAlreadyRunningTests {
     }
 }
 
-/// An init process whose `start` throws `startError`, and whose `wait` returns `code`.
+/// An init process whose `start` runs `onStart`, then throws `startError`, and whose `wait`
+/// returns `code`.
 private struct RacingProcess: ClientProcess {
     let id = "init"
     let startError: (any Error)?
     let code: Int32
-    func start() async throws { if let startError { throw startError } }
+    var onStart: @Sendable () async -> Void = {}
+    func start() async throws {
+        await onStart()
+        if let startError { throw startError }
+    }
     func resize(_ size: ContainerizationOS.Terminal.Size) async throws {}
     func kill(_ signal: Int32) async throws {}
     func wait() async throws -> Int32 { code }
+}
+
+private actor ReadsDuringStart {
+    var codes: [Int32?] = []
+    func record(_ code: Int32?) { codes.append(code) }
 }
 
 @Suite("ClientContainerService.launchBooted — a lost race to launch the init process")
@@ -127,6 +155,22 @@ struct LaunchBootedRaceTests {
         let process = RacingProcess(startError: Self.lostRace, code: 7)
         try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
         #expect(await ContainerExitCodeStore.shared.set(id: id, code: 3, generation: generation))
+        await ContainerExitCodeStore.shared.remove(id: id)
+    }
+
+    @Test(
+        "hides the previous run's code while launching; a lost race then shows the winner's",
+        arguments: [nil, lostRace] as [(any Error)?])
+    func hidesCodeWhileLaunching(startError: (any Error)?) async throws {
+        // Cases run in parallel: one container each.
+        let id = startError == nil ? "launch-hides-code" : "launch-hides-code-lost"
+        await ContainerExitCodeStore.shared.set(id: id, code: 9)
+        let seen = ReadsDuringStart()
+        var process = RacingProcess(startError: startError, code: 7)
+        process.onStart = { await seen.record(await ContainerExitCodeStore.shared.get(id: id)) }
+        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
+        #expect(await seen.codes == [nil])
+        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 9))
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 

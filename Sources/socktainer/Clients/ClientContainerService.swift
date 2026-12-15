@@ -14,6 +14,8 @@ actor ContainerExitCodeStore {
     private var codes: [String: Int32] = [:]
     private var waiters: [String: [CheckedContinuation<Int32, Never>]] = [:]
     private var generations: [String: Int] = [:]
+    /// Launches of `id` in flight; while any is, the previous run's code is hidden.
+    private var pendingLaunches: [String: Int] = [:]
 
     /// Returns the current exit-code generation token for `id`.
     func currentGeneration(id: String) -> Int {
@@ -38,7 +40,24 @@ actor ContainerExitCodeStore {
     }
 
     func get(id: String) -> Int32? {
-        codes[id]
+        pendingLaunches[id, default: 0] > 0 ? nil : codes[id]
+    }
+
+    /// Marks a launch of `id` in flight, before its init process is started.
+    func beginLaunch(id: String) {
+        pendingLaunches[id, default: 0] += 1
+    }
+
+    /// Settles a launch begun by `beginLaunch`. A launched run clears the previous code; a
+    /// failed or lost one leaves the code in place, e.g. the winner's.
+    func endLaunch(id: String, launched: Bool) {
+        let pending = pendingLaunches[id, default: 0] - 1
+        pendingLaunches[id] = pending > 0 ? pending : nil
+        if launched {
+            remove(id: id)
+        } else if pending <= 0, let code = codes[id], let waiting = waiters.removeValue(forKey: id) {
+            for continuation in waiting { continuation.resume(returning: code) }
+        }
     }
 
     func remove(id: String) {
@@ -51,7 +70,7 @@ actor ContainerExitCodeStore {
     /// race that `wait(condition:)` is subject to under load — the recorder calls `set(id:)`
     /// with the real code once the init process exits, which resumes the waiter deterministically.
     func waitForCode(id: String) async -> Int32 {
-        if let code = codes[id] { return code }
+        if let code = get(id: id) { return code }
         return await withCheckedContinuation { continuation in
             waiters[id, default: []].append(continuation)
         }
@@ -455,9 +474,10 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Starts a booted container's init process and arranges for its exit code to be recorded:
     /// by the attach stream when a client attached (`attached`), else by a background waiter.
     ///
-    /// The previous run's exit code is cleared only once the init process is launched: a start
-    /// that fails, or loses the race to launch it (`isBenignStartRace`), leaves the winner's
-    /// run, its code and its waiter alone. A parked attach still gets the process.
+    /// The previous run's exit code is hidden while the launch is in flight and cleared only
+    /// once the init process is launched: a start that fails, or loses the race to launch it
+    /// (`isBenignStartRace`), leaves the winner's run, its code and its waiter alone. A parked
+    /// attach still gets the process.
     ///
     /// `beforeStart` is injectable for tests.
     static func launchBooted(
@@ -470,12 +490,20 @@ struct ClientContainerService: ClientContainerProtocol {
         let launched: Bool
         do {
             try await beforeStart(containerId)
+            // Hides the previous run's code from `/wait` until this launch settles.
+            await ContainerExitCodeStore.shared.beginLaunch(id: containerId)
             do {
                 try await process.start()
                 launched = true
             } catch  where isBenignStartRace(error) {
                 launched = false
+            } catch {
+                await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: false)
+                throw error
             }
+            // Clears the previous run's code once launched, before the attach handoff: its
+            // exit monitor records under the generation current when it begins.
+            await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
             if launched {
                 try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
                 // An automatic restart (the restart-policy observer marks the instance
@@ -494,10 +522,6 @@ struct ClientContainerService: ClientContainerProtocol {
             throw error
         }
 
-        // Clear the exit code of the previous run so /wait blocks for this one rather than
-        // returning the stale code (e.g. after a restart). Before the attach handoff: its exit
-        // monitor records under the generation current when it begins.
-        if launched { await ContainerExitCodeStore.shared.remove(id: containerId) }
         let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: containerId)
 
         if attached != nil {
