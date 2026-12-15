@@ -69,12 +69,6 @@ actor ReconnectingContainerClient<Client: Sendable> {
     /// callers unwrap `cause` (e.g. `MachineCreate.swift`'s `error.cause as?
     /// ContainerizationError`).
     private static func isStaleConnection(_ error: ContainerizationError) -> Bool {
-        if error.code == .interrupted {
-            return true
-        }
-        guard let cause = error.cause as? ContainerizationError else {
-            return false
-        }
-        return isStaleConnection(cause)
+        ContainerizationError.hasCode(.interrupted, in: error)
     }
 }

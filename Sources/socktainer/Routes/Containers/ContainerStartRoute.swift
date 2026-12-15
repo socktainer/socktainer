@@ -58,18 +58,13 @@ extension ContainerStartRoute {
                 // swallows that error (`isBenignStartRace`), so any error here failed.
                 do {
                     try await client.start(id: id, detachKeys: detachKeys)
-                } catch ClientContainerError.notFound {
-                    // Removed since the lookup above, or lost by a failed pre-start rebuild.
-                    throw Abort(.notFound, reason: "No such container: \(id)")
-                } catch  where ContainerStartRoute.isNotFound(error) {
-                    // Something is missing: the container (removed since the lookup above), or
-                    // something it needs, such as its network or the default kernel.
-                    if await ContainerStartRoute.isGone(id, client: client) {
+                } catch {
+                    // Something is missing: the container (removed since the lookup above, or
+                    // lost by a failed pre-start rebuild), or something it needs, such as its
+                    // network or the default kernel.
+                    if ContainerStartRoute.isNotFound(error), await ContainerStartRoute.isGone(id, client: client) {
                         throw Abort(.notFound, reason: "No such container: \(id)")
                     }
-                    req.logger.error("Failed to start container \(id): \(error)")
-                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
-                } catch {
                     req.logger.error("Failed to start container \(id): \(error)")
                     throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
                 }
@@ -435,14 +430,10 @@ extension ContainerStartRoute {
         }
     }
 
-    /// Whether `error`, or any error it wraps (e.g. a failed bootstrap), is `.notFound`.
+    /// Whether `error`, or any error it wraps (e.g. a failed bootstrap), is a not-found.
     static func isNotFound(_ error: any Error) -> Bool {
-        var next: (any Error)? = error
-        while let current = next as? ContainerizationError {
-            if current.code == .notFound { return true }
-            next = current.cause
-        }
-        return false
+        if case ClientContainerError.notFound = error { return true }
+        return ContainerizationError.hasCode(.notFound, in: error)
     }
 
     /// Whether the container is gone; a lookup that fails for another reason says it is not.

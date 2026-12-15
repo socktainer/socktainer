@@ -490,20 +490,13 @@ struct ClientContainerService: ClientContainerProtocol {
         let launched: Bool
         do {
             try await beforeStart(containerId)
-            // Hides the previous run's code from `/wait` until this launch settles.
             await ContainerExitCodeStore.shared.beginLaunch(id: containerId)
-            do {
-                try await process.start()
-                launched = true
-            } catch  where isBenignStartRace(error) {
-                launched = false
-            } catch {
-                await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: false)
-                throw error
-            }
-            // Clears the previous run's code once launched, before the attach handoff: its
-            // exit monitor records under the generation current when it begins.
+            var startError: (any Error)?
+            do { try await process.start() } catch { startError = error }
+            launched = startError == nil
+            // Before the attach handoff, whose exit monitor records the new run's code.
             await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
+            if let startError, !isBenignStartRace(startError) { throw startError }
             if launched {
                 try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
                 // An automatic restart (the restart-policy observer marks the instance
@@ -522,8 +515,6 @@ struct ClientContainerService: ClientContainerProtocol {
             throw error
         }
 
-        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: containerId)
-
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
             await PendingAttachStart.shared.finish(containerId: containerId, result: .success(process))
@@ -531,6 +522,7 @@ struct ClientContainerService: ClientContainerProtocol {
         }
         // The winner's waiter records this run's exit.
         guard launched else { return }
+        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: containerId)
 
         // Wait for the init process in the background so we can capture its
         // real exit code without blocking the /start response.

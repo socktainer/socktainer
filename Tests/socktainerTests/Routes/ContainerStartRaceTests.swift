@@ -85,41 +85,24 @@ struct ContainerStartAlreadyRunningTests {
         try await start(client, "missing-start", expect: .notFound)
     }
 
+    private static func bootstrapFailed(_ cause: any Error) -> any Error {
+        ContainerizationError(.internalError, message: "failed to bootstrap container", cause: cause)
+    }
+
+    /// A not-found, even one wrapped by a failed bootstrap, is 404 only once the container is
+    /// gone; something else missing, such as its network, stays 500.
     @Test(
-        "a container removed while starting is 404, not 500",
+        "a not-found start is 404 only if the container is gone",
         arguments: [
-            ClientContainerError.notFound(id: "removed-start") as any Error,
-            ContainerizationError(.notFound, message: "container removed-start not found"),
+            ("removed-client", ClientContainerError.notFound(id: "removed-client") as any Error, true, HTTPStatus.notFound),
+            ("removed", ContainerizationError(.notFound, message: "container removed not found"), true, .notFound),
+            ("removed-wrapped", bootstrapFailed(ContainerizationError(.notFound, message: "container not found")), true, .notFound),
+            ("no-network", ContainerizationError(.notFound, message: "network default not found"), false, .internalServerError),
+            ("no-network-wrapped", bootstrapFailed(ContainerizationError(.notFound, message: "network default not found")), false, .internalServerError),
         ])
-    func removedWhileStarting(error: any Error) async throws {
-        let snapshot = try makeContainerSnapshot(nativeId: "removed-start", ip: "192.168.65.93", network: "default", labels: [:])
-        let client = ThrowingStartClient(snapshot: snapshot, error: error, goneAfterStart: true)
-        try await start(client, "removed-start", expect: .notFound)
-    }
-
-    @Test("a not-found wrapped by a failed bootstrap is 404 once the container is gone")
-    func wrappedNotFound() async throws {
-        let snapshot = try makeContainerSnapshot(nativeId: "wrapped-gone", ip: "192.168.65.95", network: "default", labels: [:])
-        let error = ContainerizationError(
-            .internalError, message: "failed to bootstrap container",
-            cause: ContainerizationError(.notFound, message: "container wrapped-gone not found"))
-        try await start(ThrowingStartClient(snapshot: snapshot, error: error, goneAfterStart: true), "wrapped-gone", expect: .notFound)
-    }
-
-    @Test("a wrapped not-found while the container exists stays 500")
-    func wrappedNotFoundExists() async throws {
-        let snapshot = try makeContainerSnapshot(nativeId: "wrapped-net", ip: "192.168.65.96", network: "default", labels: [:])
-        let error = ContainerizationError(
-            .internalError, message: "failed to bootstrap container",
-            cause: ContainerizationError(.notFound, message: "network default not found"))
-        try await start(ThrowingStartClient(snapshot: snapshot, error: error), "wrapped-net", expect: .internalServerError)
-    }
-
-    @Test("something else missing, such as the container's network, is not a missing container")
-    func otherNotFound() async throws {
-        let snapshot = try makeContainerSnapshot(nativeId: "no-network", ip: "192.168.65.94", network: "default", labels: [:])
-        let error = ContainerizationError(.notFound, message: "network default not found")
-        try await start(ThrowingStartClient(snapshot: snapshot, error: error), "no-network", expect: .internalServerError)
+    func notFound(id: String, error: any Error, gone: Bool, status: HTTPStatus) async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.93", network: "default", labels: [:])
+        try await start(ThrowingStartClient(snapshot: snapshot, error: error, goneAfterStart: gone), id, expect: status)
     }
 }
 
@@ -171,16 +154,6 @@ struct LaunchBootedRaceTests {
         try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
         #expect(await seen.codes == [nil])
         #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == (startError == nil ? 7 : 9))
-        await ContainerExitCodeStore.shared.remove(id: id)
-    }
-
-    @Test("a launched init process clears the previous run's code and records its own")
-    func launchedRecords() async throws {
-        let id = "launch-own-wait"
-        await ContainerExitCodeStore.shared.set(id: id, code: 9)
-        let process = RacingProcess(startError: nil, code: 7)
-        try await ClientContainerService.launchBooted(process, containerId: id, hexId: id, attached: nil, beforeStart: { _ in })
-        #expect(await ContainerExitCodeStore.shared.waitForCode(id: id) == 7)
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 
