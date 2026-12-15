@@ -40,6 +40,11 @@ enum CommitImageConfig {
             key == label || (key.hasPrefix(label + ".") && Int(key.dropFirst(label.count + 1)) != nil)
         }
 
+        /// A request label key that would be stored as a record label.
+        static func reservedKey(in requestLabels: [String: String]) -> String? {
+            requestLabels.keys.first { isRecordLabel(LabelNormalization.sanitizeKey($0)) }
+        }
+
         static func read(_ container: ContainerSnapshot) -> CreateRecord? {
             let labels = container.configuration.labels
             guard var json = labels[label] else { return nil }
