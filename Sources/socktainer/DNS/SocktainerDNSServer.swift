@@ -196,10 +196,10 @@ final class SocktainerDNSServer: @unchecked Sendable {
         return networkAddress(ip, prefixLength: subnet.prefixLength) == subnet.network
     }
 
-    private func hasEntry(_ hostname: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries[hostname] != nil
+    /// True when `hostname` resolves for a query from `clientIP` — the same scope as an A
+    /// answer, so an AAAA query for a name the client can't see is forwarded like its A query.
+    private func hasEntry(_ hostname: String, clientIP: [UInt8]) -> Bool {
+        lookupAddress(hostname, clientIP: clientIP) != nil
     }
 
     /// Tries to bind to `preferredPort`, then `preferredPort+1`, `+2`, up to `maxAttempts`.
@@ -327,7 +327,7 @@ final class SocktainerDNSServer: @unchecked Sendable {
             }
         } else if qtype == 28 {
             if isSingleLabel { return buildNodataResponse(packet: responsePacket) }
-            if hasEntry(normalized) { return buildNodataResponse(packet: responsePacket) }
+            if hasEntry(normalized, clientIP: clientIP) { return buildNodataResponse(packet: responsePacket) }
         }
         // Any other single-label query type (HTTPS/SVCB/SRV/TXT/…) is answered NODATA
         // locally rather than forwarded: a single-label name has no public meaning, so
@@ -372,7 +372,7 @@ final class SocktainerDNSServer: @unchecked Sendable {
             // For single-label names return NODATA unconditionally; forwarding upstream
             // would yield an authoritative NXDOMAIN that poisons concurrent A+AAAA resolvers.
             if isSingleLabel { return buildNodataResponse(packet: responsePacket) }
-            if hasEntry(normalized) { return buildNodataResponse(packet: responsePacket) }
+            if hasEntry(normalized, clientIP: clientIP) { return buildNodataResponse(packet: responsePacket) }
         }
 
         // Forward without EDNS0: our 512-byte recv buffer can't hold a large response.

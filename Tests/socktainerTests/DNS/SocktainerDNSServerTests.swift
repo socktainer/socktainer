@@ -448,6 +448,59 @@ struct SocktainerDNSQueryTests {
         #expect(rcode == 5, "multi-label name must be answered by the configured upstream")
     }
 
+    @Test("AAAA for a registered dotted name is NODATA only where its A record resolves (#579)")
+    func aaaaForOutOfScopeDottedNameIsForwarded() throws {
+        // Stub upstream answering REFUSED, as above, to tell a forwarded query from a local answer.
+        let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        try #require(stub >= 0)
+        defer { Darwin.close(stub) }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
+        }
+        try #require(bound)
+        let stubPort = Int(UInt16(bigEndian: addr.sin_port))
+        let stubThread = Thread {
+            var buf = [UInt8](repeating: 0, count: 512)
+            var from = sockaddr_in()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            while true {
+                let n = withUnsafeMutablePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
+                }
+                guard n >= 12 else { return }
+                buf[2] |= 0x80
+                buf[3] = (buf[3] & 0xF0) | 0x05
+                _ = withUnsafePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
+                }
+            }
+        }
+        stubThread.start()
+
+        let server = SocktainerDNSServer()
+        server.upstreamHost = "127.0.0.1"
+        server.upstreamPort = stubPort
+        guard let port = server.start(preferredPort: 19920, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        // The test client sends from 127.0.0.1: one name is on its network, one isn't.
+        server.register(hostname: "api.reachable.test", ips: ["127.0.0.9/8"])
+        server.register(hostname: "api.elsewhere.test", ips: ["192.168.10.5/24"])
+
+        #expect(dnsRcode(type: 28, names: ["api.reachable.test"], port: port) == 0, "in scope: local NODATA")
+        #expect(
+            dnsRcode(type: 28, names: ["api.elsewhere.test"], port: port) == 5,
+            "out of scope: forwarded like its A query, so the public name can still resolve")
+    }
+
     @Test("setUpstream updates host and port as one pair")
     func setUpstreamIsAtomicPair() {
         let server = SocktainerDNSServer()

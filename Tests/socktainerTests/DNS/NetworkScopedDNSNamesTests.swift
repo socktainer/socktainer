@@ -31,13 +31,47 @@ struct NetworkScopedDNSNamesCreateTests {
         )
         let value = try #require(NetworkScopedDNSNames.labelValue(endpointsConfig: config))
         let decoded = try #require(NetworkScopedDNSNames.decode(value))
-        #expect(decoded == ["alias-a_default": ["alias-a-test-1", "test"], "shared-net": ["alias-a-test-1"]])
+        #expect(decoded == ["alias-a_default": ["alias-a-test-1", "test"], "shared-net": ["alias-a-test-1"], "empty-net": []])
     }
 
-    @Test("No label when no endpoint has aliases")
-    func noLabelWithoutAliases() throws {
+    @Test("No label without endpoints; networks without aliases are kept with an empty list")
+    func labelForEndpointsWithoutAliases() throws {
         #expect(NetworkScopedDNSNames.labelValue(endpointsConfig: nil) == nil)
-        #expect(NetworkScopedDNSNames.labelValue(endpointsConfig: try endpoints(#"{"net": {}}"#)) == nil)
+        #expect(NetworkScopedDNSNames.labelValue(endpointsConfig: [:]) == nil)
+        let value = try #require(NetworkScopedDNSNames.labelValue(endpointsConfig: try endpoints(#"{"net": {}}"#)))
+        #expect(NetworkScopedDNSNames.decode(value) == ["net": []])
+    }
+
+    @Test("A service whose endpoints all have empty aliases is not registered anywhere")
+    func emptyAliasesStayScoped() throws {
+        let config = try endpoints(#"{"proj_default": {"Aliases": []}, "shared": {"Aliases": []}}"#)
+        let labels = [
+            "com.docker.compose.service": "db",
+            NetworkScopedDNSNames.label: try #require(NetworkScopedDNSNames.labelValue(endpointsConfig: config)),
+        ]
+        let names = NetworkScopedDNSNames.registrations(
+            containerName: "proj-db-1", labels: labels,
+            attachments: [(network: "proj_default", cidr: "192.168.252.2/24"), (network: "shared", cidr: "192.168.253.2/24")]
+        ).map(\.hostname)
+        #expect(!names.contains("db"), "an empty scoped label must not fall back to registering the service everywhere")
+        #expect(names.contains("proj-db-1"))
+    }
+
+    @Test("Cleanup removes a scoped alias that contains a comma")
+    func cleanupRemovesCommaAlias() throws {
+        let labels = [
+            "socktainer.dns.names": "foo,bar",
+            NetworkScopedDNSNames.label: try networkNamesLabel(["net": ["foo,bar"]]),
+        ]
+        let container = try makeContainerSnapshot(
+            nativeId: "c1", networks: [("net", "192.168.30.2")], labels: labels, status: .running)
+        let server = SocktainerDNSServer()
+        ContainerStartRoute.registerDNSNames(container: container, dnsServer: server, logger: Logger(label: "test"))
+        #expect(server.listEntries()["foo,bar"] == "192.168.30.2")
+
+        ContainerAliasCleanup.unregisterAllAliases(
+            nativeId: "c1", labels: labels, cachedIP: "192.168.30.2", dnsServer: server)
+        #expect(server.listEntries().isEmpty)
     }
 
     @Test("The sidecar network is the one carrying the service name, whatever the request order")

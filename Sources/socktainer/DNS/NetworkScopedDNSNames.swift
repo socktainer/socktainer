@@ -19,13 +19,15 @@ enum NetworkScopedDNSNames {
 
     private static let reservedNetworks: Set<String> = ["default", "bridge", "host", "none"]
 
-    /// The `label` value for a create request's endpoints, or nil when no endpoint has aliases.
+    /// The `label` value for a create request's endpoints, or nil when it names no network.
+    /// A network with no aliases is kept with an empty list: the label's presence is what
+    /// marks the container as network-scoped, so a service whose endpoints all omit the
+    /// service name must not fall back to registering it everywhere.
     static func labelValue(endpointsConfig: [String: ContainerEndpointSettings]?) -> String? {
         guard let endpointsConfig else { return nil }
         var byNetwork: [String: [String]] = [:]
         for (network, settings) in endpointsConfig where !network.isEmpty {
-            let aliases = (settings.Aliases ?? []).filter { !$0.isEmpty }
-            if !aliases.isEmpty { byNetwork[network] = aliases }
+            byNetwork[network] = (settings.Aliases ?? []).filter { !$0.isEmpty }
         }
         guard !byNetwork.isEmpty else { return nil }
         let encoder = JSONEncoder()
