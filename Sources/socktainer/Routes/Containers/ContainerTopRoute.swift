@@ -38,7 +38,8 @@ struct ContainerTopRoute: RouteCollection {
     /// `sh -c` prints its own PID, then execs `ps`, so the row of the `ps` itself can be
     /// dropped. The arguments are passed as positional parameters, never through the shell.
     /// Images without `ps` (Debian and Ubuntu based ones lack procps) get `PID PPID CMD`
-    /// read from `/proc`, where `ps_args` do not apply.
+    /// read from `/proc`, where `ps_args` do not apply. Line breaks in a process name or
+    /// argument become spaces, so each process stays on one line.
     static func shellArguments(psArgs: String) -> [String] {
         ["-c", script, "sh"] + fields(Substring(psArgs))
     }
@@ -46,15 +47,19 @@ struct ContainerTopRoute: RouteCollection {
     static let script = """
         echo $$
         command -v ps >/dev/null 2>&1 && exec ps "$@"
+        command -v tr >/dev/null 2>&1 || { echo 'top: neither ps nor tr found in container' >&2; exit 127; }
         echo 'PID PPID CMD'
         for d in /proc/[0-9]*; do
           p=${d#/proc/}
           [ "$p" = "$$" ] && continue
-          s=$(cat "$d/stat" 2>/dev/null) || continue
+          s=$(tr '\\n' ' ' 2>/dev/null < "$d/stat") || continue
           set -- ${s##*) }
-          c=$(tr '\\000' ' ' < "$d/cmdline" 2>/dev/null)
-          [ -n "$c" ] || c="[$(cat "$d/comm" 2>/dev/null)]"
-          echo "$p $2 $c"
+          c=$(tr '\\000\\n' '  ' 2>/dev/null < "$d/cmdline")
+          if [ -z "$c" ]; then
+            c=$(tr '\\n' ' ' 2>/dev/null < "$d/comm")
+            c="[${c% }]"
+          fi
+          printf '%s %s %s\\n' "$p" "$2" "$c"
         done
         """
 

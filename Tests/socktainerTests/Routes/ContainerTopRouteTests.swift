@@ -89,6 +89,64 @@ struct ContainerTopRouteTests {
         #expect(ContainerTopRoute.shellArguments(psArgs: "aux; rm -rf /") == ["-c", ContainerTopRoute.script, "sh", "aux;", "rm", "-rf", "/"])
     }
 
+    /// Runs the script with `/bin/sh` against a fake `/proc` and a `PATH` of `tools`.
+    private func runFallback(tools: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("top-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let proc = dir.appendingPathComponent("proc")
+        let bin = dir.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        for tool in tools {
+            try FileManager.default.createSymbolicLink(atPath: bin.appendingPathComponent(tool).path, withDestinationPath: "/usr/bin/\(tool)")
+        }
+        let files: [String: String] = [
+            "1/stat": "1 (sh) S 0 1 1 0\n",
+            "1/cmdline": "sh\0-c\0sleep 300\nwait\0",
+            "1/comm": "sh\n",
+            "2/stat": "2 (k\n x) S 1 0 0 0\n",
+            "2/cmdline": "",
+            "2/comm": "k\nx\n",
+        ]
+        for (path, content) in files {
+            let url = proc.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(content.utf8).write(to: url)
+        }
+        let out = dir.appendingPathComponent("out")
+        let err = dir.appendingPathComponent("err")
+        FileManager.default.createFile(atPath: out.path, contents: nil)
+        FileManager.default.createFile(atPath: err.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: out)
+        let errHandle = try FileHandle(forWritingTo: err)
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", ContainerTopRoute.script.replacingOccurrences(of: "/proc", with: proc.path), "sh"]
+        shell.environment = ["PATH": bin.path]
+        shell.standardOutput = outHandle
+        shell.standardError = errHandle
+        try shell.run()
+        shell.waitUntilExit()
+        try outHandle.close()
+        try errHandle.close()
+        return (shell.terminationStatus, try String(contentsOf: out, encoding: .utf8), try String(contentsOf: err, encoding: .utf8))
+    }
+
+    @Test("the /proc fallback keeps each process on one line")
+    func procFallback() throws {
+        let result = try runFallback(tools: ["tr"])
+        #expect(result.status == 0)
+        let top = try ContainerTopRoute.parse(result.stdout)
+        #expect(top.Titles == ["PID", "PPID", "CMD"])
+        #expect(top.Processes == [["1", "0", "sh -c sleep 300 wait"], ["2", "1", "[k x]"]])
+    }
+
+    @Test("the /proc fallback fails without tr instead of listing nothing")
+    func procFallbackWithoutTr() throws {
+        let result = try runFallback(tools: [])
+        #expect(result.status != 0)
+        #expect(result.stderr.contains("tr"))
+    }
+
     @Test("a running container lists its processes with ps -ef by default")
     func runningContainer() async throws {
         let calls = Calls()
