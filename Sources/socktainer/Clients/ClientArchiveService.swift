@@ -72,7 +72,7 @@ enum ClientArchiveError: Error, LocalizedError {
         case .invalidArchive(let reason):
             return "Invalid archive: \(reason)"
         case .stagedCopiesPending(let id):
-            return "Container \(id) has files copied in before its first start; start it before exporting"
+            return "Container \(id) has files copied in before its first start; start it first"
         case .operationFailed(let message):
             return "Archive operation failed: \(message)"
         }
@@ -541,8 +541,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let containerId = container.id
         // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
         let rootfsPath = try resolveRootfsPath(container: container)
-        if rootfsPath != getRootfsPath(containerId: containerId), try await !stagedFiles(containerId).isEmpty {
-            throw ClientArchiveError.stagedCopiesPending(id: containerId)
+        if rootfsPath != getRootfsPath(containerId: containerId) {
+            let staged: [PreStartInjectionStore.StagedFile]
+            do {
+                staged = try await stagedFiles(containerId)
+            } catch {
+                throw ClientArchiveError.operationFailed(message: "\(error)")
+            }
+            guard staged.isEmpty else { throw ClientArchiveError.stagedCopiesPending(id: containerId) }
         }
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path

@@ -76,6 +76,30 @@ struct ClientArchiveServicePreStartTests {
         }
     }
 
+    @Test("a failed staged-file lookup during export is an archive error")
+    func stagedFileLookupFailureIsArchiveError() async throws {
+        struct LookupFailed: Error {}
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(digest: "abc123", files: ["/etc/passwd": "root:x:0:0:root\n"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in }, stagedFiles: { _ in throw LookupFailed() })
+
+        do {
+            let tarURL = try await service.exportRootfs(container: container)
+            try? FileManager.default.removeItem(at: tarURL)
+            Issue.record("expected operationFailed")
+        } catch let error as ClientArchiveError {
+            guard case .operationFailed = error else {
+                Issue.record("expected operationFailed, got \(error)")
+                return
+            }
+        }
+    }
+
     @Test("a path absent from the snapshot throws pathNotFound")
     func missingPathInSnapshotThrowsPathNotFound() async throws {
         let fixture = PreStartFixture()
