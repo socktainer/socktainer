@@ -78,6 +78,47 @@ struct ContainerStartFailureAutoRemoveTests {
         try await PreStartInjectionStore.shared.clear(containerId: container.id)
     }
 
+    @Test("a persisted --rm container is removed by one failed start only")
+    func recordedAutoRemoveClaimedOnce() async throws {
+        let container = try snapshot("rm-recorded-claimed-once")
+        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: container.id, autoRemove: true)
+        // The mock's delete keeps the persisted options, as a delete still in flight does.
+        let mock = StaticSnapshotClientMock(snapshot: container)
+        for _ in 0..<2 {
+            await ContainerStartRoute.handleFailedStart(
+                container: container, error: StartFailed(), client: mock, logger: Logger(label: "test"), dnsServer: nil,
+                broadcaster: nil)
+        }
+
+        #expect(await mock.deleted == [container.id])
+        await ContainerExitCodeStore.shared.remove(id: container.id)
+        try await PreStartInjectionStore.shared.clear(containerId: container.id)
+    }
+
+    @Test("a failed start superseded by a newer start leaves its aliases and --rm mark alone")
+    func staleGenerationLeavesNewerRun() async throws {
+        let container = try snapshot("rm-stale-start-fails")
+        let hexId = DockerContainerID.hexId(for: container)
+        let ip = "192.168.65.83"
+        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: container.id, image: "alpine", labels: [:], ip: ip)
+        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id)
+        let dnsServer = SocktainerDNSServer()
+        dnsServer.register(hostname: container.id, ip: ip)
+        // A concurrent start opens a new generation while this one checks the container.
+        let mock = StaticSnapshotClientMock(snapshot: container, onGet: { await ContainerExitCodeStore.shared.remove(id: container.id) })
+
+        let handled = await ContainerStartRoute.handleFailedStart(
+            container: container, error: StartFailed(), client: mock, stoppedRun: true, logger: Logger(label: "test"),
+            dnsServer: dnsServer, broadcaster: nil)
+
+        #expect(!handled)
+        #expect(await mock.deleted.isEmpty)
+        #expect(dnsServer.listEntries()[container.id] == ip)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == nil)
+        #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: container.id))
+        await ContainerInfoCache.shared.remove(id: container.id)
+    }
+
     @Test("a --rm container already gone is still cleaned up")
     func alreadyGone() async throws {
         let container = try snapshot("rm-gone-start-fails")
