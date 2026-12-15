@@ -225,6 +225,51 @@ struct SocktainerDNSServerTests {
 // MARK: - DNS query behaviour
 
 /// Sends a minimal DNS query (one question per `names` entry) via UDP and returns the RCODE.
+/// Starts a stub upstream on loopback that answers every query with RCODE=5 (REFUSED), a code
+/// neither a real resolver nor the local fast path would return, and returns its port.
+///
+/// The worker thread owns the socket: it closes it when `recvfrom` times out (2 s without a
+/// query), so the fd is never closed while the worker can still use it, and can't be reused
+/// by a parallel test's socket underneath it.
+private func startRefusingUpstreamStub() throws -> Int {
+    let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    try #require(stub >= 0)
+    var handedOff = false
+    defer { if !handedOff { Darwin.close(stub) } }
+    var tv = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
+    }
+    try #require(bound)
+    let stubPort = Int(UInt16(bigEndian: addr.sin_port))
+    let stubThread = Thread {
+        defer { Darwin.close(stub) }
+        var buf = [UInt8](repeating: 0, count: 512)
+        var from = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        while true {
+            let n = withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
+            }
+            guard n >= 12 else { return }
+            buf[2] |= 0x80  // QR=1
+            buf[3] = (buf[3] & 0xF0) | 0x05  // RCODE=5
+            _ = withUnsafePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
+            }
+        }
+    }
+    handedOff = true
+    stubThread.start()
+    return stubPort
+}
+
 private func dnsRcode(type: UInt16, names: [String], port: Int) -> UInt8? {
     guard
         let response = sendDnsQuery(makeDnsQuery(names: names, type: type, edns0: false), port: port),
@@ -402,40 +447,7 @@ struct SocktainerDNSQueryTests {
 
     @Test("Multi-label query is forwarded to the configured upstream, not 1.1.1.1 (#410)")
     func multiLabelQueryForwardsToConfiguredUpstream() throws {
-        // Stub upstream on loopback: answers every query with RCODE=5 (REFUSED), a code
-        // neither 1.1.1.1 nor the local fast path would return for this name.
-        let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        try #require(stub >= 0)
-        defer { Darwin.close(stub) }
-        var tv = timeval(tv_sec: 2, tv_usec: 0)  // lets the stub thread exit after the test
-        setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
-        }
-        try #require(bound)
-        let stubPort = Int(UInt16(bigEndian: addr.sin_port))
-        let stubThread = Thread {
-            var buf = [UInt8](repeating: 0, count: 512)
-            var from = sockaddr_in()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            while true {
-                let n = withUnsafeMutablePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
-                }
-                guard n >= 12 else { return }
-                buf[2] |= 0x80  // QR=1
-                buf[3] = (buf[3] & 0xF0) | 0x05  // RCODE=5
-                _ = withUnsafePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
-                }
-            }
-        }
-        stubThread.start()
+        let stubPort = try startRefusingUpstreamStub()
 
         let server = SocktainerDNSServer()
         server.upstreamHost = "127.0.0.1"
@@ -450,39 +462,7 @@ struct SocktainerDNSQueryTests {
 
     @Test("AAAA for a registered dotted name is NODATA only where its A record resolves (#579)")
     func aaaaForOutOfScopeDottedNameIsForwarded() throws {
-        // Stub upstream answering REFUSED, as above, to tell a forwarded query from a local answer.
-        let stub = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        try #require(stub >= 0)
-        defer { Darwin.close(stub) }
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(stub, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stub, $0, len) == 0 && getsockname(stub, $0, &len) == 0 }
-        }
-        try #require(bound)
-        let stubPort = Int(UInt16(bigEndian: addr.sin_port))
-        let stubThread = Thread {
-            var buf = [UInt8](repeating: 0, count: 512)
-            var from = sockaddr_in()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            while true {
-                let n = withUnsafeMutablePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(stub, &buf, buf.count, 0, $0, &fromLen) }
-                }
-                guard n >= 12 else { return }
-                buf[2] |= 0x80
-                buf[3] = (buf[3] & 0xF0) | 0x05
-                _ = withUnsafePointer(to: &from) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(stub, buf, n, 0, $0, fromLen) }
-                }
-            }
-        }
-        stubThread.start()
+        let stubPort = try startRefusingUpstreamStub()
 
         let server = SocktainerDNSServer()
         server.upstreamHost = "127.0.0.1"
