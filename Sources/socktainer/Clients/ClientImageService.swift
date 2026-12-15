@@ -805,11 +805,18 @@ struct ClientImageService: ClientImageProtocol {
     /// `docker import` produces a new image, it cannot target an existing digest.
     private func resolveImportReference(repo: String?, tag: String?) throws -> String? {
         guard let repo, !repo.isEmpty else { return nil }
-        if case .digestNotAllowed = Self.validateImportReference(repo: repo, tag: tag ?? "") {
-            throw ClientImageError.digestReferenceNotAllowed(repo: repo)
-        }
-        let raw = (tag?.isEmpty == false) ? "\(repo):\(tag!)" : repo
+        let raw = try Self.importReference(repo: repo, tag: tag ?? "")
         return try ClientImage.normalizeReference(raw, containerSystemConfig: containerSystemConfig)
+    }
+
+    /// moby's `reference.WithTag`: `tag` replaces a tag already in `repo`. A digest is refused.
+    static func importReference(repo: String, tag: String) throws -> String {
+        let parsed = try Reference.parse(repo)
+        guard parsed.digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: repo) }
+        guard !tag.isEmpty else { return repo }
+        let raw = "\(parsed.name):\(tag)"
+        _ = try Reference.parse(raw)
+        return raw
     }
 
     enum ImportReferenceValidation: Equatable {
@@ -827,10 +834,11 @@ struct ClientImageService: ClientImageProtocol {
     /// fail-fast and this file's own `resolveImportReference`) agree.
     static func validateImportReference(repo: String, tag: String) -> ImportReferenceValidation {
         guard !repo.isEmpty else { return .valid }
-        let raw = tag.isEmpty ? repo : "\(repo):\(tag)"
         do {
-            let parsed = try Reference.parse(raw)
-            return parsed.digest != nil ? .digestNotAllowed : .valid
+            _ = try importReference(repo: repo, tag: tag)
+            return .valid
+        } catch ClientImageError.digestReferenceNotAllowed {
+            return .digestNotAllowed
         } catch {
             return .malformed(reason: String(describing: error))
         }
