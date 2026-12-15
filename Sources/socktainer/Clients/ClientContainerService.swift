@@ -77,10 +77,11 @@ actor ContainerExitCodeStore {
     /// newer start has opened a generation since `generation` was read.
     func recordFailedStart(id: String, code: Int32, generation: Int) -> Int32? {
         guard generations[id, default: 0] == generation else { return nil }
-        let earlier = codes[id] ?? cleared[id]
+        var recorded = code
         // Not the wait-failure sentinel (-1): it stands for an unknown code, as 128 does.
-        let kept = code == ContainerStartRoute.unknownExitCode ? earlier.flatMap { $0 > 0 ? $0 : nil } : nil
-        let recorded = kept ?? code
+        if code == ContainerStartRoute.unknownExitCode, let earlier = codes[id] ?? cleared[id], earlier > 0 {
+            recorded = earlier
+        }
         generations[id, default: 0] += 1
         set(id: id, code: recorded)
         return recorded

@@ -21,7 +21,8 @@ struct ContainerStartFailureAutoRemoveTests {
 
     /// Runs a failing `/start`, or a failing `/restart` when `restartError` is given.
     private func startFailing(
-        _ snapshot: ContainerSnapshot, deleteError: (any Error)? = nil, restartError: (any Error)? = nil
+        _ snapshot: ContainerSnapshot, deleteError: (any Error)? = nil, restartError: (any Error)? = nil,
+        expectedStatus: HTTPStatus = .internalServerError
     ) async throws -> (StaticSnapshotClientMock, EventBroadcaster) {
         let nativeId = snapshot.id
         let mock = StaticSnapshotClientMock(
@@ -42,7 +43,7 @@ struct ContainerStartFailureAutoRemoveTests {
             }
 
             try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/\(action)") { res async in
-                #expect(res.status == .internalServerError)
+                #expect(res.status == expectedStatus)
             }
         }
         return (mock, broadcaster)
@@ -272,18 +273,10 @@ struct ContainerStartFailureAutoRemoveTests {
     @Test("a container removed while restarting is 404")
     func restartNotFound() async throws {
         let container = try snapshot("gone-restart")
-        let mock = StaticSnapshotClientMock(
-            snapshot: container, restartError: ClientContainerError.startFailed(underlying: ClientContainerError.notFound(id: container.id), stopped: false))
-        try await withApp(configure: { _ in }) { app in
-            let regexRouter = app.regexRouter(with: app.logger)
-            app.setRegexRouter(regexRouter)
-            regexRouter.installMiddleware(on: app)
-            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
-            try app.register(collection: ContainerRestartRoute(client: mock))
-            try await app.testing().test(.POST, "/v1.51/containers/\(container.id)/restart") { res async in
-                #expect(res.status == .notFound)
-            }
-        }
+        _ = try await startFailing(
+            container,
+            restartError: ClientContainerError.startFailed(underlying: ClientContainerError.notFound(id: container.id), stopped: false),
+            expectedStatus: .notFound)
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 

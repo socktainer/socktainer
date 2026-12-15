@@ -405,15 +405,12 @@ extension ContainerStartRoute {
             } catch {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
-                // Its exit was reported above; staying stopped, it keeps no DNS aliases. A start
-                // that threw but left it running keeps them.
-                var stopped = true
+                // Its exit was reported above; staying stopped, it keeps no DNS aliases.
                 if let exitSnapshot {
-                    stopped = await handleFailedStart(
-                        container: exitSnapshot, error: error, client: client, logger: logger, dnsServer: dnsServer,
-                        broadcaster: broadcaster)
-                }
-                if stopped, let dnsServer {
+                    await handleFailedStart(
+                        container: exitSnapshot, error: error, client: client, stoppedRun: true, logger: logger,
+                        dnsServer: dnsServer, broadcaster: broadcaster)
+                } else if let dnsServer {
                     let cached = await ContainerInfoCache.shared.get(id: nativeId)
                     ContainerAliasCleanup.unregisterAllAliases(
                         nativeId: nativeId, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
@@ -459,8 +456,8 @@ extension ContainerStartRoute {
     /// `AutoRemove` container. Apple Container removes one only after it ran, so
     /// `docker run --rm` would wait forever.
     ///
-    /// `stoppedRun`: the start followed a stop of a running container (`/restart`), whose
-    /// observer no longer cleans up after it. Returns false when the container is running, or
+    /// `stoppedRun`: the start followed the end of a run (`/restart`'s stop, or the exit a
+    /// restart-policy restart follows), whose observer no longer cleans up after it. Returns false when the container is running, or
     /// a newer start has taken over.
     @discardableResult
     static func handleFailedStart(
@@ -488,8 +485,7 @@ extension ContainerStartRoute {
         // Survives a daemon restart, as a run's exit code does.
         try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
         if stoppedRun, let dnsServer {
-            // It stays stopped, so it keeps no DNS aliases. Its `die` comes from
-            // `ExternalEventWatcher`, which sees the running container stop.
+            // It stays stopped, so it keeps no DNS aliases.
             let cached = await ContainerInfoCache.shared.get(id: container.id)
             ContainerAliasCleanup.unregisterAllAliases(
                 nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
@@ -498,11 +494,6 @@ extension ContainerStartRoute {
         // Both claims admit one request only, so only one removes it and emits `destroy`.
         let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
         let recorded = await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id)
-        // Give the claims back when the container stays: its exit observers claim it later.
-        let keep = {
-            if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
-            if recorded { await PreStartInjectionStore.shared.releaseAutoRemoveClaim(containerId: container.id) }
-        }
         guard marked || recorded else { return true }
         do {
             try await client.delete(id: container.id)
@@ -513,7 +504,9 @@ extension ContainerStartRoute {
             // The native delete may have succeeded before a later cleanup step threw.
             if await Self.lookup(container.id, client: client) != .gone {
                 logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
-                await keep()
+                // Give the claims back: its exit observers claim it later.
+                if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
+                if recorded { await PreStartInjectionStore.shared.releaseAutoRemoveClaim(containerId: container.id) }
                 return true
             }
         }
