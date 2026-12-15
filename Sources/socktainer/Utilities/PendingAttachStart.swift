@@ -33,6 +33,13 @@ actor PendingAttachStart {
         self.adoptionTimeoutNs = adoptionTimeoutNs
     }
 
+    /// A container started with parked pipes. `codeGeneration`: the exit-code generation the
+    /// start opened, so a monitor that begins late cannot record over a later start's code.
+    struct Started: Sendable {
+        let process: ClientProcess
+        let codeGeneration: Int
+    }
+
     enum WaitError: Error {
         /// The container was not started with the parked pipes: `/start` failed, or the client
         /// disconnected first.
@@ -45,8 +52,8 @@ actor PendingAttachStart {
         var adopted = false
         var adoptionWaiters: [CheckedContinuation<Void, Never>] = []
         var claimed = false
-        var result: Result<ClientProcess, Error>?
-        var waiter: CheckedContinuation<ClientProcess, Error>?
+        var result: Result<Started, Error>?
+        var waiter: CheckedContinuation<Started, Error>?
     }
 
     private var entries: [String: Entry] = [:]
@@ -111,7 +118,7 @@ actor PendingAttachStart {
 
     /// Called by the start path once it has started the container with the claimed pipes, or
     /// failed to. Hands the result to the waiting attach.
-    func finish(containerId: String, result: Result<ClientProcess, Error>) {
+    func finish(containerId: String, result: Result<Started, Error>) {
         guard var entry = entries[containerId], entry.claimed else { return }
         if let waiter = entry.waiter {
             entries.removeValue(forKey: containerId)
@@ -123,7 +130,7 @@ actor PendingAttachStart {
     }
 
     /// Waits for the container to be started with the pipes parked under `token`.
-    func waitForStart(containerId: String, token: UUID) async throws -> ClientProcess {
+    func waitForStart(containerId: String, token: UUID) async throws -> Started {
         guard var entry = entries[containerId], entry.token == token else { throw WaitError.notStarted }
         if let result = entry.result {
             entries.removeValue(forKey: containerId)
@@ -155,7 +162,7 @@ actor PendingAttachStart {
         token: UUID,
         pipes: StdioPipes,
         clientGone: @escaping @Sendable () async -> Void
-    ) async -> ClientProcess? {
+    ) async -> Started? {
         guard await shared.adopt(containerId: containerId, token: token) else { return nil }
         let watcher = Task {
             await clientGone()

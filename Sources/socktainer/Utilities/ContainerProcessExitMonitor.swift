@@ -23,11 +23,11 @@ enum ContainerProcessExitMonitor {
         broadcaster: EventBroadcaster?,
         /// Epoch of the run being watched, from `DieEventOwnership.beginRun`.
         runEpoch: Int,
+        /// The exit-code generation the run's start opened (`PendingAttachStart.Started`).
+        codeGeneration: Int,
         outputFlushGraceNs: UInt64 = ContainerProcessExitMonitor.outputFlushGraceNs,
         exitCodeRetryDelayNs: UInt64 = 100_000_000
     ) async -> Int32 {
-        // The run's generation: a later start, or a failed one, must keep its own code.
-        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
         let code = await ContainerExitCodeStore.resolveExitCode(retryDelayNs: exitCodeRetryDelayNs, wait: wait)
         await ProcessRegistry.shared.remove(id: nativeId)
 
@@ -45,7 +45,7 @@ enum ContainerProcessExitMonitor {
         // Sleep before recording the code: lets this attachment's own output flush before
         // any die observer wakes and races ahead.
         try? await Task.sleep(nanoseconds: outputFlushGraceNs)
-        let current = await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: generation)
+        let current = await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration)
         if current { await ContainerExitCodeStore.shared.set(id: hexId, code: code) }
         // An attached run records its exit here instead of in `startInternal`, so the durable
         // lifecycle needs the same fact: daemon recovery decides on-failure restarts from the
