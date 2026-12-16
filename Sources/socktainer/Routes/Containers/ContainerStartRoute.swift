@@ -76,7 +76,10 @@ extension ContainerStartRoute {
 
                 guard isAlreadyRunning else {
                     req.logger.error("Failed to start container \(id): \(error)")
-                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
+                    if let container = preStartSnapshot {
+                        await ContainerStartRoute.handleFailedStart(container: container, error: error, client: client, req: req)
+                    }
+                    throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
                 // Started by whoever won the race — the attach path — so join its run.
@@ -402,6 +405,19 @@ extension ContainerStartRoute {
             } catch {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
+                // Its exit was reported above; staying stopped, it keeps no DNS aliases. A start
+                // that threw but left it running keeps them.
+                var stopped = true
+                if let exitSnapshot {
+                    stopped = await handleFailedStart(
+                        container: exitSnapshot, error: error, client: client, logger: logger, dnsServer: dnsServer,
+                        broadcaster: broadcaster)
+                }
+                if stopped, let dnsServer {
+                    let cached = await ContainerInfoCache.shared.get(id: nativeId)
+                    ContainerAliasCleanup.unregisterAllAliases(
+                        nativeId: nativeId, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
+                }
                 return
             }
             await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
@@ -436,6 +452,130 @@ extension ContainerStartRoute {
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
         }
+    }
+
+    /// What moby does after a failed start (of `/start`, `/restart` or a restart-policy
+    /// restart): record the exit code, so a waiting client returns at once, and remove an
+    /// `AutoRemove` container. Apple Container removes one only after it ran, so
+    /// `docker run --rm` would wait forever.
+    ///
+    /// `stoppedRun`: the start followed a stop of a running container (`/restart`), whose
+    /// observer no longer cleans up after it. Returns false when the container is running.
+    @discardableResult
+    static func handleFailedStart(
+        container: ContainerSnapshot,
+        error: any Error,
+        client: ClientContainerProtocol,
+        stoppedRun: Bool = false,
+        logger: Logger,
+        dnsServer: SocktainerDNSServer?,
+        broadcaster: EventBroadcaster?
+    ) async -> Bool {
+        // No exit observer was armed for a start that failed, so this path owns the mark.
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
+        let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
+        let hexId = DockerContainerID.hexId(for: container)
+        let labels = LabelNormalization.restore(container.configuration.labels)
+        // Give the mark back when the container stays: its exit observers claim it later.
+        let keep = {
+            if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
+        }
+        // Read first, so a concurrent start that succeeds (and opens a new generation) wins.
+        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+        // An error the "already running" check missed can leave the container running.
+        if await Self.lookup(container.id, client: client) == .running {
+            await keep()
+            return false
+        }
+        let code = await ContainerExitCodeStore.shared.recordFailedStart(
+            id: container.id, code: startFailureExitCode(error), generation: generation)
+        if let code {
+            // Survives a daemon restart, as a run's exit code does.
+            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
+        }
+        if stoppedRun, let dnsServer {
+            // It stays stopped, so it keeps no DNS aliases. Its `die` comes from
+            // `ExternalEventWatcher`, which sees the running container stop.
+            let cached = await ContainerInfoCache.shared.get(id: container.id)
+            ContainerAliasCleanup.unregisterAllAliases(
+                nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
+        }
+        guard marked || recorded else { return true }
+        do {
+            try await client.delete(id: container.id)
+        } catch ClientContainerError.notFound {
+            // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
+            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
+        } catch {
+            // The native delete may have succeeded before a later cleanup step threw.
+            if await Self.lookup(container.id, client: client) != .gone {
+                logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
+                await keep()
+                return true
+            }
+        }
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: hexId,
+            nativeId: container.id,
+            fallbackImage: container.configuration.image.reference,
+            fallbackLabels: labels,
+            dnsServer: dnsServer,
+            broadcaster: broadcaster
+        )
+        return true
+    }
+
+    @discardableResult
+    static func handleFailedStart(
+        container: ContainerSnapshot, error: any Error, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
+    ) async -> Bool {
+        await handleFailedStart(
+            container: container, error: error, client: client, stoppedRun: stoppedRun, logger: req.logger,
+            dnsServer: req.application.storage[SocktainerDNSServerKey.self],
+            broadcaster: req.application.storage[EventBroadcasterKey.self])
+    }
+
+    enum Presence { case running, present, gone }
+
+    /// Whether a container is still there; a lookup that fails for another reason counts as present.
+    static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
+        do {
+            guard let snapshot = try await client.getContainer(id: id) else { return .gone }
+            return snapshot.status == .running ? .running : .present
+        } catch ClientContainerError.notFound {
+            return .gone
+        } catch {
+            return .present
+        }
+    }
+
+    /// moby's `exitUnknown`.
+    static let unknownExitCode: Int32 = 128
+
+    /// moby's exit code for a container whose start failed: 127 when the executable is
+    /// missing or a mount is not a directory, 126 when it may not be run, 128 otherwise. vmexec reports a missing
+    /// executable as "failed to find target executable".
+    static func startFailureExitCode(_ error: any Error) -> Int32 {
+        let message = String(describing: error).lowercased()
+        let missing = ["failed to find target executable", "executable file not found", "no such file or directory", "not a directory"]
+        if missing.contains(where: message.contains) { return 127 }
+        if message.contains("permission denied") { return 126 }
+        return unknownExitCode
+    }
+
+    /// The start error as the daemon reports it. The docker CLI exits 127 only when the message
+    /// says "executable file not found" or "no such file or directory", so add that wording.
+    static func startFailureReason(_ error: any Error, action: String = "start") -> String {
+        let reason = "Failed to \(action) container: \(error)"
+        let lowered = reason.lowercased()
+        if lowered.contains("not a directory") {
+            return reason
+                + ": Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"
+        }
+        guard startFailureExitCode(error) == 127,
+            !["executable file not found", "no such file or directory"].contains(where: lowered.contains)
+        else { return reason }
+        return reason + ": executable file not found"
     }
 
     /// Refreshes `ContainerInfoCache` (when `refreshCache` is true) and arms `observeExit`
