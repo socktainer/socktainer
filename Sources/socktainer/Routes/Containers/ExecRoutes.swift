@@ -176,7 +176,7 @@ struct ExecRoute: RouteCollection {
                 OpenStderr: config.attachStderr,
                 OpenStdout: config.attachStdout,
                 CanRemove: true,
-                ContainerID: config.containerId,
+                ContainerID: config.containerHexId ?? config.containerId,
                 DetachKeys: "",
                 Pid: nil
             )

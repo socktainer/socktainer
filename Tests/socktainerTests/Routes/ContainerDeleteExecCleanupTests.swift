@@ -11,11 +11,38 @@ import VaporTesting
 struct ContainerDeleteExecCleanupTests {
     private struct DeleteFailed: Error {}
 
-    private static func makeConfig(_ containerId: String, hexId: String) -> ExecManager.ExecConfig {
+    private static func makeConfig(_ containerId: String, hexId: String?) -> ExecManager.ExecConfig {
         ExecManager.ExecConfig(
             containerId: containerId, cmd: ["true"], attachStdin: false, attachStdout: true,
             attachStderr: true, tty: false, detach: false, env: [], user: nil, workingDir: nil,
             containerHexId: hexId)
+    }
+
+    @Test("Exec inspect returns the Docker instance ID or the native ID when it was not recorded", arguments: [true, false])
+    func inspectContainerID(hasHexId: Bool) async throws {
+        struct Inspection: Decodable {
+            let ContainerID: String
+        }
+        let nativeId = "inspect-\(UUID().uuidString.lowercased())"
+        let hexId = DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 100))
+        try await withApp(configure: { _ in }) { app in
+            let router = app.regexRouter(with: app.logger)
+            app.setRegexRouter(router)
+            router.installMiddleware(on: app)
+            try app.register(collection: ExecRoute(client: VanishedContainerMock()))
+            let exec = await ExecManager.shared.create(config: Self.makeConfig(nativeId, hexId: hasHexId ? hexId : nil))
+            do {
+                try await app.testing().test(.GET, "/v1.51/exec/\(exec)/json") { res async throws in
+                    #expect(res.status == .ok)
+                    let inspection = try JSONDecoder().decode(Inspection.self, from: Data(res.body.readableBytesView))
+                    #expect(inspection.ContainerID == (hasHexId ? hexId : nativeId))
+                }
+            } catch {
+                await ExecManager.shared.remove(id: exec)
+                throw error
+            }
+            await ExecManager.shared.remove(id: exec)
+        }
     }
 
     @Test("Removing an instance, as delete and prune do, drops its execs only after a successful delete")
