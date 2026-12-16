@@ -1,142 +1,105 @@
 import Foundation
 import Vapor
 
+/// Shared decoder for the Docker `filters` query parameter. Every list/prune
+/// parser goes through it so they all agree on what is valid.
+///
+/// An absent or empty param means "no filters". A non-empty param that is not
+/// a JSON object, names a key outside `allowedKeys`, or holds a value that is
+/// not one of the three shapes docker clients send (array of strings, map of
+/// string->bool, plain string) is a 400 `invalid filter`, matching moby's
+/// `filters.FromJSON` / `Validate`. A bad value is never dropped: dropping it
+/// would widen a prune or list to everything.
+enum DockerFilterParser {
+    static func parse(
+        _ param: String?,
+        allowedKeys: Set<String>,
+        keepEmptyMaps: Bool = false,
+        unknownKeyReason: (Set<String>) -> String = { "Invalid filter key(s) found: \($0.sorted())" }
+    ) throws -> [String: [String]] {
+        guard let param, !param.isEmpty else { return [:] }
+        guard let data = param.data(using: .utf8),
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            throw Abort(.badRequest, reason: "invalid filter")
+        }
+        let unknown = Set(json.keys).subtracting(allowedKeys)
+        guard unknown.isEmpty else {
+            throw Abort(.badRequest, reason: unknownKeyReason(unknown))
+        }
+
+        var parsed: [String: [String]] = [:]
+        for (key, value) in json {
+            if let dict = value as? [String: Any] {
+                // `as? Bool` bridges any NSNumber, so a JSON `1` would pass as
+                // `true`; check the node's real CF type instead.
+                guard dict.values.allSatisfy({ isJSONBool($0) }) else {
+                    throw Abort(.badRequest, reason: "invalid filter")
+                }
+                let keys = dict.compactMap { (k, v) in (v as? Bool == true) ? k : nil }
+                if !keys.isEmpty || keepEmptyMaps {
+                    parsed[key] = keys
+                }
+            } else if let arr = value as? [Any] {
+                guard let strings = arr as? [String] else {
+                    throw Abort(.badRequest, reason: "invalid filter")
+                }
+                parsed[key] = strings
+            } else if let str = value as? String {
+                parsed[key] = [str]
+            } else {
+                throw Abort(.badRequest, reason: "invalid filter")
+            }
+        }
+        return parsed
+    }
+
+    /// True only for an actual JSON boolean node. `JSONSerialization` bridges
+    /// both JSON booleans and numbers to `NSNumber`, so plain `is Bool`/`as?
+    /// Bool` casts also accept a JSON `1`/`0` as `true`/`false`.
+    static func isJSONBool(_ value: Any) -> Bool {
+        guard let number = value as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+}
+
 // utility for parsing network filters from query string
 struct DockerNetworkFilterUtility {
     // parses network filters from a query string, optionally defaulting to dangling only
     // dangling networks are networks with no containers are attached to them
     static func parseNetworkFilters(filtersParam: String?, defaultDangling: Bool, logger: Logger) throws -> [String: [String]] {
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-
-                // Validate keys — the full set moby accepts for network list
-                // (docker network ls -f): dangling, driver, id, label, name,
-                // scope, type. Must stay in sync with the knownKeys handled by
-                // ClientNetworkService.applyFilters.
-                let allowedKeys: Set<String> = ["dangling", "driver", "id", "label", "name", "scope", "type"]
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: allowedKeys) {
-                    logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                }
-
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (key, value) in
-                            (value as? Bool == true) ? key : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    }
-                }
-                logger.debug("Decoded filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode filters")
-                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
+        guard let filtersParam else {
+            if defaultDangling {
+                logger.debug("No filters provided, defaulting to prune only dangling networks.")
+                return ["dangling": ["true"]]
             }
-        } else if defaultDangling {
-            parsedFilters["dangling"] = ["true"]
-            logger.debug("No filters provided, defaulting to prune only dangling networks.")
+            return [:]
         }
-        return parsedFilters
+        // The full set moby accepts for network list (docker network ls -f).
+        // Must stay in sync with the knownKeys handled by ClientNetworkService.applyFilters.
+        let parsed = try DockerFilterParser.parse(
+            filtersParam, allowedKeys: ["dangling", "driver", "id", "label", "name", "scope", "type"])
+        logger.debug("Decoded filters: \(parsed)")
+        return parsed
     }
 }
 
 // utility for parsing container filters from query string
 struct DockerContainerFilterUtility {
     static func parseContainerPruneFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
-        let allowedKeys: Set<String> = ["until", "label"]
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-                // Validate keys
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: allowedKeys) {
-                    logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                }
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (k, v) in
-                            (v as? Bool == true) ? k : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    } else if let str = value as? String {
-                        parsedFilters[key] = [str]
-                    }
-                }
-                logger.debug("Decoded container prune filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode container prune filters")
-                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
-            }
-        }
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(filtersParam, allowedKeys: ["until", "label"])
+        logger.debug("Decoded container prune filters: \(parsed)")
+        return parsed
     }
 
     static func parseContainerFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
         let allowedKeys: Set<String> = [
-            "status",
-            "exited",
-            "label",
-            "name",
-            "id",
-            "ancestor",
-            "before",
-            "since",
-            "health",
-            "volume",
-            "expose",
-            "health",
-            "isolation",
-            "is-task",
-            "network",
-            "publish",
-            "since",
+            "status", "exited", "label", "name", "id", "ancestor", "before", "since", "health",
+            "volume", "expose", "isolation", "is-task", "network", "publish",
         ]
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-                // Validate keys
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: allowedKeys) {
-                    logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                }
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (k, v) in
-                            (v as? Bool == true) ? k : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    } else if let str = value as? String {
-                        parsedFilters[key] = [str]
-                    }
-                }
-                logger.debug("Decoded filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode filters")
-            }
-        }
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(filtersParam, allowedKeys: allowedKeys)
+        logger.debug("Decoded filters: \(parsed)")
+        return parsed
     }
 }
 
@@ -144,223 +107,63 @@ struct DockerContainerFilterUtility {
 struct DockerVolumeFilterUtility {
     static func parsePruneFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
         // "label!" is the key Docker CLI sends for --filter label!=key (negative match).
-        let allowedKeys: Set<String> = ["label", "label!", "all"]
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-                // Validate keys
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: allowedKeys) {
-                    logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                }
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (key, value) in
-                            (value as? Bool == true) ? key : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    }
-                }
-                logger.debug("Decoded filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode filters")
-                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
-            }
-        }
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(filtersParam, allowedKeys: ["label", "label!", "all"])
+        logger.debug("Decoded filters: \(parsed)")
+        return parsed
     }
 
     static func parseVolumeFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
-        let allowedKeys: Set<String> = ["name", "driver", "label", "dangling"]
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-                // Validate keys
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: allowedKeys) {
-                    logger.warning("Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(filterKeys.subtracting(allowedKeys))")
-                }
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (key, value) in
-                            (value as? Bool == true) ? key : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    }
-                }
-                logger.debug("Decoded filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode filters")
-                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
-            }
-        }
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(filtersParam, allowedKeys: ["name", "driver", "label", "dangling"])
+        logger.debug("Decoded filters: \(parsed)")
+        return parsed
     }
 }
 
 struct DockerImageFilterUtility {
-    static func parseImagePruneFilters(filterParam: String?, logger: Logger) -> [String: [String]] {
-        var parsedFilters: [String: [String]] = [:]
-
-        if let filterParam = filterParam {
-            if let data = filterParam.data(using: .utf8) {
-                do {
-                    // First try to parse as generic JSON to see what we got
-                    if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                        for (key, value) in json {
-                            switch key {
-                            case "dangling", "label", "until":
-                                // Handle dictionary format: {"dangling": {"true": true}}
-                                if let dict = value as? [String: Any] {
-                                    let keys = dict.compactMap { (k, v) in
-                                        (v as? Bool == true) ? k : nil
-                                    }
-                                    if !keys.isEmpty {
-                                        parsedFilters[key] = keys
-                                    }
-                                }
-                                // Handle array format: {"dangling": ["true"]}
-                                else if let arr = value as? [String] {
-                                    parsedFilters[key] = arr
-                                }
-                                // Handle single string: {"dangling": "true"}
-                                else if let str = value as? String {
-                                    parsedFilters[key] = [str]
-                                }
-                            default:
-                                logger.warning("Unknown filter key '\(key)'")
-                            }
-                        }
-                    }
-                } catch {
-                    logger.warning("Failed to decode filters: \(error)")
-                }
-            } else {
-                logger.warning("Failed to convert filter param to data")
-            }
-        }
-
-        return parsedFilters
+    /// Parses the `filters` query for POST /images/prune. Same validation as
+    /// the image list: malformed JSON, a non-object, an unknown key or a bad
+    /// value is a 400 instead of silently pruning every dangling image.
+    static func parseImagePruneFilters(filterParam: String?, logger: Logger) throws -> [String: [String]] {
+        let parsed = try DockerFilterParser.parse(
+            filterParam, allowedKeys: ["dangling", "label", "until"], unknownKeyReason: Self.unknownKeyReason)
+        logger.debug("Decoded image prune filters: \(parsed)")
+        return parsed
     }
 
     /// Parses the `filters` query for GET /images/json. moby's image-ls accepts
     /// before, dangling, label, reference, since, and until, and rejects any
-    /// other key with a 400 (filters.Validate); this normalizes the three JSON
-    /// shapes docker clients send into `[key: [value]]`.
+    /// other key with a 400 (filters.Validate). An absent or empty param means
+    /// "no filter"; anything undecodable is a 400 `invalid filter`, matching
+    /// real Docker's `filters.FromJSON` (verified against a live daemon:
+    /// malformed JSON, `[]`, `{"reference": 1}`, `{"reference": {"alpine": "yes"}}`,
+    /// and `{"reference": [1, 2]}` all 400).
     ///
-    /// An absent or empty `filters` param means "no filter" (200, unfiltered).
-    /// A non-empty param that fails to decode — malformed JSON, a non-object
-    /// top level, or a value that is not one of the three accepted shapes
-    /// (map of string->bool, array of strings, or a single string) — is a 400
-    /// `invalid filter`, matching real Docker's `filters.FromJSON`. Verified
-    /// against a live daemon: malformed JSON, `[]`, `{"reference": 1}`,
-    /// `{"reference": {"alpine": "yes"}}`, and `{"reference": [1, 2]}` all 400.
+    /// A present-but-empty map (`{"reference":{}}`, or all-false) keeps its key
+    /// with no values: real Docker treats that as "match nothing", unlike an
+    /// absent key.
     static func parseImageListFilters(filterParam: String?, logger: Logger) throws -> [String: [String]] {
-        var parsedFilters: [String: [String]] = [:]
-        let allowedKeys: Set<String> = ["before", "dangling", "label", "reference", "since", "until"]
-
-        guard let filterParam, !filterParam.isEmpty, let data = filterParam.data(using: .utf8) else {
-            return parsedFilters
-        }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw Abort(.badRequest, reason: "invalid filter")
-        }
-        for (key, value) in json {
-            guard allowedKeys.contains(key) else {
-                throw Abort(.badRequest, reason: "invalid filter '\(key)'")
-            }
-            // {"reference": {"alpine:*": true}} / {"reference": ["alpine:*"]} / {"reference": "alpine:*"}
-            if let dict = value as? [String: Any] {
-                // `as? Bool` bridges any NSNumber (so a JSON `1` would pass as
-                // `true`); check the JSON node's real CF type instead so a
-                // numeric value here is rejected, matching real Docker.
-                guard dict.values.allSatisfy({ DockerImageFilterUtility.isJSONBool($0) }) else {
-                    throw Abort(.badRequest, reason: "invalid filter")
-                }
-                // Always register the key, even with zero true entries: real
-                // Docker treats a present-but-empty filter as "match nothing"
-                // (verified live: `{"reference":{}}` and an all-false map both
-                // return no images), not "no filter" the way an absent key does.
-                parsedFilters[key] = dict.compactMap { (k, v) in (v as? Bool == true) ? k : nil }
-            } else if let arr = value as? [Any] {
-                guard let strings = arr as? [String] else {
-                    throw Abort(.badRequest, reason: "invalid filter")
-                }
-                parsedFilters[key] = strings
-            } else if let str = value as? String {
-                parsedFilters[key] = [str]
-            } else {
-                throw Abort(.badRequest, reason: "invalid filter")
-            }
-        }
-        return parsedFilters
+        try DockerFilterParser.parse(
+            filterParam,
+            allowedKeys: ["before", "dangling", "label", "reference", "since", "until"],
+            keepEmptyMaps: true,
+            unknownKeyReason: Self.unknownKeyReason)
     }
 
-    /// True only for an actual JSON boolean node. `JSONSerialization` bridges
-    /// both JSON booleans and numbers to `NSNumber`, so plain `is Bool`/`as?
-    /// Bool` casts also accept a JSON `1`/`0` as `true`/`false` — checking the
-    /// underlying CoreFoundation type tells them apart.
-    static func isJSONBool(_ value: Any) -> Bool {
-        guard let number = value as? NSNumber else { return false }
-        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    private static func unknownKeyReason(_ unknown: Set<String>) -> String {
+        "invalid filter '\(unknown.sorted().first ?? "")'"
     }
+
+    static func isJSONBool(_ value: Any) -> Bool { DockerFilterParser.isJSONBool(value) }
 }
 
 // utility for parsing build cache filters from query string
 struct DockerBuildFilterUtility {
     static func parseBuildPruneFilters(filtersParam: String?, logger: Logger) throws -> [String: [String]] {
-        let supportedKeys: Set<String> = ["until", "id", "inuse", "parent", "type", "description", "shared", "private"]
-        var filters: [String: Any] = [:]
-        var parsedFilters: [String: [String]] = [:]
-
-        if let filtersParam = filtersParam, let data = filtersParam.data(using: .utf8) {
-            if let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                filters = decoded
-
-                // Validate keys
-                let filterKeys = Set(filters.keys)
-                if !filterKeys.isSubset(of: supportedKeys) {
-                    let invalid = filterKeys.subtracting(supportedKeys)
-                    logger.warning("Invalid filter key(s) found: \(invalid)")
-                    throw Abort(.badRequest, reason: "Invalid filter key(s) found: \(invalid)")
-                }
-
-                for (key, value) in filters {
-                    if let dict = value as? [String: Any] {
-                        let keys = dict.compactMap { (k, v) in
-                            (v as? Bool == true) ? k : nil
-                        }
-                        if !keys.isEmpty {
-                            parsedFilters[key] = keys
-                        }
-                    } else if let arr = value as? [String] {
-                        parsedFilters[key] = arr
-                    } else if let str = value as? String {
-                        parsedFilters[key] = [str]
-                    }
-                }
-                logger.info("Parsed build prune filters: \(parsedFilters)")
-            } else {
-                logger.warning("Failed to decode build prune filters")
-                if !filtersParam.isEmpty { throw Abort(.badRequest, reason: "invalid filter") }
-            }
-        }
-
-        return parsedFilters
+        let parsed = try DockerFilterParser.parse(
+            filtersParam,
+            allowedKeys: ["until", "id", "inuse", "parent", "type", "description", "shared", "private"])
+        logger.info("Parsed build prune filters: \(parsed)")
+        return parsed
     }
 
     // Parse Docker's "until" filter value and convert to Date

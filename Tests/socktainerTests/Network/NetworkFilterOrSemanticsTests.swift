@@ -15,48 +15,48 @@ struct NetworkFilterOrSemanticsTests {
     private let logger = Logger(label: "test")
 
     @Test("Two name values return networks matching either name")
-    func nameFilterOrsValues() {
+    func nameFilterOrsValues() throws {
         let networks = [Self.network(name: "alpha"), Self.network(name: "beta"), Self.network(name: "gamma")]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha","beta"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha","beta"]}"#, logger: logger)
         #expect(result.map(\.Name).sorted() == ["alpha", "beta"])
     }
 
     @Test("Two id values return networks matching either id")
-    func idFilterOrsValues() {
+    func idFilterOrsValues() throws {
         let networks = [Self.network(id: "id-one"), Self.network(id: "id-two"), Self.network(id: "id-three")]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"id":["id-one","id-two"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"id":["id-one","id-two"]}"#, logger: logger)
         #expect(result.map(\.Id).sorted() == ["id-one", "id-two"])
     }
 
     @Test("Two driver values return networks matching either driver")
-    func driverFilterOrsValues() {
+    func driverFilterOrsValues() throws {
         let networks = [Self.network(name: "n1", driver: "nat"), Self.network(name: "n2", driver: "bridge"), Self.network(name: "n3", driver: "host")]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"driver":["nat","bridge"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"driver":["nat","bridge"]}"#, logger: logger)
         #expect(result.map(\.Name).sorted() == ["n1", "n2"])
     }
 
     @Test("type=custom plus type=builtin matches every network")
-    func typeFilterOrsValues() {
+    func typeFilterOrsValues() throws {
         let networks = [Self.network(name: "custom-net", driver: "nat"), Self.network(name: "builtin-net", driver: "bridge")]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"type":["custom","builtin"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"type":["custom","builtin"]}"#, logger: logger)
         #expect(result.count == 2)
     }
 
     @Test("Different keys still AND together")
-    func differentKeysStillAnd() {
+    func differentKeysStillAnd() throws {
         let networks = [
             Self.network(name: "alpha", driver: "nat"),
             Self.network(name: "alpha-bridge", driver: "bridge"),
             Self.network(name: "beta", driver: "nat"),
         ]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha"],"driver":["nat"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha"],"driver":["nat"]}"#, logger: logger)
         #expect(result.map(\.Name) == ["alpha"])
     }
 
     @Test("Single-value filters behave as before")
-    func singleValueUnchanged() {
+    func singleValueUnchanged() throws {
         let networks = [Self.network(name: "alpha"), Self.network(name: "beta")]
-        let result = ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha"]}"#, logger: logger)
+        let result = try ClientNetworkService.applyFilters(networks, filters: #"{"name":["alpha"]}"#, logger: logger)
         #expect(result.map(\.Name) == ["alpha"])
     }
 
@@ -70,7 +70,7 @@ struct NetworkFilterOrSemanticsTests {
     }
 
     @Test("Route-level parser still rejects unknown filter keys")
-    func parserRejectsUnknownKeys() {
+    func parserRejectsUnknownKeys() throws {
         #expect(throws: (any Error).self) {
             try DockerNetworkFilterUtility.parseNetworkFilters(filtersParam: #"{"bogus":["x"]}"#, defaultDangling: false, logger: logger)
         }
