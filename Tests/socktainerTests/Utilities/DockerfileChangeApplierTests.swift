@@ -184,6 +184,27 @@ struct DockerfileChangeApplierTests {
         #expect(config.user == "app")
     }
 
+    @Test("a relative WORKDIR is joined to the current one, like moby")
+    func relativeWorkdir() throws {
+        var config = SynthesizedImageConfig()
+        config.workingDir = "/app"
+        try DockerfileChangeApplier.apply(["WORKDIR sub/../lib"], to: &config)
+        #expect(config.workingDir == "/app/lib")
+        var empty = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["WORKDIR sub"], to: &empty)
+        #expect(empty.workingDir == "/sub")
+    }
+
+    @Test("ENTRYPOINT drops the Cmd unless a CMD came first, like moby")
+    func entrypointDropsCmd() throws {
+        var config = SynthesizedImageConfig()
+        config.cmd = ["serve"]
+        try DockerfileChangeApplier.apply(["ENTRYPOINT [\"/entry\"]"], to: &config)
+        #expect(config.cmd == nil)
+        try DockerfileChangeApplier.apply(["CMD [\"run\"]", "ENTRYPOINT [\"/entry\"]"], to: &config)
+        #expect(config.cmd == ["run"])
+    }
+
     @Test("WORKDIR sets the config's working directory")
     func workdirInstruction() throws {
         var config = SynthesizedImageConfig()

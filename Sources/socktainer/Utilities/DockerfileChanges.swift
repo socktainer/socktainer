@@ -74,12 +74,13 @@ struct SynthesizedImageConfig: Sendable {
 /// instruction) is rejected rather than silently dropped.
 enum DockerfileChangeApplier {
     static func apply(_ changes: [String], to config: inout SynthesizedImageConfig) throws {
+        var cmdSet = false
         for change in changes {
-            try applyOne(change, to: &config)
+            try applyOne(change, to: &config, cmdSet: &cmdSet)
         }
     }
 
-    private static func applyOne(_ change: String, to config: inout SynthesizedImageConfig) throws {
+    private static func applyOne(_ change: String, to config: inout SynthesizedImageConfig, cmdSet: inout Bool) throws {
         let trimmed = change.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -93,12 +94,17 @@ enum DockerfileChangeApplier {
         }
 
         switch instruction {
-        case "CMD": config.cmd = try parseExecOrShellForm(instruction: instruction, rest)
-        case "ENTRYPOINT": config.entrypoint = try parseExecOrShellForm(instruction: instruction, rest)
+        case "CMD":
+            config.cmd = try parseExecOrShellForm(instruction: instruction, rest)
+            cmdSet = true
+        case "ENTRYPOINT":
+            config.entrypoint = try parseExecOrShellForm(instruction: instruction, rest)
+            // Like moby: a new entrypoint drops the Cmd unless a CMD came before it.
+            if !cmdSet { config.cmd = nil }
         case "ENV": try applyEnv(rest, to: &config)
         case "LABEL": try applyLabels(rest, to: &config)
         case "USER": config.user = rest
-        case "WORKDIR": config.workingDir = rest
+        case "WORKDIR": config.workingDir = resolveWorkdir(rest, from: config.workingDir)
         case "EXPOSE": config.exposedPorts.formUnion(parsePorts(rest))
         case "VOLUME": config.volumes.formUnion(try parseVolumes(instruction: instruction, rest))
         case "STOPSIGNAL":
@@ -107,6 +113,16 @@ enum DockerfileChangeApplier {
         default:
             throw DockerfileChangeError.invalidInstruction(instruction)
         }
+    }
+
+    /// moby's `normalizeWorkdir`: a relative WORKDIR is joined to the current one, then cleaned.
+    static func resolveWorkdir(_ requested: String, from current: String?) -> String {
+        let joined = requested.hasPrefix("/") ? requested : "\(current ?? "/")/\(requested)"
+        var parts: [Substring] = []
+        for part in joined.split(separator: "/") where part != "." {
+            if part == ".." { _ = parts.popLast() } else { parts.append(part) }
+        }
+        return "/" + parts.joined(separator: "/")
     }
 
     /// CMD/ENTRYPOINT accept either JSON exec form (`["a", "b"]`) or shell form,

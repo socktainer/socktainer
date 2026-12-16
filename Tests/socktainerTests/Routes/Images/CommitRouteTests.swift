@@ -36,7 +36,7 @@ struct CommitRouteTests {
         #expect(call.createdBy == "serve")
         #expect(call.config.entrypoint == ["/entry"])
         #expect(call.config.cmd == ["serve"])
-        #expect(call.config.env == ["B=2", "A=1"])
+        #expect(call.config.env == ["A=1", "B=2"])
         #expect(call.tarExisted)
         let exported = try #require(await archive.lastExportedFile())
         #expect(!FileManager.default.fileExists(atPath: exported.path), "the rootfs tar must be deleted")
@@ -85,6 +85,25 @@ struct CommitRouteTests {
         let call = try #require(await images.lastCall)
         #expect(call.config.entrypoint == ["/entry"])
         #expect(call.config.cmd == ["echo hi"])
+    }
+
+    @Test("without a body, changes act on the container's config: relative WORKDIR, ENTRYPOINT dropping Cmd")
+    func changesActOnContainerConfig() async throws {
+        let images = RecordingImageClient(digest: Self.digest)
+        var snapshot = makeProcessSnapshot(executable: "/bin/sh", arguments: ["-c", "serve"])
+        snapshot.configuration.initProcess.workingDirectory = "/app"
+
+        try await withCommitApp(snapshot: snapshot, archive: ExportArchiveClient(exportResult: .success(Data("rootfs".utf8))), images: images) { app in
+            try await app.testing().test(
+                .POST, "/v1.51/commit?container=web&changes=WORKDIR%20sub&changes=ENTRYPOINT%20%5B%22%2Fentry%22%5D"
+            ) { res async in
+                #expect(res.status == .created)
+            }
+        }
+        let call = try #require(await images.lastCall)
+        #expect(call.config.workingDir == "/app/sub")
+        #expect(call.config.entrypoint == ["/entry"])
+        #expect(call.config.cmd == nil)
     }
 
     @Test("a JSON null body is treated as no config")

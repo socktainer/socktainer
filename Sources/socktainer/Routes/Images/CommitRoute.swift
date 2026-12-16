@@ -113,18 +113,22 @@ extension CommitRoute {
             throw Abort(.internalServerError, reason: "AppleContainerAppSupportUrl not configured")
         }
 
-        // moby applies the changes to the request config, then fills the gaps from the container.
-        var requested = SynthesizedImageConfig()
+        // moby applies the changes to the request config (the container's without one),
+        // then fills the gaps from the container.
+        var bodyConfig: SynthesizedImageConfig?
         // `/commit` is not collected by the regex router; collect the body explicitly.
         if let body = try await req.body.collect(max: req.application.routes.defaultMaxBodySize.value).get(), body.readableBytes > 0,
             let config = try JSONDecoder().decode(RESTCommitConfig?.self, from: Data(buffer: body))
         {
-            requested = config.synthesized
+            bodyConfig = config.synthesized
         }
-        if let signal = requested.stopSignal, !signal.isEmpty, !DockerSignal.isValid(signal) {
+        if let signal = bodyConfig?.stopSignal, !signal.isEmpty, !DockerSignal.isValid(signal) {
             throw Abort(.badRequest, reason: "invalid signal: \(signal)")
         }
-        try ImageCreateRoute.applyChanges(query.changes ?? [], to: &requested)
+        let changes = query.changes ?? []
+        // Rejects an invalid change before the export.
+        var validated = bodyConfig ?? SynthesizedImageConfig()
+        try ImageCreateRoute.applyChanges(changes, to: &validated)
         // Containers created without a record fall back to the source image.
         let needsSource = CommitImageConfig.needsSourceImage(container)
         async let source = needsSource ? sourceImage(container) : nil
@@ -142,6 +146,8 @@ extension CommitRoute {
             req.logger.warning("commit \(reference): source image unreadable; its config is not carried over")
         }
         let containerConfig = CommitImageConfig.fromContainer(container, image: sourceImage)
+        var requested = bodyConfig ?? containerConfig
+        try ImageCreateRoute.applyChanges(changes, to: &requested)
         let config = CommitImageConfig.merge(requested, container: containerConfig)
 
         let imageReference: String?
