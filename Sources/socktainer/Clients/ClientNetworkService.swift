@@ -114,10 +114,9 @@ struct ClientNetworkService: ClientNetworkProtocol {
             }
             if let labels = filtersDict["label"] {
                 for label in labels {
-                    if label.contains("=") {
-                        let parts = label.split(separator: "=", maxSplits: 1)
-                        let key = String(parts[0])
-                        let value = String(parts[1])
+                    if let eq = label.firstIndex(of: "=") {
+                        let key = String(label[..<eq])
+                        let value = String(label[label.index(after: eq)...])
                         if LabelNormalization.filterValue(in: network.Labels, forKey: key) != value {
                             excludedReason = "label key=value mismatch"
                         }
