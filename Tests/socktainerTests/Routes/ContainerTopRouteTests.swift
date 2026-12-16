@@ -105,6 +105,12 @@ struct ContainerTopRouteTests {
         #expect(await calls.arguments.isEmpty)
     }
 
+    @Test("a combining mark does not join two fields")
+    func parseCombiningMark() throws {
+        let top = try ContainerTopRoute.parse("9\nPID CMD\n1 \u{301}x\n")
+        #expect(top.Processes == [["1", "\u{301}x"]])
+    }
+
     @Test("CRLF ends a row")
     func parseCRLF() throws {
         let top = try ContainerTopRoute.parse("9\r\nPID CMD\r\n1 foo\r\n2 bar\r\n")
@@ -126,6 +132,8 @@ struct ContainerTopRouteTests {
             "1/cmdline": "sh\0-c\0sleep 300\nwait\r",
             "2/stat": "2 (k\n x) S 1 0 0 0\n",
             "2/cmdline": "",
+            "3/stat": "3 (z) S 1 0 0 0\n",
+            "3/cmdline": "\0\0",
         ]
         for (path, content) in files {
             let url = proc.appendingPathComponent(path)
@@ -157,7 +165,7 @@ struct ContainerTopRouteTests {
         #expect(result.status == 0)
         let top = try ContainerTopRoute.parse(result.stdout)
         #expect(top.Titles == ["PID", "PPID", "CMD"])
-        #expect(top.Processes == [["1", "0", "sh -c sleep 300 wait"], ["2", "1", "[k x]"]])
+        #expect(top.Processes == [["1", "0", "sh -c sleep 300 wait"], ["2", "1", "[k x]"], ["3", "1", "[z]"]])
     }
 
     @Test("the /proc fallback fails without tr instead of listing nothing")
@@ -199,7 +207,7 @@ struct ContainerTopRouteTests {
 
     @Test("an unknown container is not found")
     func notFound() async throws {
-        try await top(client: MissingContainerClient()) { res in
+        try await top(client: SequenceClient()) { res in
             #expect(res.status == .notFound)
         }
     }
@@ -234,6 +242,22 @@ struct ContainerTopRouteTests {
     func stoppingLaunchFails() async throws {
         try await top(status: .stopping, result: .failure(GuestCommand.Failure.launch("gone"))) { res in
             #expect(res.status == .conflict)
+        }
+    }
+
+    @Test("an exec that fails after the container stopped is a conflict")
+    func stoppedAfterLookup() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "top-ctr", ip: "192.168.65.90", network: "default", labels: [:], status: .running)
+        try await top(client: SequenceClient([snapshot]), result: .failure(GuestCommand.Failure.launch("gone"))) { res in
+            #expect(res.status == .conflict)
+        }
+    }
+
+    @Test("only the first line of a CRLF stderr is reported")
+    func psFailsCRLF() async throws {
+        try await top(result: .success((1, Data(), "ps: bad option\r\nusage: ps"))) { res in
+            #expect(res.status == .internalServerError)
+            #expect(!res.body.string.contains("usage"))
         }
     }
 
@@ -280,10 +304,14 @@ struct ContainerTopRouteTests {
     }
 }
 
-private struct MissingContainerClient: ClientContainerProtocol {
+/// Returns `snapshots` from `getContainer` in turn, then `nil`.
+private actor SequenceClient: ClientContainerProtocol {
+    private var snapshots: [ContainerSnapshot?]
+    init(_ snapshots: [ContainerSnapshot?] = []) { self.snapshots = snapshots }
+
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { nil }
-    func enforceContainerRunning(container: ContainerSnapshot) throws {}
+    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshots.isEmpty ? nil : snapshots.removeFirst() }
+    nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {}
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
     func restart(id: String, signal: String?, timeout: Int?) async throws {}

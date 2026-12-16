@@ -23,9 +23,10 @@ struct ContainerTopRoute: RouteCollection {
 
     /// moby splits `ps` output on ASCII whitespace only (`fieldsASCII`), so a command line
     /// with other Unicode spaces keeps them. Arguments are split the same way, which is more
-    /// lenient than moby's split on single spaces.
+    /// lenient than moby's split on single spaces. Splitting is by Unicode scalar, as a
+    /// Character can join a separator with what follows (`\r\n`, a combining mark).
     static func fields(_ line: Substring) -> [String] {
-        line.split { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\u{0B}" || $0 == "\u{0C}" }.map(String.init)
+        line.unicodeScalars.split { " \t\r\u{0B}\u{0C}".unicodeScalars.contains($0) }.map { String(Substring($0)) }
     }
 
     /// `ps_args` split into the arguments of `ps`, `-ef` when there are none. Like moby's
@@ -56,7 +57,8 @@ struct ContainerTopRoute: RouteCollection {
           c=$(tr '\\000\\n\\r' '   ' 2>/dev/null < "$d/cmdline")
           n=${s#*(}
           n=${n%) *}
-          printf '%s %s %s\\n' "$p" "$2" "${c:-[$n]}"
+          case $c in *[![:space:]]*) ;; *) c="[$n]" ;; esac
+          printf '%s %s %s\\n' "$p" "$2" "$c"
         done
         """
 
@@ -65,9 +67,8 @@ struct ContainerTopRoute: RouteCollection {
     /// line is the PID of `ps` itself, whose row is dropped; then titles, and the last
     /// column takes the rest of each line.
     static func parse(_ output: String) throws -> RESTContainerTop {
-        // `\r\n` is one Character, so it is a line break of its own.
-        var lines = output.split { $0 == "\n" || $0 == "\r\n" }
-        let selfPID = lines.isEmpty ? nil : String(lines.removeFirst()).trimmingCharacters(in: .whitespaces)
+        var lines = output.unicodeScalars.split(separator: "\n").map(Substring.init)
+        let selfPID = lines.isEmpty ? nil : fields(lines.removeFirst()).first
         let titles = lines.first.map(fields) ?? []
         guard let pidIndex = titles.firstIndex(of: "PID") else {
             throw Abort(.internalServerError, reason: "Couldn't find PID field in ps output")
@@ -112,15 +113,16 @@ struct ContainerTopRoute: RouteCollection {
         let result: GuestCommand.Output
         do {
             result = try await run(container, psArgs)
-        } catch GuestCommand.Failure.launch where container.status == .stopping {
-            // The exec most likely lost the race with the stop.
-            throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
         } catch let failure as GuestCommand.Failure {
+            // An exec that lost the race with a stop is a conflict.
+            if case .launch = failure, (try? await client.getContainer(id: id))?.status != .running {
+                throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
+            }
             throw Abort(.internalServerError, reason: "Error running ps: \(failure)")
         }
         guard result.exitCode == 0 else {
             // moby reports the first line of ps's stderr, or the exit status.
-            let firstLine = result.stderr.split(separator: "\n").first.map(String.init)
+            let firstLine = result.stderr.split(whereSeparator: \.isNewline).first.map(String.init)
             throw Abort(.internalServerError, reason: "ps: \(firstLine ?? "exit status \(result.exitCode)")")
         }
         let top = try Self.parse(String(decoding: result.stdout, as: UTF8.self))
