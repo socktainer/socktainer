@@ -77,15 +77,16 @@ struct NetworkFilterOrSemanticsTests {
     }
 
     @Test("Label filters with an empty key or value do not crash and use Docker semantics")
-    func labelFilterEmptyKeyOrValue() {
+    func labelFilterEmptyKeyOrValue() throws {
         let a = Self.network(name: "a", id: "a", labels: ["foo": ""])
         let b = Self.network(name: "b", id: "b", labels: ["foo": "x"])
-        func run(_ label: String) -> [String] {
-            ClientNetworkService.applyFilters([a, b], filters: #"{"label":["\#(label)"]}"#, logger: logger).map(\.Name)
+        let apply: ([RESTNetworkSummary], String?, Logger) throws -> [RESTNetworkSummary] = ClientNetworkService.applyFilters
+        func run(_ label: String) throws -> [String] {
+            try apply([a, b], #"{"label":["\#(label)"]}"#, logger).map(\.Name)
         }
-        #expect(run("foo=") == ["a"])
-        #expect(run("=bar") == [])
-        #expect(run("=") == [])
+        #expect(try run("foo=") == ["a"])
+        #expect(try run("=bar") == [])
+        #expect(try run("=") == [])
     }
 
     // MARK: - Helpers
