@@ -68,7 +68,7 @@ extension ContainerStartRoute {
                     req.logger.error("Failed to start container \(id): \(error)")
                     throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
                 }
-                req.logger.debug("Started container \(id)")
+                req.logger.debug("Container \(id) is started")
             }
             // Joins the run an attached client (`docker run`, `docker start -a`) opened while the
             // start booted with its pipes, so both observers land on the same run and one of them

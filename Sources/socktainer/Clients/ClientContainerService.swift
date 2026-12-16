@@ -19,16 +19,6 @@ actor ContainerExitCodeStore {
     /// Ids whose code predates a launch in flight: hidden until it settles.
     private var staleCodes: Set<String> = []
 
-    /// How a launch begun by `beginLaunch` ended.
-    enum LaunchOutcome {
-        /// This request started the init process.
-        case launched
-        /// Another start won (`isBenignStartRace`): its run is live.
-        case lostRace
-        /// Nothing started.
-        case failed
-    }
-
     /// Returns the current exit-code generation token for `id`.
     func currentGeneration(id: String) -> Int {
         generations[id, default: 0]
@@ -70,24 +60,19 @@ actor ContainerExitCodeStore {
 
     /// Settles a launch begun by `beginLaunch` and returns the generation of the current run.
     ///
-    /// A launched run clears the previous code. A lost race drops a code that predates the
-    /// launch (another run is live) but keeps one the winning run recorded since. A failed
-    /// start shows the previous code again once no launch is in flight.
+    /// A launched run clears the previous code. Once no launch is in flight, a code no launch
+    /// cleared shows again: a launch that won the race cleared it; if none did, the previous
+    /// run's code still holds.
     @discardableResult
-    func endLaunch(id: String, _ outcome: LaunchOutcome) -> Int {
+    func endLaunch(id: String, launched: Bool) -> Int {
         let pending = pendingLaunches[id, default: 0] - 1
         pendingLaunches[id] = pending > 0 ? pending : nil
-        switch outcome {
-        case .launched:
+        if launched {
             remove(id: id)
-        case .lostRace:
-            if staleCodes.remove(id) != nil { codes.removeValue(forKey: id) }
-        case .failed:
-            if pending <= 0, staleCodes.remove(id) != nil, let code = codes[id],
-                let waiting = waiters.removeValue(forKey: id)
-            {
-                for continuation in waiting { continuation.resume(returning: code) }
-            }
+        } else if pending <= 0, staleCodes.remove(id) != nil, let code = codes[id],
+            let waiting = waiters.removeValue(forKey: id)
+        {
+            for continuation in waiting { continuation.resume(returning: code) }
         }
         return generations[id, default: 0]
     }
@@ -491,8 +476,7 @@ struct ClientContainerService: ClientContainerProtocol {
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexContainerId)
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
-            let lostRace = isBenignStartRace(error)
-            await ContainerExitCodeStore.shared.endLaunch(id: container.id, lostRace ? .lostRace : .failed)
+            await ContainerExitCodeStore.shared.endLaunch(id: container.id, launched: false)
             if let attached {
                 // `bootstrap` hands the fds to the XPC message, which closes its copies, before
                 // anything can fail; closing them again could close a reused fd.
@@ -500,22 +484,16 @@ struct ClientContainerService: ClientContainerProtocol {
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             // A container that is already booted was started by an earlier request.
-            if lostRace { return }
+            if isBenignStartRace(error) { return }
             throw error
         }
 
         try await Self.launchBooted(process, containerId: container.id, hexId: hexContainerId, attached: attached)
     }
 
-    /// Starts a booted container's init process and arranges for its exit code to be recorded:
-    /// by the attach stream when a client attached (`attached`), else by a background waiter.
-    ///
-    /// Settles the launch the caller began with `ContainerExitCodeStore.beginLaunch`. The
-    /// previous run's exit code is cleared only once the init process is launched; one that
-    /// loses the race to launch it (`isBenignStartRace`) leaves the winner's run, its code and
-    /// its waiter alone, and still hands the process to a parked attach.
-    ///
-    /// `beforeStart` is injectable for tests.
+    /// Starts a booted container's init process, settles the caller's `beginLaunch`, and has
+    /// the attach stream (`attached`) or a background waiter record its exit code. A start
+    /// that loses the race leaves the winner's run alone. `beforeStart` is for tests.
     static func launchBooted(
         _ process: any ClientProcess,
         containerId: String,
@@ -529,21 +507,15 @@ struct ClientContainerService: ClientContainerProtocol {
             do {
                 try await beforeStart(containerId)
             } catch {
-                await ContainerExitCodeStore.shared.endLaunch(id: containerId, .failed)
+                await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: false)
                 throw error
             }
-            var outcome = ContainerExitCodeStore.LaunchOutcome.launched
             var startError: (any Error)?
-            do {
-                try await process.start()
-            } catch {
-                outcome = isBenignStartRace(error) ? .lostRace : .failed
-                startError = error
-            }
+            do { try await process.start() } catch { startError = error }
+            launched = startError == nil
             // Before the attach handoff, whose exit monitor records the new run's code.
-            codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, outcome)
-            if outcome == .failed, let startError { throw startError }
-            launched = outcome == .launched
+            codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
+            if let startError, !isBenignStartRace(startError) { throw startError }
             if launched {
                 try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
                 // An automatic restart (the restart-policy observer marks the instance
