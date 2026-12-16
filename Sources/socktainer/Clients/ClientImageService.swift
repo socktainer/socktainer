@@ -363,7 +363,7 @@ struct ClientImageService: ClientImageProtocol {
 
         let image: ClientImage
         do {
-            image = try await ClientImage.get(reference: normalizedReference, containerSystemConfig: containerSystemConfig)
+            image = try ImageIDResolver.lookupReference(reference, in: try await ClientImage.list(), containerSystemConfig: containerSystemConfig)
         } catch {
             logger.error("Image not found: \(normalizedReference)")
             throw ClientImageError.notFound(id: normalizedReference)

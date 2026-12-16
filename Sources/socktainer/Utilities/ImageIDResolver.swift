@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerPersistence
+import ContainerizationError
 import ContainerizationOCI
 import Logging
 
@@ -125,46 +126,53 @@ enum ImageIDResolver {
         let byID: Bool
     }
 
-    static func get(_ refOrId: String, containerSystemConfig: ContainerSystemConfig) async throws -> ClientImage {
-        try await resolve(refOrId, containerSystemConfig: containerSystemConfig).image
+    static func get(
+        _ refOrId: String, containerSystemConfig: ContainerSystemConfig, list: () async throws -> [ClientImage] = ClientImage.list
+    ) async throws -> ClientImage {
+        try await resolve(refOrId, containerSystemConfig: containerSystemConfig, list: list).image
     }
 
-    /// The stored key `refOrId` should resolve to when the store holds its canonical spelling, or nil.
-    /// Checked before `ClientImage.get`, which prefers an image whose Apple name annotation equals the
-    /// short spelling, so an old `foo:latest` key would otherwise shadow a newer `docker.io/library/foo:latest`.
-    static func preferredReference(
-        for refOrId: String, in stored: [String], containerSystemConfig: ContainerSystemConfig
-    ) -> String? {
-        guard let want = try? ImageReferenceCanonicalizer.canonical(refOrId, containerSystemConfig: containerSystemConfig) else {
-            return nil
+    /// Tags copy the source descriptor, including its original name annotation. Only store keys
+    /// identify live tags. Prefer the canonical key over a legacy short key regardless of list order.
+    static func lookupReference(_ reference: String, in images: [ClientImage], containerSystemConfig: ContainerSystemConfig) throws -> ClientImage {
+        let canonical = try? ClientImage.normalizeReference(reference, containerSystemConfig: containerSystemConfig)
+        if let canonical, let image = images.first(where: { $0.reference == canonical }) {
+            return image
         }
-        return stored.contains(want) ? want : nil
-    }
-
-    /// Exact canonical key first, then Apple's own lookup, so a lone legacy short key still resolves.
-    static func lookupReference(_ refOrId: String, containerSystemConfig: ContainerSystemConfig) async throws -> ClientImage {
-        let images = try await ClientImage.list()
-        if let want = preferredReference(for: refOrId, in: images.map(\.reference), containerSystemConfig: containerSystemConfig),
-            let image = images.first(where: { $0.reference == want })
+        if let image = images.first(where: { $0.reference == reference }) {
+            return image
+        }
+        if let canonical, canonical.hasSuffix(":latest"), !reference.hasSuffix(":latest") {
+            let tagged = "\(reference):latest"
+            if let image = images.first(where: { $0.reference == tagged }) {
+                return image
+            }
+        }
+        if let canonical,
+            let short = try? ClientImage.denormalizeReference(canonical, containerSystemConfig: containerSystemConfig),
+            let image = images.first(where: { $0.reference == short })
         {
             return image
         }
-        return try await ClientImage.get(reference: refOrId, containerSystemConfig: containerSystemConfig)
+        throw ContainerizationError(.notFound, message: "image \(reference) not found locally")
     }
 
     /// Tries `refOrId` as a reference first, then as an image ID matched against every
     /// image's index digest and per-platform config digests. Rethrows the reference
     /// lookup error when no single image matches.
-    static func resolve(_ refOrId: String, containerSystemConfig: ContainerSystemConfig) async throws -> Resolved {
+    static func resolve(
+        _ refOrId: String, containerSystemConfig: ContainerSystemConfig, list: () async throws -> [ClientImage] = ClientImage.list
+    ) async throws -> Resolved {
+        let images = try await list()
         do {
-            let image = try await lookupReference(refOrId, containerSystemConfig: containerSystemConfig)
+            let image = try lookupReference(refOrId, in: images, containerSystemConfig: containerSystemConfig)
             return Resolved(image: image, platform: nil, byID: false)
         } catch {
             if let parsed = parseDigestReference(refOrId) {
                 // Qualify the repository the way ClientImage.get does, so the configured default
                 // registry applies and the same digest under another registry never matches.
                 let repository = qualifiedRepository(parsed.repository, containerSystemConfig: containerSystemConfig)
-                for image in try await ClientImage.list() where repositoryMatches(repository, image.reference) {
+                for image in images where repositoryMatches(repository, image.reference) {
                     // Only images of the requested repository get their index read.
                     if image.digest == parsed.digest {
                         return Resolved(image: image, platform: nil, byID: true)
@@ -186,7 +194,6 @@ enum ImageIDResolver {
                 throw error
             }
             guard let hex = candidateID(refOrId) else { throw error }
-            let images = try await ClientImage.list()
             var candidates: [Candidate] = []
             var seen: Set<String> = []
             for image in images where seen.insert(image.digest).inserted {
