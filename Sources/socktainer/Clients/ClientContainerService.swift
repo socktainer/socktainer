@@ -47,7 +47,8 @@ actor ContainerExitCodeStore {
         staleCodes.contains(id) ? nil : codes[id]
     }
 
-    /// The last recorded exit code, even one a launch in flight may replace (for inspect).
+    /// The last recorded exit code, even one a launch in flight may replace: for readers that
+    /// want an ended run's code (inspect, fallbacks after a stop).
     func lastRecorded(id: String) -> Int32? {
         codes[id]
     }
@@ -803,7 +804,7 @@ struct ClientContainerService: ClientContainerProtocol {
             }
         }
 
-        let code = await ContainerExitCodeStore.shared.get(id: id) ?? 0
+        let code = await ContainerExitCodeStore.shared.lastRecorded(id: id) ?? 0
         return RESTContainerWait(statusCode: Int64(code))
     }
 

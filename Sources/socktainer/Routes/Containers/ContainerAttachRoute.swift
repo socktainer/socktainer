@@ -797,7 +797,7 @@ extension ContainerAttachRoute {
                     await broadcastInteractiveDetach(
                         container: container,
                         channelActive: channel.isActive,
-                        recordedExitCode: await ContainerExitCodeStore.shared.get(id: container.id),
+                        recordedExitCode: await ContainerExitCodeStore.shared.lastRecorded(id: container.id),
                         broadcaster: broadcaster
                     )
                 }

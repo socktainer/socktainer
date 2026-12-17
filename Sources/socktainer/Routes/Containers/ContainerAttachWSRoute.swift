@@ -144,7 +144,7 @@ extension ContainerAttachWSRoute {
                 await ContainerAttachRoute.broadcastInteractiveDetach(
                     container: container,
                     channelActive: false,
-                    recordedExitCode: await ContainerExitCodeStore.shared.get(id: container.id),
+                    recordedExitCode: await ContainerExitCodeStore.shared.lastRecorded(id: container.id),
                     broadcaster: broadcaster
                 )
             }
