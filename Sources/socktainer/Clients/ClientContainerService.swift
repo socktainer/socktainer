@@ -70,6 +70,11 @@ actor ContainerExitCodeStore {
         generations[id, default: 0] += 1
     }
 
+    /// A start succeeded: a later failed start keeps this run's code, not the one before.
+    func started(id: String) {
+        cleared.removeValue(forKey: id)
+    }
+
     /// Whether a failed start read at `generation` need not wait for an earlier run's code:
     /// one is recorded or kept, or a newer start opened a generation.
     func hasEarlierCode(id: String, generation: Int) -> Bool {
@@ -518,6 +523,7 @@ struct ClientContainerService: ClientContainerProtocol {
             codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
             try await ExtraHostsFile.refresh(containerId: container.id)
             try await process.start()
+            await ContainerExitCodeStore.shared.started(id: container.id)
             try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
             // An automatic restart (the restart-policy observer marks the instance
             // pending before it calls start) must spend one unit of the same durable

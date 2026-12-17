@@ -172,11 +172,11 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
-    @Test("a restart whose container lookup fails still restarts")
+    @Test("a restart whose container lookup fails is a 500")
     func restartLookupFails() async throws {
         let container = try snapshot("restart-lookup-fails")
         _ = try await startFailing(
-            container, onGet: { throw StartFailed() }, expectedStatus: .noContent, restart: true)
+            container, onGet: { throw StartFailed() }, restart: true)
     }
 
     @Test("a failed start leaves a --rm container another failed start has claimed")
@@ -420,6 +420,17 @@ struct ContainerExitCodeStoreFailedStartTests {
         let generation = await store.currentGeneration(id: "d")
         await store.remove(id: "d")
         #expect(await store.hasEarlierCode(id: "d", generation: generation))
+    }
+
+    @Test("a failed start after a successful one keeps that run's code, not the one before")
+    func startedDropsCleared() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "c", code: 3)
+        await store.remove(id: "c")  // a start that succeeded
+        await store.started(id: "c")
+        let generation = await store.currentGeneration(id: "c")
+        #expect(await !store.hasEarlierCode(id: "c", generation: generation))
+        #expect(await store.recordFailedStart(id: "c", code: 128, generation: generation) == 128)
     }
 
     @Test("a start that began since the generation was read wins")
