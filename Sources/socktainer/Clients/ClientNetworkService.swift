@@ -48,7 +48,7 @@ struct ClientNetworkService: ClientNetworkProtocol {
             }
         }
 
-        return Self.applyFilters(allNetworks, filters: filters, logger: logger)
+        return try Self.applyFilters(allNetworks, filters: filters, logger: logger)
     }
 
     /// The network's `Containers` map. Keyed by the Docker container ID, as Docker does, so
@@ -82,11 +82,10 @@ struct ClientNetworkService: ClientNetworkProtocol {
     /// keys AND together — the same OR/AND combination moby's filters.Args
     /// implements. `label` is the exception: every label filter must match,
     /// as in moby.
-    static func applyFilters(_ allNetworks: [RESTNetworkSummary], filters: String?, logger: Logger) -> [RESTNetworkSummary] {
-        guard let filters = filters, let data = filters.data(using: .utf8) else { return allNetworks }
-        guard let filtersDict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return allNetworks }
-        // If filtersDict contains only unknown keys, return []
+    static func applyFilters(_ allNetworks: [RESTNetworkSummary], filters: String?, logger: Logger) throws -> [RESTNetworkSummary] {
         let knownKeys: Set<String> = ["dangling", "driver", "id", "label", "name", "scope", "type"]
+        let filtersDict = try DockerFilterParser.parse(filters, allowedKeys: knownKeys)
+        // If filtersDict contains only unknown keys, return []
         let filterKeys = Set(filtersDict.keys)
         if !filterKeys.isEmpty && filterKeys.isDisjoint(with: knownKeys) {
             logger.info("All filter keys are unknown: \(filterKeys). Returning empty result.")
@@ -114,10 +113,9 @@ struct ClientNetworkService: ClientNetworkProtocol {
             }
             if let labels = filtersDict["label"] {
                 for label in labels {
-                    if label.contains("=") {
-                        let parts = label.split(separator: "=", maxSplits: 1)
-                        let key = String(parts[0])
-                        let value = String(parts[1])
+                    if let eq = label.firstIndex(of: "=") {
+                        let key = String(label[..<eq])
+                        let value = String(label[label.index(after: eq)...])
                         if LabelNormalization.filterValue(in: network.Labels, forKey: key) != value {
                             excludedReason = "label key=value mismatch"
                         }

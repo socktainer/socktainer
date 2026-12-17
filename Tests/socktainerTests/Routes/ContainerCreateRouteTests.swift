@@ -401,6 +401,27 @@ struct RequestedPathOverridesTests {
         #expect(paths.masked == ["/proc/kcore"])
         #expect(paths.readonly == ["/proc/sys"])
     }
+
+    @Test("Privileged with no lists clears both, as moby does, so /proc/sys is writable")
+    func privilegedClearsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":true}"#)
+        #expect(paths.masked == [])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged keeps an explicit list, which moby applies after clearing")
+    func privilegedKeepsExplicitLists() throws {
+        let paths = try overrides(#"{"Privileged":true,"MaskedPaths":["/proc/kcore"]}"#)
+        #expect(paths.masked == ["/proc/kcore"])
+        #expect(paths.readonly == [])
+    }
+
+    @Test("Privileged false keeps the runtime defaults")
+    func nonPrivilegedKeepsDefaults() throws {
+        let paths = try overrides(#"{"Privileged":false}"#)
+        #expect(paths.masked == nil)
+        #expect(paths.readonly == nil)
+    }
 }
 
 @Suite("ContainerCreateRoute.resolveUser")
@@ -434,6 +455,88 @@ struct ResolveUserTests {
     func emptyImageUserResolvesToRoot() {
         let user = ContainerCreateRoute.resolveUser(requestUser: nil, imageUser: "")
         #expect(user == .id(uid: 0, gid: 0))
+    }
+}
+
+@Suite("ContainerCreateRoute.resolveCommandLine")
+struct ResolveCommandLineTests {
+    private let imageEntrypoint = ["/docker-entrypoint.sh"]
+    private let imageCmd = ["/bin/bash"]
+
+    private func resolve(entrypoint: [String]?, cmd: [String]?) -> [String] {
+        ContainerCreateRoute.resolveCommandLine(
+            requestEntrypoint: entrypoint,
+            requestCmd: cmd,
+            imageEntrypoint: imageEntrypoint,
+            imageCmd: imageCmd
+        )
+    }
+
+    @Test("No request Entrypoint or Cmd runs the image's Entrypoint and Cmd")
+    func imageDefaults() {
+        #expect(resolve(entrypoint: nil, cmd: nil) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("An empty request Cmd without Entrypoint falls back to the image Cmd")
+    func emptyCmdWithoutEntrypointUsesImageCmd() {
+        #expect(resolve(entrypoint: nil, cmd: []) == ["/docker-entrypoint.sh", "/bin/bash"])
+    }
+
+    @Test("A request Cmd replaces the image Cmd and keeps the image Entrypoint")
+    func requestCmdKeepsImageEntrypoint() {
+        #expect(resolve(entrypoint: nil, cmd: ["echo", "hi"]) == ["/docker-entrypoint.sh", "echo", "hi"])
+    }
+
+    @Test("A request Entrypoint with an empty Cmd does not run the image Cmd (Compose command: [])")
+    func entrypointWithEmptyCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh", "-c", "exec \"$@\"", "-"], cmd: []) == ["/bin/sh", "-c", "exec \"$@\"", "-"])
+    }
+
+    @Test("A request Entrypoint without Cmd does not run the image Cmd")
+    func entrypointWithoutCmdIgnoresImageCmd() {
+        #expect(resolve(entrypoint: ["/bin/sh"], cmd: nil) == ["/bin/sh"])
+    }
+
+    @Test("An empty request Entrypoint drops the image Entrypoint but keeps the image Cmd")
+    func emptyEntrypointKeepsImageCmd() {
+        #expect(resolve(entrypoint: [], cmd: nil) == ["/bin/bash"])
+    }
+
+    @Test("Entrypoint [\"\"] clears the entrypoint and does not run the image Cmd")
+    func blankEntrypointClears() {
+        #expect(resolve(entrypoint: [""], cmd: ["echo", "hi"]) == ["echo", "hi"])
+        #expect(resolve(entrypoint: [""], cmd: nil) == [])
+    }
+}
+
+@Suite("ContainerCreateRoute.resolveGroupAdd")
+struct ResolveGroupAddTests {
+
+    @Test("Numeric GroupAdd entries become supplementary groups, in order")
+    func numericEntriesBecomeSupplementaryGroups() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "33"])
+        #expect(result.gids == [0, 33])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("A missing or empty GroupAdd adds no groups")
+    func missingGroupAddAddsNothing() {
+        #expect(ContainerCreateRoute.resolveGroupAdd(nil).gids.isEmpty)
+        #expect(ContainerCreateRoute.resolveGroupAdd([]).gids.isEmpty)
+    }
+
+    @Test("Duplicate and blank entries are dropped")
+    func duplicatesAndBlanksAreDropped() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", " 0 ", "", "20"])
+        #expect(result.gids == [0, 20])
+        #expect(result.unresolved.isEmpty)
+    }
+
+    @Test("Group names and out-of-range values are reported as unresolved, not added")
+    func namesAreReportedAsUnresolved() {
+        let result = ContainerCreateRoute.resolveGroupAdd(["0", "www-data", "-1", "4294967296"])
+        #expect(result.gids == [0])
+        #expect(result.unresolved == ["www-data", "-1", "4294967296"])
     }
 }
 

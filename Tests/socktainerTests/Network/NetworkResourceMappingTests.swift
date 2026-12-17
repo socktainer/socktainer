@@ -65,7 +65,7 @@ struct NetworkResourceMappingTests {
         let summary = RESTNetworkSummary(networkResource: try makeNetworkResource(mode: mode))
         #expect(summary.Internal == expectedInternal)
         #expect(summary.Driver == "nat")
-        let filtered = ClientNetworkService.applyFilters(
+        let filtered = try ClientNetworkService.applyFilters(
             [summary], filters: #"{"driver":["nat"]}"#, logger: Logger(label: "test"))
         #expect(filtered.count == 1)
     }

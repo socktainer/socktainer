@@ -1,11 +1,12 @@
 import Foundation
 import Logging
 
-/// Performs the full `--rm` cleanup once `ContainerInfoCache.consumeAutoRemove` grants it:
+/// Performs the full `--rm` cleanup once `ContainerInfoCache.consumeAutoRemove` grants it
+/// (or, after a failed start, the persisted create options say `--rm`):
 /// DNS alias unregistration, the `destroy` event, and clearing the cache entry. Shared by the
 /// three paths that observe a `--rm` container's exit directly — start, attach, attach-WS —
 /// since Apple Container reaps `--rm` containers itself and no DELETE ever reaches
-/// `ContainerDeleteRoute`.
+/// `ContainerDeleteRoute`, and by `/start` removing one whose start failed.
 enum ContainerAutoRemoveCleanup {
     static func perform(
         hexId: String,

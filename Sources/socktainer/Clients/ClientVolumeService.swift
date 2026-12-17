@@ -33,41 +33,17 @@ struct ClientVolumeService: ClientVolumeProtocol {
     func list(filters: String?, logger: Logger) async throws -> [Volume] {
         let results = try await ClientVolume.list()
         let volumes = results.map { Self.convert($0) }
-        var parsedFilters: [String: [String]] = [:]
-        var labelDictFilter: [String: Any]? = nil
-        if let filters = filters, !filters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            filters.trimmingCharacters(in: .whitespacesAndNewlines) != "{}"
-        {
-            guard let data = filters.data(using: .utf8),
-                let decoded = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any]
-            else {
-                return []
-            }
-            for (key, value) in decoded {
-                if key == "label", let dict = value as? [String: Any] {
-                    labelDictFilter = dict
-                } else if let arr = value as? [String] {
-                    parsedFilters[key] = arr
-                } else if let dict = value as? [String: Any] {
-                    let keys = dict.compactMap { (key, value) in
-                        (value as? Bool == true) ? key : nil
-                    }
-                    if !keys.isEmpty {
-                        parsedFilters[key] = keys
-                    }
-                }
-            }
-        }
-        return Self.applyFilters(volumes, parsedFilters: parsedFilters, labelDictFilter: labelDictFilter)
+        // Shape-validated by DockerFilterParser; a bad value throws rather than listing everything.
+        let parsedFilters = try DockerFilterParser.parse(filters, allowedKeys: ["name", "driver", "label", "label!", "dangling", "all"])
+        return Self.applyFilters(volumes, parsedFilters: parsedFilters)
     }
 
     /// Applies parsed volume filters to a list of volumes.
     static func applyFilters(
         _ volumes: [Volume],
-        parsedFilters: [String: [String]],
-        labelDictFilter: [String: Any]? = nil
+        parsedFilters: [String: [String]]
     ) -> [Volume] {
-        if parsedFilters.isEmpty && labelDictFilter == nil {
+        if parsedFilters.isEmpty {
             return volumes
         }
         return volumes.filter { volume in
@@ -107,15 +83,6 @@ struct ClientVolumeService: ClientVolumeProtocol {
                     return LabelNormalization.filterValue(in: volumeLabels, forKey: key) != value
                 }
                 matches = matches && negMatches
-            }
-            if let labelDict = labelDictFilter, let volumeLabels = volume.Labels {
-                let labelMatches = labelDict.allSatisfy { (key, value) in
-                    if let volumeValue = volumeLabels[key] {
-                        return String(describing: volumeValue) == String(describing: value)
-                    }
-                    return false
-                }
-                matches = matches && labelMatches
             }
             // NOTE: we currently have no mechanism to correlate volumes to containers.
             // Filter by dangling (not referenced by any container)

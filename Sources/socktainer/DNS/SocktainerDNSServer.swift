@@ -161,15 +161,17 @@ final class SocktainerDNSServer: @unchecked Sendable {
     }
 
     /// Tries to bind to `preferredPort`, then `preferredPort+1`, `+2`, up to `maxAttempts`.
-    /// Returns the port that was successfully bound, or nil if all attempts failed.
+    /// Returns the port that was successfully bound, or nil if all attempts failed. The socket is bound before this
+    /// returns, so the port is held and queries sent to it queue until the server loop reads them.
     /// The resolved port must be passed to NetworkDNSManager so Corefiles reference the right one.
     @discardableResult
     func start(preferredPort: Int = 2054, maxAttempts: Int = 10) -> Int? {
         for offset in 0..<maxAttempts {
             let port = preferredPort + offset
-            if canBind(port: port) {
+            if let fd = bindSocket(port: port) {
                 lock.withLock { _listeningPort = port }
-                Thread.detachNewThread { self.serverLoop(port: port) }
+                log.info("[dns] listening on 0.0.0.0:\(port)")
+                Thread.detachNewThread { self.serverLoop(fd: fd) }
                 return port
             }
             log.warning("[dns] port \(port) unavailable, trying \(port + 1)")
@@ -178,10 +180,13 @@ final class SocktainerDNSServer: @unchecked Sendable {
         return nil
     }
 
-    private func canBind(port: Int) -> Bool {
+    /// Returns a UDP socket bound to 0.0.0.0:`port`, or nil if the port can't be bound.
+    private func bindSocket(port: Int) -> Int32? {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
+        guard fd >= 0 else {
+            log.error("[dns] socket() failed: \(String(cString: strerror(errno)))")
+            return nil
+        }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -189,41 +194,20 @@ final class SocktainerDNSServer: @unchecked Sendable {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(port).bigEndian
         addr.sin_addr.s_addr = INADDR_ANY
-        return withUnsafePointer(to: &addr) {
+        let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
             }
         }
+        guard bound else {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
     }
 
-    private func serverLoop(port: Int) {
-        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else {
-            log.error("[dns] socket() failed: \(String(cString: strerror(errno)))")
-            return
-        }
+    private func serverLoop(fd: Int32) {
         defer { Darwin.close(fd) }
-
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY
-
-        let bindResult = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            log.error("[dns] bind() failed on port \(port): \(String(cString: strerror(errno)))")
-            return
-        }
-
-        log.info("[dns] listening on 0.0.0.0:\(port)")
 
         var buf = [UInt8](repeating: 0, count: 512)
 
