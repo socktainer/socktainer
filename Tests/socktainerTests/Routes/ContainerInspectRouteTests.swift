@@ -81,7 +81,8 @@ struct ContainerInspectRouteNetworkSettingsTests {
 
     @Test("A container created with --rm reports HostConfig.AutoRemove, one created without it false")
     func autoRemoveIsReported() async throws {
-        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: "c-rm", autoRemove: true)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: "c-rm", autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
         let removed = makeSnapshot(id: "c-rm", status: .running, configuredNetworks: [], liveNetworks: [])
         try await withRoute(container: removed) { app in
             try await app.testing().test(.GET, "/v1.51/containers/c-rm/json") { res async throws in

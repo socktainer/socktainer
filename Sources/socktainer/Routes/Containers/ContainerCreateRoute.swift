@@ -816,7 +816,7 @@ extension ContainerCreateRoute {
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
-                    try await PreStartInjectionStore.shared.rememberCreateOptions(
+                    let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
                         containerId: containerConfiguration.id, autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
@@ -829,10 +829,13 @@ extension ContainerCreateRoute {
                         }
                         try await containerClient.create(configuration: containerConfiguration, options: options, kernel: kernel)
                     } catch {
-                        try? await PreStartInjectionStore.shared.clear(containerId: containerConfiguration.id)
+                        // Withdrawn, not cleared: on a name already in use, the options and
+                        // staged files under that name are the existing container's.
+                        await PreStartInjectionStore.shared.withdraw(claim)
                         ExtraHostsFile.remove(labels: containerConfiguration.labels)
                         throw error
                     }
+                    await PreStartInjectionStore.shared.confirm(claim)
                     // A container reusing a deleted one's name gets its native id, so drop
                     // that run's exit code before /wait or inspect can report it.
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
