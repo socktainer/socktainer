@@ -24,13 +24,17 @@ enum GuestCommand {
         }
     }
 
-    static func run(container: ContainerSnapshot, script: String, arguments: [String] = []) async throws -> Output {
+    /// `environment` (`KEY=value` entries) replaces the container's own when given.
+    static func run(
+        container: ContainerSnapshot, script: String, arguments: [String] = [], environment: [String]? = nil
+    ) async throws -> Output {
         var processConfig = container.configuration.initProcess
         processConfig.executable = "/bin/sh"
         processConfig.arguments = ["-c", script, "sh"] + arguments
         processConfig.terminal = false
         processConfig.workingDirectory = "/"
         processConfig.user = .id(uid: 0, gid: 0)
+        if let environment { processConfig.environment = environment }
 
         guard let pipes = StdioPipes.make([.stdout, .stderr]) else {
             throw Failure.pipes

@@ -15,7 +15,12 @@ struct ContainerTopRoute: RouteCollection {
     typealias Runner = @Sendable (ContainerSnapshot, [String]) async throws -> GuestCommand.Output
 
     let client: ClientContainerProtocol
-    var run: Runner = { try await GuestCommand.run(container: $0, script: ContainerTopRoute.script, arguments: $1) }
+    /// The root shell starts with only Docker's default `PATH`, so it loads nothing the
+    /// image's environment (`LD_PRELOAD`, `LD_LIBRARY_PATH`) points at.
+    var run: Runner = {
+        try await GuestCommand.run(
+            container: $0, script: ContainerTopRoute.script, arguments: $1, environment: ["PATH=\(ContainerTopRoute.path)"])
+    }
 
     func boot(routes: RoutesBuilder) throws {
         try routes.registerVersionedRoute(.GET, pattern: "/containers/{id}/top", use: handler)
@@ -44,11 +49,9 @@ struct ContainerTopRoute: RouteCollection {
     /// dropped. The arguments are passed as positional parameters, never through the shell.
     /// Images without `ps` (Debian and Ubuntu based ones lack procps) get `PID PPID CMD`
     /// read from `/proc`, where `ps_args` do not apply. Line breaks in a process name or
-    /// argument become spaces, so each process stays on one line. The exec inherits the
-    /// container's environment, so the variables that change the output of procps `ps`
-    /// are unset. `ps` runs as root, so it must not come from a directory or load a
-    /// library a container user can write: `PATH` is Docker's default and the `LD_*`
-    /// variables are unset.
+    /// argument become spaces, so each process stays on one line. `run` already starts the
+    /// shell with a clean environment; the script resets the variables that change procps
+    /// `ps` output or what the root `ps` loads anyway, for other runners.
     static let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     static let script = """
         echo $$
