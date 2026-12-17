@@ -22,9 +22,9 @@ final class VolumeImageCleanerTests {
 
     /// Formats a fresh EXT4 image the way Apple Container does — which always
     /// creates `/lost+found` at the root.
-    private func freshExt4Image(name: String = "vol.img") throws -> URL {
+    private func freshExt4Image(name: String = "vol.img", journal: EXT4.JournalConfig? = nil) throws -> URL {
         let path = tempDir.appendingPathComponent(name)
-        let formatter = try EXT4.Formatter(FilePath(path.path), blockSize: 4096, minDiskSize: 16 * 1024 * 1024)
+        let formatter = try EXT4.Formatter(FilePath(path.path), blockSize: 4096, minDiskSize: 16 * 1024 * 1024, journal: journal)
         try formatter.close()
         return path
     }
@@ -45,6 +45,27 @@ final class VolumeImageCleanerTests {
         #expect(editor.exists(path: "/lost+found") == false)
         // Root remains a valid, readable ext4 filesystem.
         #expect(editor.exists(path: "/") == true)
+    }
+
+    @Test("removeLostFound keeps the volume's journal and size")
+    func keepsJournal() throws {
+        let img = try freshExt4Image(journal: .init(defaultMode: .ordered))
+        let before = try VolumeImageLayout(img)
+        #expect(before.hasJournal)
+
+        VolumeImageCleaner.removeLostFound(imagePath: img.path, logger: logger)
+
+        #expect(try VolumeImageLayout(img) == before)
+        #expect(try EXT4Editor(devicePath: FilePath(img.path)).exists(path: "/lost+found") == false)
+    }
+
+    @Test("removeLostFound does not add a journal to a volume without one")
+    func addsNoJournal() throws {
+        let img = try freshExt4Image()
+        let before = try VolumeImageLayout(img)
+        VolumeImageCleaner.removeLostFound(imagePath: img.path, logger: logger)
+        #expect(try VolumeImageLayout(img) == before)
+        #expect(!before.hasJournal)
     }
 
     @Test("Skips a path that is not a regular file (never wipes a directory)")
@@ -145,5 +166,22 @@ final class VolumeImageCleanerTests {
         #expect(VolumeImageCleaner.isEnabled(labels: ["socktainer.clean-volumes": "false"], environment: [:]) == false)
         #expect(VolumeImageCleaner.isEnabled(labels: [:], environment: [:]) == true)
         #expect(VolumeImageCleaner.isEnabled(labels: ["socktainer.clean-volumes": "true"], environment: [:]) == true)
+    }
+}
+
+/// What a rebuild of a volume image has to leave as it was, read straight from the superblock.
+struct VolumeImageLayout: Equatable {
+    let hasJournal: Bool
+    let mountOptions: UInt32
+    let journalSize: UInt64
+    let fileSize: UInt64
+
+    init(_ image: URL) throws {
+        let superBlock = try EXT4.EXT4Reader(blockDevice: FilePath(image.path)).superBlock
+        hasJournal = superBlock.featureCompat & 0x4 != 0
+        mountOptions = superBlock.defaultMountOpts
+        journalSize = UInt64(superBlock.journalBlocks.15) << 32 | UInt64(superBlock.journalBlocks.16)
+        let attributes = try FileManager.default.attributesOfItem(atPath: image.path)
+        fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
     }
 }
