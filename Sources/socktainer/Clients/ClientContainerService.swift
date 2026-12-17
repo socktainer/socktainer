@@ -734,13 +734,24 @@ struct ClientContainerService: ClientContainerProtocol {
 
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             let options = await PreStartInjectionStore.shared.createOptions(containerId: oldId)
-            try await self.containerClient.withClient { try await $0.delete(id: oldId, force: true) }
+            // Staged files and create options move first, while the container is
+            // untouched: a move that fails then fails the rename with nothing changed,
+            // where moving them last would leave a renamed container without them,
+            // and a retry with the same name has nothing left to rename.
+            try await PreStartInjectionStore.shared.move(from: oldId, to: newId)
+            do {
+                try await self.containerClient.withClient { try await $0.delete(id: oldId, force: true) }
+            } catch {
+                try? await PreStartInjectionStore.shared.move(from: newId, to: oldId)
+                throw error
+            }
             do {
                 try await self.containerClient.withClient {
                     try await $0.create(configuration: renamed, options: options, kernel: kernel)
                 }
             } catch {
                 // Put the original back so a failed rename does not lose the container.
+                try? await PreStartInjectionStore.shared.move(from: newId, to: oldId)
                 do {
                     try await self.containerClient.withClient {
                         try await $0.create(configuration: restore, options: options, kernel: kernel)
@@ -750,7 +761,6 @@ struct ClientContainerService: ClientContainerProtocol {
                 }
                 throw error
             }
-            try await PreStartInjectionStore.shared.move(from: oldId, to: newId)
         }
     }
 
