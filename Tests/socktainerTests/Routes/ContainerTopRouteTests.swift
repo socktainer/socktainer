@@ -189,9 +189,9 @@ struct ContainerTopRouteTests {
     @Test("ps does not see the container's ps environment variables")
     func psEnvironment() throws {
         let result = try runFallback(
-            tools: [], fakePS: #"echo "${PS_FORMAT-unset} ${PS_PERSONALITY-unset} ${CMD_ENV-unset} ${COLUMNS-unset}""#,
-            environment: ["PS_FORMAT": "comm", "PS_PERSONALITY": "bsd", "CMD_ENV": "bsd", "COLUMNS": "20"])
-        #expect(result.stdout.hasSuffix("\nunset unset unset unset\n"))
+            tools: [], fakePS: #"echo "${PS_FORMAT-unset} ${PS_PERSONALITY-unset} ${CMD_ENV-unset} ${COLUMNS-unset} ${LD_LIBRARY_PATH-unset}""#,
+            environment: ["PS_FORMAT": "comm", "PS_PERSONALITY": "bsd", "CMD_ENV": "bsd", "COLUMNS": "20", "LD_LIBRARY_PATH": "/app/lib"])
+        #expect(result.stdout.hasSuffix("\nunset unset unset unset unset\n"))
     }
 
     @Test("the script sets its own PATH")

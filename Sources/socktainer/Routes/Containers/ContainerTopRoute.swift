@@ -46,12 +46,13 @@ struct ContainerTopRoute: RouteCollection {
     /// read from `/proc`, where `ps_args` do not apply. Line breaks in a process name or
     /// argument become spaces, so each process stays on one line. The exec inherits the
     /// container's environment, so the variables that change the output of procps `ps`
-    /// are unset, and `PATH` is Docker's default: `ps` runs as root, so it must not come
-    /// from a directory a container user can write.
+    /// are unset. `ps` runs as root, so it must not come from a directory or load a
+    /// library a container user can write: `PATH` is Docker's default and the `LD_*`
+    /// variables are unset.
     static let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     static let script = """
         echo $$
-        unset PS_FORMAT PS_PERSONALITY CMD_ENV COLUMNS
+        unset PS_FORMAT PS_PERSONALITY CMD_ENV COLUMNS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
         PATH=\(path)
         command -v ps >/dev/null 2>&1 && exec ps "$@"
         command -v tr >/dev/null 2>&1 || { echo 'top: neither ps nor tr found in container' >&2; exit 127; }
