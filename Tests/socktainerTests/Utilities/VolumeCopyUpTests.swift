@@ -79,6 +79,35 @@ final class VolumeCopyUpTests {
         #expect(!entries.contains("lost+found"))
     }
 
+    @Test(
+        "the rebuild keeps the volume's journal mode, journal size and file size",
+        arguments: [
+            nil,
+            EXT4.JournalConfig(defaultMode: .ordered),
+            EXT4.JournalConfig(size: 8 * 1024 * 1024, defaultMode: .writeback),
+            EXT4.JournalConfig(defaultMode: .journal),
+            EXT4.JournalConfig(),
+        ])
+    func keepsJournal(journal: EXT4.JournalConfig?) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume(size: 16 * 1024 * 1024, journal: journal)
+        let before = try VolumeImageLayout(fixture.volume)
+        #expect(before.hasJournal == (journal != nil))
+
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed.txt", "hello\n", mode: 0o640)
+        }
+        try VolumeCopyUp.populate(
+            volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
+            sourcePath: "/data", logger: logger)
+
+        #expect(try VolumeImageLayout(fixture.volume) == before)
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        #expect(try reader.readFile(at: FilePath("/seed.txt")) == Data("hello\n".utf8))
+    }
+
     @Test("nested directories and symlinks survive the copy")
     func copiesTreeAndSymlinks() throws {
         let fixture = CopyUpFixture()
@@ -244,12 +273,12 @@ private struct CopyUpFixture {
     }
 
     /// A volume as Apple Container hands it over: empty apart from /lost+found.
-    func makeVolume(size: UInt64 = 8 * 1024 * 1024) throws {
-        try Self.formatEmptyVolume(at: volume, size: size)
+    func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil) throws {
+        try Self.formatEmptyVolume(at: volume, size: size, journal: journal)
     }
 
-    private static func formatEmptyVolume(at url: URL, size: UInt64) throws {
-        let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size)
+    private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil) throws {
+        let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size, journal: journal)
         try formatter.close()
     }
 

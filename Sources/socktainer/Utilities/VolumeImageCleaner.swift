@@ -62,6 +62,7 @@ enum VolumeImageCleaner {
         let path = FilePath(imagePath)
 
         // Idempotency + safety: skip if not EXT4, already clean, or holding data.
+        let journal: EXT4.JournalConfig?
         do {
             let probe = try EXT4Editor(devicePath: path)
             guard probe.exists(path: "/lost+found") else {
@@ -72,14 +73,16 @@ enum VolumeImageCleaner {
                 logger.info("[volume-clean] skip: \(imagePath) holds data; reformatting would erase it")
                 return
             }
+            journal = try EXT4.EXT4Reader(blockDevice: path).journalConfig
         } catch {
             logger.warning("[volume-clean] skip: \(imagePath) is not a readable EXT4 image: \(error)")
             return
         }
 
         do {
-            // blockSize 4096, no journal — mirrors Apple's own ContainerManager.
-            let formatter = try EXT4.Formatter(path, blockSize: 4096, minDiskSize: size)
+            // blockSize 4096 and the volume's own journal — mirrors how Apple Container formatted it.
+            let journalSize = min(journal?.size ?? 0, size)
+            let formatter = try EXT4.Formatter(path, blockSize: 4096, minDiskSize: size - journalSize, journal: journal)
             try formatter.unlink(path: FilePath("/lost+found"))
             try formatter.close()
         } catch {
