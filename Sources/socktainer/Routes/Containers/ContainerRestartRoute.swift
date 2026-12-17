@@ -24,7 +24,7 @@ extension ContainerRestartRoute {
             let signal = query.signal
             let timeout = query.t
 
-            // Failed-start handling needs the snapshot, so a failed lookup fails the restart.
+            // Failed-start handling needs the snapshot; without one the restart still goes ahead.
             let snapshot: ContainerSnapshot?
             do {
                 snapshot = try await client.getContainer(id: id)
@@ -34,7 +34,7 @@ extension ContainerRestartRoute {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             } catch {
-                throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")
+                snapshot = nil
             }
 
             if let nativeId = snapshot?.id {

@@ -171,7 +171,7 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
-    @Test("a restart whose container lookup fails is a 500")
+    @Test("a restart whose container lookup fails still restarts")
     func restartLookupFails() async throws {
         let container = try snapshot("restart-lookup-fails")
         let mock = StaticSnapshotClientMock(snapshot: container, getError: StartFailed())
@@ -179,12 +179,48 @@ struct ContainerStartFailureAutoRemoveTests {
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
             try app.register(collection: ContainerRestartRoute(client: mock))
             try await app.testing().test(.POST, "/v1.51/containers/\(container.id)/restart") { res async in
-                #expect(res.status == .internalServerError)
-                #expect(res.body.string.contains("Failed to restart container"))
+                #expect(res.status == .noContent)
             }
         }
+    }
+
+    @Test("a failed start leaves a --rm container another failed start has claimed")
+    func autoRemoveClaimedElsewhere() async throws {
+        let container = try snapshot("rm-claimed-elsewhere")
+        let hexId = DockerContainerID.hexId(for: container)
+        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id)
+        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: container.id, autoRemove: true)
+        #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id) == .claimed)
+
+        let (mock, broadcaster) = try await startFailing(container)
+
+        #expect(await mock.deleted.isEmpty)
+        #expect(await broadcaster.emittedRecently(id: hexId, action: "destroy", within: 60) == false)
+        await ContainerInfoCache.shared.remove(id: container.id)
+        await ContainerExitCodeStore.shared.remove(id: container.id)
+        try await PreStartInjectionStore.shared.clear(containerId: container.id)
+    }
+
+    @Test("a stopping container's run keeps its code when a start fails")
+    func stoppingLeftAlone() async throws {
+        let container = try makeContainerSnapshot(
+            nativeId: "stopping-start-fails", ip: "192.168.65.84", network: "default", labels: [:], status: .stopping)
+        let handled = await ContainerStartRoute.handleFailedStart(
+            container: container, error: StartFailed(), client: StaticSnapshotClientMock(snapshot: container),
+            logger: Logger(label: "test"), dnsServer: nil, broadcaster: nil)
+        #expect(!handled)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == nil)
+    }
+
+    @Test("only a generic failure after a stopped run waits for that run's code")
+    func waitsForStoppedRunCode() {
+        #expect(ContainerStartRoute.waitsForStoppedRunCode(code: ContainerStartRoute.unknownExitCode, stoppedRun: true))
+        #expect(!ContainerStartRoute.waitsForStoppedRunCode(code: 127, stoppedRun: true))
+        #expect(!ContainerStartRoute.waitsForStoppedRunCode(code: 126, stoppedRun: true))
+        #expect(!ContainerStartRoute.waitsForStoppedRunCode(code: ContainerStartRoute.unknownExitCode, stoppedRun: false))
     }
 
     @Test("a --rm container already gone is still cleaned up")

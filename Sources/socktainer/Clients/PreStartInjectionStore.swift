@@ -64,11 +64,13 @@ actor PreStartInjectionStore {
         try persistCreateOptions()
     }
 
-    /// True for one caller only when the container was created with `autoRemove`, so
+    enum AutoRemoveClaim { case claimed, taken, notRecorded }
+
+    /// `claimed` for one caller only when the container was created with `autoRemove`, so
     /// concurrent failed starts remove it once.
-    func claimAutoRemove(containerId: String) -> Bool {
-        guard autoRemove[containerId] == true else { return false }
-        return autoRemoveClaimed.insert(containerId).inserted
+    func claimAutoRemove(containerId: String) -> AutoRemoveClaim {
+        guard autoRemove[containerId] == true else { return .notRecorded }
+        return autoRemoveClaimed.insert(containerId).inserted ? .claimed : .taken
     }
 
     func releaseAutoRemoveClaim(containerId: String) {

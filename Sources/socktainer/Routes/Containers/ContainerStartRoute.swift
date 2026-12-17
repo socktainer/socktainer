@@ -472,9 +472,11 @@ extension ContainerStartRoute {
         let labels = LabelNormalization.restore(container.configuration.labels)
         // Read first, so a concurrent start that succeeds (and opens a new generation) wins.
         let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-        // An error the "already running" check missed can leave the container running.
-        if await Self.lookup(container.id, client: client) == .running { return false }
-        if stoppedRun {
+        // An error the "already running" check missed can leave the container running, and a
+        // stopping one has a run whose recorder still owns its code.
+        if await Self.lookup(container.id, client: client) == .active { return false }
+        let code = startFailureExitCode(error)
+        if waitsForStoppedRunCode(code: code, stoppedRun: stoppedRun) {
             // The stopped run's code may still be on its way; a generic failure keeps it.
             var polls = 0
             while await ContainerExitCodeStore.shared.get(id: container.id) == nil, polls < stoppedRunCodePolls {
@@ -484,7 +486,7 @@ extension ContainerStartRoute {
         }
         guard
             let code = await ContainerExitCodeStore.shared.recordFailedStart(
-                id: container.id, code: startFailureExitCode(error), generation: generation)
+                id: container.id, code: code, generation: generation)
         else {
             // A newer start owns the container, its aliases and its --rm mark.
             return false
@@ -497,10 +499,13 @@ extension ContainerStartRoute {
             ContainerAliasCleanup.unregisterAllAliases(
                 nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
         }
-        // No exit observer was armed for a start that failed, so this path owns the mark.
-        // Both claims admit one request only, so only one removes it and emits `destroy`.
+        // No exit observer was armed for a start that failed, so this path owns the mark. The
+        // recorded option decides when there is one, so only one request removes it and emits
+        // `destroy`; the cache mark goes too, so exit observers leave it alone.
+        let claim = await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id)
+        if claim == .taken { return true }
         let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
-        let recorded = await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id)
+        let recorded = claim == .claimed
         guard marked || recorded else { return true }
         do {
             try await client.delete(id: container.id)
@@ -537,16 +542,21 @@ extension ContainerStartRoute {
             broadcaster: req.application.storage[EventBroadcasterKey.self])
     }
 
+    /// Only a generic failure keeps an earlier code, so only it waits for a stopped run's.
+    static func waitsForStoppedRunCode(code: Int32, stoppedRun: Bool) -> Bool {
+        stoppedRun && code == unknownExitCode
+    }
+
     /// How many 100ms polls `handleFailedStart` waits for a stopped run's exit code.
     static let stoppedRunCodePolls = 20
 
-    enum Presence { case running, present, gone }
+    /// `active`: running or stopping. `present`: stopped, or the lookup failed for another reason.
+    enum Presence { case active, present, gone }
 
-    /// Whether a container is still there; a lookup that fails for another reason counts as present.
     static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
         do {
             guard let snapshot = try await client.getContainer(id: id) else { return .gone }
-            return snapshot.status == .running ? .running : .present
+            return snapshot.status == .running || snapshot.status == .stopping ? .active : .present
         } catch ClientContainerError.notFound {
             return .gone
         } catch {
