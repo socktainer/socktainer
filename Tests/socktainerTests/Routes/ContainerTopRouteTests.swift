@@ -162,8 +162,12 @@ struct ContainerTopRouteTests {
         let errHandle = try FileHandle(forWritingTo: err)
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", ContainerTopRoute.script.replacingOccurrences(of: "/proc", with: proc.path), "sh"]
-        shell.environment = environment.merging(["PATH": bin.path]) { $1 }
+        shell.arguments = [
+            "-c",
+            ContainerTopRoute.script.replacingOccurrences(of: "/proc", with: proc.path)
+                .replacingOccurrences(of: ContainerTopRoute.path, with: bin.path), "sh",
+        ]
+        shell.environment = environment.merging(["PATH": "/nonexistent"]) { $1 }
         shell.standardOutput = outHandle
         shell.standardError = errHandle
         try shell.run()
@@ -188,6 +192,11 @@ struct ContainerTopRouteTests {
             tools: [], fakePS: #"echo "${PS_FORMAT-unset} ${PS_PERSONALITY-unset} ${CMD_ENV-unset} ${COLUMNS-unset}""#,
             environment: ["PS_FORMAT": "comm", "PS_PERSONALITY": "bsd", "CMD_ENV": "bsd", "COLUMNS": "20"])
         #expect(result.stdout.hasSuffix("\nunset unset unset unset\n"))
+    }
+
+    @Test("the script sets its own PATH")
+    func scriptPath() {
+        #expect(ContainerTopRoute.script.contains("\nPATH=\(ContainerTopRoute.path)\n"))
     }
 
     @Test("the /proc fallback fails without tr instead of listing nothing")
