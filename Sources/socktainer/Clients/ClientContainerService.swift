@@ -70,6 +70,12 @@ actor ContainerExitCodeStore {
         generations[id, default: 0] += 1
     }
 
+    /// Whether a failed start read at `generation` need not wait for an earlier run's code:
+    /// one is recorded or kept, or a newer start opened a generation.
+    func hasEarlierCode(id: String, generation: Int) -> Bool {
+        codes[id] != nil || cleared[id] != nil || generations[id, default: 0] != generation
+    }
+
     /// Records a failed start's exit code as moby's `containerStart` does: 127 and 126 always,
     /// a generic failure only over no earlier code or 0, else the earlier code stays. Opens a
     /// new generation, so a `next-exit` wait that began before the start returns, and a late

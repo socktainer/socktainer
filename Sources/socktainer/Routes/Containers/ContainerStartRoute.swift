@@ -477,22 +477,20 @@ extension ContainerStartRoute {
         if await Self.lookup(container.id, client: client) == .active { return false }
         let code = startFailureExitCode(error)
         if waitsForStoppedRunCode(code: code, stoppedRun: stoppedRun) {
-            // The stopped run's code may still be on its way; a generic failure keeps it.
-            var polls = 0
-            while await ContainerExitCodeStore.shared.get(id: container.id) == nil, polls < stoppedRunCodePolls {
+            // The stopped run's code may still be on its way (2s at most); a generic failure keeps it.
+            for _ in 0..<20 where await !ContainerExitCodeStore.shared.hasEarlierCode(id: container.id, generation: generation) {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                polls += 1
             }
         }
         guard
-            let code = await ContainerExitCodeStore.shared.recordFailedStart(
+            let recordedCode = await ContainerExitCodeStore.shared.recordFailedStart(
                 id: container.id, code: code, generation: generation)
         else {
             // A newer start owns the container, its aliases and its --rm mark.
             return false
         }
         // Survives a daemon restart, as a run's exit code does.
-        try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
+        try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: recordedCode)
         if stoppedRun, let dnsServer {
             // It stays stopped, so it keeps no DNS aliases.
             let cached = await ContainerInfoCache.shared.get(id: container.id)
@@ -546,9 +544,6 @@ extension ContainerStartRoute {
     static func waitsForStoppedRunCode(code: Int32, stoppedRun: Bool) -> Bool {
         stoppedRun && code == unknownExitCode
     }
-
-    /// How many 100ms polls `handleFailedStart` waits for a stopped run's exit code.
-    static let stoppedRunCodePolls = 20
 
     /// `active`: running or stopping. `present`: stopped, or the lookup failed for another reason.
     enum Presence { case active, present, gone }

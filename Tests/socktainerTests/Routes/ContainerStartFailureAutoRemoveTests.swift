@@ -19,14 +19,15 @@ struct ContainerStartFailureAutoRemoveTests {
         try makeContainerSnapshot(nativeId: nativeId, ip: "192.168.65.81", network: "default", labels: [:])
     }
 
-    /// Runs a failing `/start`, or a failing `/restart` when `restartError` is given.
+    /// Runs a failing `/start`, or a `/restart` when `restart` or `restartError` is given.
     private func startFailing(
         _ snapshot: ContainerSnapshot, deleteError: (any Error)? = nil, restartError: (any Error)? = nil,
-        expectedStatus: HTTPStatus = .internalServerError
+        onGet: (@Sendable () async throws -> Void)? = nil, expectedStatus: HTTPStatus = .internalServerError,
+        restart: Bool = false
     ) async throws -> (StaticSnapshotClientMock, EventBroadcaster) {
         let nativeId = snapshot.id
         let mock = StaticSnapshotClientMock(
-            snapshot: snapshot, startError: StartFailed(), restartError: restartError, deleteError: deleteError)
+            snapshot: snapshot, startError: StartFailed(), restartError: restartError, deleteError: deleteError, onGet: onGet)
         let broadcaster = EventBroadcaster()
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -34,7 +35,7 @@ struct ContainerStartFailureAutoRemoveTests {
             regexRouter.installMiddleware(on: app)
             app.storage[EventBroadcasterKey.self] = broadcaster
             let action: String
-            if restartError != nil {
+            if restart || restartError != nil {
                 action = "restart"
                 try app.register(collection: ContainerRestartRoute(client: mock))
             } else {
@@ -174,17 +175,8 @@ struct ContainerStartFailureAutoRemoveTests {
     @Test("a restart whose container lookup fails still restarts")
     func restartLookupFails() async throws {
         let container = try snapshot("restart-lookup-fails")
-        let mock = StaticSnapshotClientMock(snapshot: container, getError: StartFailed())
-        try await withApp(configure: { _ in }) { app in
-            let regexRouter = app.regexRouter(with: app.logger)
-            app.setRegexRouter(regexRouter)
-            regexRouter.installMiddleware(on: app)
-            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
-            try app.register(collection: ContainerRestartRoute(client: mock))
-            try await app.testing().test(.POST, "/v1.51/containers/\(container.id)/restart") { res async in
-                #expect(res.status == .noContent)
-            }
-        }
+        _ = try await startFailing(
+            container, onGet: { throw StartFailed() }, expectedStatus: .noContent, restart: true)
     }
 
     @Test("a failed start leaves a --rm container another failed start has claimed")
@@ -416,6 +408,18 @@ struct ContainerExitCodeStoreFailedStartTests {
         await store.remove(id: "c")  // a start of the deleted container
         await store.forget(id: "c")  // created again under the same name
         #expect(await store.recordFailedStart(id: "c", code: 128, generation: await store.currentGeneration(id: "c")) == 128)
+    }
+
+    @Test("a failed start need not wait once an earlier code is kept or a newer start began")
+    func hasEarlierCode() async {
+        let store = ContainerExitCodeStore()
+        #expect(await !store.hasEarlierCode(id: "c", generation: await store.currentGeneration(id: "c")))
+        await store.set(id: "c", code: 3)
+        await store.remove(id: "c")  // the start cleared it
+        #expect(await store.hasEarlierCode(id: "c", generation: await store.currentGeneration(id: "c")))
+        let generation = await store.currentGeneration(id: "d")
+        await store.remove(id: "d")
+        #expect(await store.hasEarlierCode(id: "d", generation: generation))
     }
 
     @Test("a start that began since the generation was read wins")
