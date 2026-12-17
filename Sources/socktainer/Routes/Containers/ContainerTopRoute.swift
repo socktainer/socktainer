@@ -44,9 +44,12 @@ struct ContainerTopRoute: RouteCollection {
     /// dropped. The arguments are passed as positional parameters, never through the shell.
     /// Images without `ps` (Debian and Ubuntu based ones lack procps) get `PID PPID CMD`
     /// read from `/proc`, where `ps_args` do not apply. Line breaks in a process name or
-    /// argument become spaces, so each process stays on one line.
+    /// argument become spaces, so each process stays on one line. The exec inherits the
+    /// container's environment, so the variables that change the output of procps `ps`
+    /// are unset.
     static let script = """
         echo $$
+        unset PS_FORMAT PS_PERSONALITY CMD_ENV COLUMNS
         command -v ps >/dev/null 2>&1 && exec ps "$@"
         command -v tr >/dev/null 2>&1 || { echo 'top: neither ps nor tr found in container' >&2; exit 127; }
         echo 'PID PPID CMD'
@@ -62,8 +65,8 @@ struct ContainerTopRoute: RouteCollection {
         done
         """
 
-    /// Parses the output of `script` like moby's `parsePSOutput` (more leniently: a
-    /// non-numeric PID or a short row is kept): the first
+    /// Parses the output of `script` like moby's `parsePSOutput` (more leniently: a short
+    /// row is kept): the first
     /// line is the PID of `ps` itself, whose row is dropped; then titles, and the last
     /// column takes the rest of each line.
     static func parse(_ output: String) throws -> RESTContainerTop {
@@ -79,16 +82,28 @@ struct ContainerTopRoute: RouteCollection {
         for line in lines.dropFirst() {
             var row = fields(line)
             guard !row.isEmpty else { continue }
+            let pid = pidIndex < row.count ? row[pidIndex] : nil
+            if let pid, pid != "-", Int(pid) == nil {
+                throw Abort(.internalServerError, reason: "Unexpected pid '\(pid)'")
+            }
             if row.count > titles.count {
                 let rest = row[(titles.count - 1)...].joined(separator: " ")
                 row = Array(row[..<(titles.count - 1)]) + [rest]
             }
-            let pid = pidIndex < row.count ? row[pidIndex] : nil
             if pid != "-" { droppingThreads = pid == selfPID }
             if droppingThreads { continue }
             processes.append(row)
         }
         return RESTContainerTop(Titles: titles, Processes: processes)
+    }
+
+    private func notRunning(_ container: ContainerSnapshot) -> Abort {
+        Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
+    }
+
+    /// Whether a failed `ps` lost the race with a stop: the container no longer runs.
+    private func stoppedSince(id: String) async -> Bool {
+        (try? await client.getContainer(id: id))?.status != .running
     }
 
     func handler(_ req: Request) async throws -> RESTContainerTop {
@@ -107,20 +122,20 @@ struct ContainerTopRoute: RouteCollection {
         }
         // A container in its stop grace period still runs its processes.
         guard container.status == .running || container.status == .stopping else {
-            throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
+            throw notRunning(container)
         }
 
         let result: GuestCommand.Output
         do {
             result = try await run(container, psArgs)
         } catch let failure as GuestCommand.Failure {
-            // An exec that lost the race with a stop is a conflict.
-            if case .launch = failure, (try? await client.getContainer(id: id))?.status != .running {
-                throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")
-            }
-            throw Abort(.internalServerError, reason: "Error running ps: \(failure)")
+            if case .pipes = failure {} else if await stoppedSince(id: id) { throw notRunning(container) }
+            var reason = "Error running ps: \(failure)"
+            if case .launch = failure { reason += " (top needs /bin/sh in the container)" }
+            throw Abort(.internalServerError, reason: reason)
         }
         guard result.exitCode == 0 else {
+            if await stoppedSince(id: id) { throw notRunning(container) }
             // moby reports the first line of ps's stderr, or the exit status.
             let firstLine = result.stderr.split(whereSeparator: \.isNewline).first.map(String.init)
             throw Abort(.internalServerError, reason: "ps: \(firstLine ?? "exit status \(result.exitCode)")")

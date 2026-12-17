@@ -105,6 +105,13 @@ struct ContainerTopRouteTests {
         #expect(await calls.arguments.isEmpty)
     }
 
+    @Test("a non-numeric PID is an error, as in moby")
+    func parseBadPID() {
+        #expect(throws: Abort.self) {
+            try ContainerTopRoute.parse("9\nPID CMD\nabc sleep\n")
+        }
+    }
+
     @Test("a combining mark does not join two fields")
     func parseCombiningMark() throws {
         let top = try ContainerTopRoute.parse("9\nPID CMD\n1 \u{301}x\n")
@@ -118,7 +125,9 @@ struct ContainerTopRouteTests {
     }
 
     /// Runs the script with `/bin/sh` against a fake `/proc` and a `PATH` of `tools`.
-    private func runFallback(tools: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+    private func runFallback(
+        tools: [String], fakePS: String? = nil, environment: [String: String] = [:]
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("top-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let proc = dir.appendingPathComponent("proc")
@@ -126,6 +135,11 @@ struct ContainerTopRouteTests {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         for tool in tools {
             try FileManager.default.createSymbolicLink(atPath: bin.appendingPathComponent(tool).path, withDestinationPath: "/usr/bin/\(tool)")
+        }
+        if let fakePS {
+            let ps = bin.appendingPathComponent("ps")
+            try Data("#!/bin/sh\n\(fakePS)\n".utf8).write(to: ps)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ps.path)
         }
         let files: [String: String] = [
             "1/stat": "1 (sh) S 0 1 1 0\n",
@@ -149,7 +163,7 @@ struct ContainerTopRouteTests {
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
         shell.arguments = ["-c", ContainerTopRoute.script.replacingOccurrences(of: "/proc", with: proc.path), "sh"]
-        shell.environment = ["PATH": bin.path]
+        shell.environment = environment.merging(["PATH": bin.path]) { $1 }
         shell.standardOutput = outHandle
         shell.standardError = errHandle
         try shell.run()
@@ -166,6 +180,14 @@ struct ContainerTopRouteTests {
         let top = try ContainerTopRoute.parse(result.stdout)
         #expect(top.Titles == ["PID", "PPID", "CMD"])
         #expect(top.Processes == [["1", "0", "sh -c sleep 300 wait"], ["2", "1", "[k x]"], ["3", "1", "[z]"]])
+    }
+
+    @Test("ps does not see the container's ps environment variables")
+    func psEnvironment() throws {
+        let result = try runFallback(
+            tools: [], fakePS: #"echo "${PS_FORMAT-unset} ${PS_PERSONALITY-unset} ${CMD_ENV-unset} ${COLUMNS-unset}""#,
+            environment: ["PS_FORMAT": "comm", "PS_PERSONALITY": "bsd", "CMD_ENV": "bsd", "COLUMNS": "20"])
+        #expect(result.stdout.hasSuffix("\nunset unset unset unset\n"))
     }
 
     @Test("the /proc fallback fails without tr instead of listing nothing")
@@ -253,6 +275,14 @@ struct ContainerTopRouteTests {
         }
     }
 
+    @Test("a ps that fails because the container stopped is a conflict")
+    func stoppedDuringPS() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "top-ctr", ip: "192.168.65.90", network: "default", labels: [:], status: .running)
+        try await top(client: SequenceClient([snapshot]), result: .success((137, Data(), ""))) { res in
+            #expect(res.status == .conflict)
+        }
+    }
+
     @Test("only the first line of a CRLF stderr is reported")
     func psFailsCRLF() async throws {
         try await top(result: .success((1, Data(), "ps: bad option\r\nusage: ps"))) { res in
@@ -300,6 +330,7 @@ struct ContainerTopRouteTests {
         try await top(result: .failure(GuestCommand.Failure.launch("no shell"))) { res in
             #expect(res.status == .internalServerError)
             #expect(res.body.string.contains("no shell"))
+            #expect(res.body.string.contains(#"top needs \/bin\/sh"#))
         }
     }
 }
