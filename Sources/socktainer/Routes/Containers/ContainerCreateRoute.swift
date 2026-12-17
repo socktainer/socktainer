@@ -295,37 +295,12 @@ extension ContainerCreateRoute {
             }
 
             // Handle Entrypoint and Cmd from request, following Docker semantics
-            var commandLine: [String] = []
-
-            // Determine the entrypoint to use
-            let entrypoint: [String]
-            if let requestEntrypoint = body.Entrypoint {
-                // If entrypoint is explicitly provided (even if empty), use it
-                entrypoint = requestEntrypoint
-            } else if let imageEntrypoint = imageConfig?.entrypoint {
-                // Otherwise use image's entrypoint
-                entrypoint = imageEntrypoint
-            } else {
-                // No entrypoint specified
-                entrypoint = []
-            }
-
-            // Determine the command to use
-            let command: [String]
-            if let requestCmd = body.Cmd {
-                // If cmd is explicitly provided but empty, use image's cmd
-                command = requestCmd.isEmpty ? (imageConfig?.cmd ?? []) : requestCmd
-            } else if body.Entrypoint != nil {
-                // If entrypoint was explicitly overridden, don't use image's cmd
-                command = []
-            } else {
-                // Use image's cmd
-                command = imageConfig?.cmd ?? []
-            }
-
-            // Build final command line
-            commandLine.append(contentsOf: entrypoint)
-            commandLine.append(contentsOf: command)
+            let commandLine = ContainerCreateRoute.resolveCommandLine(
+                requestEntrypoint: body.Entrypoint,
+                requestCmd: body.Cmd,
+                imageEntrypoint: imageConfig?.entrypoint,
+                imageCmd: imageConfig?.cmd
+            )
 
             // Use working directory from request if provided and not empty, otherwise from image config
             let finalWorkingDirectory = (body.WorkingDir?.isEmpty == false) ? body.WorkingDir! : workingDirectory
@@ -342,6 +317,11 @@ extension ContainerCreateRoute {
             // Containers are always created in detached mode and can be attached to later
             // TODO: Store attach flags (AttachStdin, AttachStdout, AttachStderr) in container metadata
             // for use when container is started via /start endpoint
+            let groupAdd = ContainerCreateRoute.resolveGroupAdd(body.HostConfig?.GroupAdd)
+            if !groupAdd.unresolved.isEmpty {
+                req.logger.warning(
+                    "HostConfig.GroupAdd: group names are not supported, ignoring \(groupAdd.unresolved.joined(separator: ", ")) — use numeric GIDs")
+            }
             let processConfig = ProcessConfiguration(
                 executable: executable,
                 arguments: commandLine.dropFirst().map { String($0) },
@@ -349,6 +329,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                supplementalGroups: groupAdd.gids,
             )
 
             var containerConfiguration = ContainerConfiguration(id: id, image: img.description, process: processConfig)
@@ -363,10 +344,19 @@ extension ContainerCreateRoute {
             containerConfiguration.useInit = body.HostConfig?.Init ?? false
             containerConfiguration.sysctls = body.HostConfig?.Sysctls ?? [:]
 
-            // Enable Rosetta when running amd64 images if on arm64 host
-            if Platform.current.architecture == "arm64" && requestedPlatform.architecture == "amd64" {
-                containerConfiguration.rosetta = true
-            }
+            containerConfiguration.rosetta = RosettaSupport.enabled(
+                hostArchitecture: Platform.current.architecture,
+                containerArchitecture: requestedPlatform.architecture,
+                availability: RosettaSupport.hostAvailability
+            )
+            containerConfiguration.maskedPaths = RosettaSupport.maskedPaths(
+                containerConfiguration.maskedPaths,
+                rosetta: containerConfiguration.rosetta,
+                containerArchitecture: requestedPlatform.architecture
+            )
+            req.logger.debug(
+                "Rosetta \(containerConfiguration.rosetta ? "enabled" : "disabled") for \(id) (\(requestedPlatform.architecture)); masked paths: \(containerConfiguration.maskedPaths.map { $0.joined(separator: ",") } ?? "runtime default")"
+            )
 
             // Apple Container requires attachment hostnames to be unique across all containers, and
             // sets the guest hostname to the part before the first dot. A requested hostname gets a
@@ -778,6 +768,14 @@ extension ContainerCreateRoute {
                 containerConfiguration.labels[ExtraHostsFile.label] = nil
 
                 containerConfiguration.mounts = resolvedMounts
+                // A container without the marker still works, so a failure here only warns.
+                do {
+                    if let marker = try DockerEnvFile.mount(existing: resolvedMounts, readOnlyRootfs: containerConfiguration.readOnly) {
+                        containerConfiguration.mounts.append(marker)
+                    }
+                } catch {
+                    req.logger.warning("could not create \(DockerEnvFile.guestPath) marker: \(error)")
+                }
                 // Always overwrite client-supplied metadata, including an empty list.
                 containerConfiguration.labels[ContainerAnonymousVolumes.label] =
                     try ContainerAnonymousVolumes.encode(createdAnonymousVolumes)
@@ -837,7 +835,7 @@ extension ContainerCreateRoute {
                     }
                     // A container reusing a deleted one's name gets its native id, so drop
                     // that run's exit code before /wait or inspect can report it.
-                    await ContainerExitCodeStore.shared.remove(id: containerConfiguration.id)
+                    await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
                     ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
@@ -1024,6 +1022,51 @@ extension ContainerCreateRoute {
         return .id(uid: 0, gid: 0)
     }
 
+    /// Merges the request's Entrypoint and Cmd with the image's, like moby's `merge`
+    /// (daemon/commit.go) and the `[""]` reset in daemon/create.go:
+    /// - the image Cmd is used only when the request has neither an Entrypoint nor a Cmd
+    ///   (nil or empty), so `Entrypoint: ["sh", "-c", "..."], Cmd: []` runs no image Cmd;
+    /// - the image Entrypoint is used only when the request's Entrypoint is nil;
+    ///   an explicit `[]` keeps it empty;
+    /// - `Entrypoint: [""]` (`docker run --entrypoint ""`) counts as set while merging,
+    ///   then clears the entrypoint.
+    static func resolveCommandLine(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> [String] {
+        var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
+        var cmd = requestCmd ?? []
+        if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
+            cmd = imageCmd ?? []
+        }
+        if entrypoint == [""] {
+            entrypoint = []
+        }
+        return entrypoint + cmd
+    }
+
+    /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
+    /// groups, and group names, which would need the image's `/etc/group` to resolve and are
+    /// reported back so the caller can warn instead of silently dropping them. Exec and
+    /// healthcheck processes copy the init process configuration, so they inherit the groups.
+    static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
+        var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
+        var unresolved: [String] = []
+        for entry in groupAdd ?? [] {
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if let gid = UInt32(trimmed) {
+                if seen.insert(gid).inserted { gids.append(gid) }
+            } else {
+                unresolved.append(trimmed)
+            }
+        }
+        return (gids, unresolved)
+    }
+
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted
     /// falls back to Docker's DefaultShmSize (64 MiB). Negative is rejected earlier with 400.
     static let defaultShmSize: UInt64 = 64 * 1024 * 1024
@@ -1133,8 +1176,13 @@ extension ContainerCreateRoute {
     /// `HostConfig.MaskedPaths` and `ReadonlyPaths` for Apple Container, which shares
     /// Docker's contract: nil keeps the runtime defaults, `[]` clears them, a list
     /// replaces them. `--security-opt systempaths=unconfined` sends both as `[]`.
+    ///
+    /// `Privileged` clears both, as moby does (daemon/oci_linux.go at v28.5.2), so a privileged
+    /// container can write `/proc/sys` — Dagger's engine fails to start otherwise, on
+    /// `/proc/sys/net/ipv4/ip_forward`. An explicit list still wins, since moby applies it afterwards.
     static func requestedPathOverrides(hostConfig: HostConfig?) -> (masked: [String]?, readonly: [String]?) {
-        (hostConfig?.MaskedPaths, hostConfig?.ReadonlyPaths)
+        let unset: [String]? = hostConfig?.Privileged == true ? [] : nil
+        return (hostConfig?.MaskedPaths ?? unset, hostConfig?.ReadonlyPaths ?? unset)
     }
 
     /// Docker's `--privileged` has no direct Apple Containerization equivalent; granting

@@ -42,6 +42,35 @@ struct ContainerProcessExitMonitorTests {
         await ContainerExitCodeStore.shared.remove(id: hexId)
     }
 
+    @Test("a run's late exit does not overwrite the code of a start that came after it")
+    func lateExitKeepsNewerCode() async {
+        let hexId = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+
+        let code = await ContainerProcessExitMonitor.run(
+            wait: {
+                // A restart's start failed while this run's exit was being resolved.
+                let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
+                _ = await ContainerExitCodeStore.shared.recordFailedStart(id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: generation)
+                return 0
+            },
+            hexId: hexId,
+            nativeId: nativeId,
+            fallbackImage: "alpine:latest",
+            fallbackLabels: [:],
+            dnsServer: nil,
+            broadcaster: nil,
+            runEpoch: 0,
+            outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0
+        )
+
+        #expect(code == 0)
+        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
+        #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
     @Test("wait() failing on every attempt records the failure sentinel, not exit code 0")
     func persistentFailureRecordsSentinelNotZero() async {
         let hexId = "hex-\(Int.random(in: 100000...999999))"

@@ -144,6 +144,60 @@ struct SocktainerDNSServerTests {
         }
     }
 
+    // Regression: start() used to probe the port, return it, and bind on the server thread later, so another socket
+    // could take the port in between and the server never listened.
+    @Test("start() holds the port when it returns")
+    func startHoldsPortOnReturn() throws {
+        let server = SocktainerDNSServer()
+        guard let port = server.start(preferredPort: 19910, maxAttempts: 5) else {
+            Issue.record("Could not bind DNS server port")
+            return
+        }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        let stolen = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(!stolen, "port \(port) was free after start() returned it")
+        server.register(hostname: "probe", ip: "10.0.0.5")
+        #expect(dnsResponseTail(type: 1, names: ["probe"], port: port)?.ip == "10.0.0.5")
+    }
+
+    // Regression: with probe-then-bind, concurrent start() calls on one range could each probe the same free port and
+    // both return it; only one server then listened. SocktainerDNSServer has no stop, so every server started here
+    // keeps its socket and thread until the test process exits; five rounds keep that to 40, and still failed the old
+    // code on every run. Each round's range has room for 4x its servers, so ports held by other processes don't fail it.
+    @Test("Concurrent start() calls on one port range get distinct ports")
+    func concurrentStartsGetDistinctPorts() {
+        let servers = 8
+        let range = servers * 4
+        for round in 0..<5 {
+            let preferredPort = 29000 + round * range
+            let results = LockedPorts()
+            DispatchQueue.concurrentPerform(iterations: servers) { _ in
+                results.append(SocktainerDNSServer().start(preferredPort: preferredPort, maxAttempts: range))
+            }
+            let bound = results.ports.compactMap { $0 }
+            #expect(bound.count == servers, "round \(round): a start() call found no port")
+            #expect(Set(bound).count == bound.count, "round \(round): start() handed out a port twice: \(bound.sorted())")
+        }
+    }
+
+    private final class LockedPorts: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ports: [Int?] = []
+        var ports: [Int?] { lock.withLock { _ports } }
+        func append(_ port: Int?) { lock.withLock { _ports.append(port) } }
+    }
+
     // MARK: - Multiple entries
 
     @Test("Multiple hostnames can coexist independently")

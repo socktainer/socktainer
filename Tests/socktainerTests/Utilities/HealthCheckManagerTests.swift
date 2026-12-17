@@ -158,6 +158,35 @@ struct HealthCheckManagerTests {
         await mgr.stop(containerId: "c1")
     }
 
+    @Test("Retries of 0 falls back to the default of 3", .timeLimit(.minutes(1)))
+    func zeroRetriesUsesDefault() async {
+        let started = AsyncStream<Void>.makeStream()
+        let failProbe = AsyncStream<Void>.makeStream()
+        let mgr = HealthCheckManager(
+            probe: { _, _, _ in
+                started.continuation.yield(())
+                for await _ in failProbe.stream { break }
+                return 1
+            },
+            intervalFloorNs: 1_000_000
+        )
+        let cfg = HealthcheckConfig(
+            Test: ["CMD", "false"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 0, StartPeriod: nil)
+        await mgr.start(containerId: "c1", config: cfg)
+
+        // Each new probe starts after the previous failure was recorded and blocks until we release it.
+        var probes = started.stream.makeAsyncIterator()
+        _ = await probes.next()
+        for streak in 1...3 {
+            failProbe.continuation.yield(())
+            _ = await probes.next()
+            let health = await mgr.currentHealth(for: "c1")
+            #expect(health?.FailingStreak == streak)
+            #expect(health?.Status == (streak < 3 ? "starting" : "unhealthy"))
+        }
+        await mgr.stop(containerId: "c1")
+    }
+
     @Test("StartInterval probes during StartPeriod instead of waiting it out")
     func startIntervalProbesDuringStartPeriod() async throws {
         let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000)

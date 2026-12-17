@@ -18,6 +18,8 @@ actor ContainerExitCodeStore {
     private var pendingLaunches: [String: Int] = [:]
     /// Ids whose code predates a launch in flight: hidden until it settles.
     private var staleCodes: Set<String> = []
+    /// The code `remove` cleared for a start, which a failed start may keep (`recordFailedStart`).
+    private var cleared: [String: Int32] = [:]
 
     /// Returns the current exit-code generation token for `id`.
     func currentGeneration(id: String) -> Int {
@@ -35,6 +37,7 @@ actor ContainerExitCodeStore {
     func set(id: String, code: Int32) {
         codes[id] = code
         staleCodes.remove(id)
+        cleared.removeValue(forKey: id)
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         if let pending = waiters.removeValue(forKey: id) {
@@ -51,6 +54,19 @@ actor ContainerExitCodeStore {
     /// want an ended run's code (inspect, fallbacks after a stop).
     func lastRecorded(id: String) -> Int32? {
         codes[id]
+    }
+
+    /// For `condition=next-exit`: the generation of a code already recorded when the wait
+    /// begins, which belongs to an earlier run; nil when none is recorded.
+    func nextExitBaseline(id: String) -> Int? {
+        codes[id] == nil ? nil : generations[id, default: 0]
+    }
+
+    /// The current run's code (`get`), unless it is the one `baseline` (from
+    /// `nextExitBaseline`) marks as an earlier run's and no new run has started since.
+    func get(id: String, after baseline: Int?) -> Int32? {
+        if let baseline, generations[id, default: 0] == baseline { return nil }
+        return get(id: id)
     }
 
     /// Marks a launch of `id` in flight, before it is bootstrapped: hides the recorded code.
@@ -79,9 +95,34 @@ actor ContainerExitCodeStore {
     }
 
     func remove(id: String) {
-        codes.removeValue(forKey: id)
+        if let code = codes.removeValue(forKey: id) { cleared[id] = code }
         staleCodes.remove(id)
         generations[id, default: 0] += 1
+    }
+
+    /// Drops everything recorded for `id`: a new container reusing a deleted one's name gets
+    /// its native id, and must not report that container's exit code.
+    func forget(id: String) {
+        codes.removeValue(forKey: id)
+        staleCodes.remove(id)
+        cleared.removeValue(forKey: id)
+        generations[id, default: 0] += 1
+    }
+
+    /// Records a failed start's exit code as moby's `containerStart` does: 127 and 126 always,
+    /// a generic failure only over no earlier code or 0, else the earlier code stays. Opens a
+    /// new generation, so a `next-exit` wait that began before the start returns, and a late
+    /// waiter of an earlier run cannot overwrite it. Returns the recorded code, or nil when a
+    /// newer start has opened a generation since `generation` was read.
+    func recordFailedStart(id: String, code: Int32, generation: Int) -> Int32? {
+        guard generations[id, default: 0] == generation else { return nil }
+        let earlier = codes[id] ?? cleared[id]
+        // Not the wait-failure sentinel (-1): it stands for an unknown code, as 128 does.
+        let kept = code == ContainerStartRoute.unknownExitCode ? earlier.flatMap { $0 > 0 ? $0 : nil } : nil
+        let recorded = kept ?? code
+        generations[id, default: 0] += 1
+        set(id: id, code: recorded)
+        return recorded
     }
 
     /// Suspends until the exit code for `id` is recorded, returning the exact recorded value.
@@ -147,6 +188,8 @@ protocol ClientContainerProtocol: Sendable {
 enum ClientContainerError: Error {
     case notFound(id: String)
     case notRunning(id: String)
+    /// A restart whose start failed; `stopped`: it stopped a running container first.
+    case startFailed(underlying: any Error, stopped: Bool)
     case ambiguousId(reference: String, matches: [String])
     case unsupportedCondition(ContainerWaitCondition)
     case invalidName(String)
@@ -430,12 +473,22 @@ struct ClientContainerService: ClientContainerProtocol {
         }
     }
 
+    /// The mounts for a container rebuilt to carry `staged`, or nil when every staged file
+    /// is already mounted. A staged file never replaces a mount the client asked for, but
+    /// it does replace the generated `/.dockerenv` marker. Destinations are compared
+    /// normalized, so a client mount at `/.dockerenv/` still counts as `/.dockerenv`.
+    static func mountsWithPreStartInjections(_ mounts: [Filesystem], staged: [Filesystem]) -> [Filesystem]? {
+        let mounts = DockerEnvFile.yielding(mounts, to: staged)
+        let existing = Set(mounts.map { DockerEnvFile.normalized($0.destination) })
+        let additions = staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
+        guard !additions.isEmpty else { return nil }
+        return mounts + additions
+    }
+
     private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
         var configuration = container.configuration
-        let existing = Set(configuration.mounts.map(\.destination))
-        let additions = staged.filter { !existing.contains($0.destination) }
-        guard !additions.isEmpty else { return }
-        configuration.mounts.append(contentsOf: additions)
+        guard let mounts = Self.mountsWithPreStartInjections(configuration.mounts, staged: staged) else { return }
+        configuration.mounts = mounts
         let rebuilt = configuration
 
         let kernel = try await ClientKernel.getDefaultKernel(for: .current)
@@ -474,6 +527,7 @@ struct ClientContainerService: ClientContainerProtocol {
         let process: ClientProcess
         await ContainerExitCodeStore.shared.beginLaunch(id: container.id)
         do {
+            try DockerEnvFile.restore(for: container.configuration.mounts)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexContainerId)
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
@@ -518,6 +572,9 @@ struct ClientContainerService: ClientContainerProtocol {
             codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
             if let startError, !isBenignStartRace(startError) { throw startError }
             if launched {
+                // The attach monitor also records under the hex id, so a next-exit wait by it
+                // needs a new generation too.
+                await ContainerExitCodeStore.shared.remove(id: hexId)
                 try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
                 // An automatic restart (the restart-policy observer marks the instance
                 // pending before it calls start) must spend one unit of the same durable
@@ -636,7 +693,11 @@ struct ClientContainerService: ClientContainerProtocol {
             if wasRunning {
                 try await self.stopInternal(container: container, signal: signal, timeout: timeout)
             }
-            try await self.startInternal(container: container)
+            do {
+                try await self.startInternal(container: container)
+            } catch {
+                throw ClientContainerError.startFailed(underlying: error, stopped: wasRunning)
+            }
         }
     }
 
@@ -781,12 +842,14 @@ struct ClientContainerService: ClientContainerProtocol {
             // Wait until the init process exits and its code is recorded. For
             // `--rm` the container can be deleted the instant it exits (racing
             // the recorder), so also stop once it's gone, then grace-poll the
-            // store below.
-            while await ContainerExitCodeStore.shared.get(id: id) == nil {
+            // store below. `next-exit` skips a code an earlier run left.
+            let store = ContainerExitCodeStore.shared
+            let baseline = condition == .nextExit ? await store.nextExitBaseline(id: id) : nil
+            while await store.get(id: id, after: baseline) == nil {
                 let current = try await containerClient.withClient { try await $0.list() }.filter { $0.id == id }.first
                 if current == nil {
                     var graceTries = 0
-                    while await ContainerExitCodeStore.shared.get(id: id) == nil && graceTries < 30 {
+                    while await store.get(id: id, after: baseline) == nil && graceTries < 30 {
                         try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
                         graceTries += 1
                     }
