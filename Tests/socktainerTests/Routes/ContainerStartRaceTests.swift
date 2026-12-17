@@ -31,7 +31,7 @@ private actor ThrowingStartClient: ClientContainerProtocol {
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
     func restart(id: String, signal: String?, timeout: Int?) async throws {}
     func kill(id: String, signal: String?) async throws {}
-    func delete(id: String) async throws {}
+    func delete(id: String) async throws { snapshot = nil }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
 }
@@ -104,6 +104,16 @@ struct ContainerStartAlreadyRunningTests {
         let snapshot = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.93", network: "default", labels: [:])
         try await start(ThrowingStartClient(snapshot: snapshot, error: error, goneAfterStart: gone), id, expect: status)
     }
+
+    @Test("an --rm container removed after its network was missing stays 500")
+    func autoRemovedNoNetwork() async throws {
+        let id = "no-network-rm"
+        let snapshot = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.97", network: "default", labels: [:])
+        await ContainerInfoCache.shared.markAutoRemove(hexId: DockerContainerID.hexId(for: snapshot), nativeId: id)
+        let client = ThrowingStartClient(snapshot: snapshot, error: ContainerizationError(.notFound, message: "network default not found"))
+        try await start(client, id, expect: .internalServerError)
+        #expect(await client.snapshot == nil, "the failed start removed the --rm container")
+    }
 }
 
 /// An init process whose `start` runs `onStart`, then throws `startError`, and whose `wait`
@@ -130,6 +140,7 @@ private actor ReadsDuringStart {
 @Suite("ClientContainerService.launchBooted — a lost race to launch the init process")
 struct LaunchBootedRaceTests {
     static let lostRace = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: running")
+    static let refused = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: stopped")
 
     /// Begins the launch as `startInternal` does before bootstrap, then launches.
     private func launch(
@@ -159,8 +170,8 @@ struct LaunchBootedRaceTests {
         let seen = ReadsDuringStart()
         var process = RacingProcess(startError: startError, code: 7)
         process.onStart = {
+            await seen.record(await ContainerExitCodeStore.shared.get(id: id, after: nil))
             await seen.record(await ContainerExitCodeStore.shared.get(id: id))
-            await seen.record(await ContainerExitCodeStore.shared.lastRecorded(id: id))
         }
         try await launch(process, id)
         #expect(await seen.codes == [nil, 9])
@@ -173,7 +184,7 @@ struct LaunchBootedRaceTests {
     func failureKeepsCode(beforeStartFails: Bool) async throws {
         let id = beforeStartFails ? "launch-fails-early" : "launch-fails-start"
         await ContainerExitCodeStore.shared.set(id: id, code: 9)
-        let error = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: stopped")
+        let error = Self.refused
         let process = RacingProcess(startError: beforeStartFails ? nil : error, code: 7)
         await #expect(throws: ContainerizationError.self) {
             try await launch(process, id) { _ in if beforeStartFails { throw error } }
@@ -182,13 +193,19 @@ struct LaunchBootedRaceTests {
         await ContainerExitCodeStore.shared.remove(id: id)
     }
 
-    @Test("hands the process to a parked attach instead of failing it")
-    func keepsAttach() async throws {
-        let id = "launch-race-attach"
+    /// Parks stdio for `id` as an attach would and claims it as `startInternal` does.
+    private func parkedAttach(_ id: String) async throws -> (pipes: StdioPipes, token: UUID, claimed: StdioPipes) {
         let pipes = try #require(StdioPipes.make(.all))
         let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
         #expect(await PendingAttachStart.shared.adopt(containerId: id, token: token))
         let claimed = try #require(await PendingAttachStart.shared.claim(containerId: id))
+        return (pipes, token, claimed)
+    }
+
+    @Test("hands the process to a parked attach instead of failing it")
+    func keepsAttach() async throws {
+        let id = "launch-race-attach"
+        let (pipes, token, claimed) = try await parkedAttach(id)
         try await launch(RacingProcess(startError: Self.lostRace, code: 0), id, attached: claimed)
         let started = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
         #expect(started.id == "init")
@@ -198,12 +215,8 @@ struct LaunchBootedRaceTests {
     @Test("any other error fails the attach and the start")
     func otherErrorFails() async throws {
         let id = "launch-other-error"
-        let pipes = try #require(StdioPipes.make(.all))
-        let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
-        #expect(await PendingAttachStart.shared.adopt(containerId: id, token: token))
-        let claimed = try #require(await PendingAttachStart.shared.claim(containerId: id))
-        let error = ContainerizationError(.invalidState, message: "container expected to be in booted state, got: stopped")
-        let process = RacingProcess(startError: error, code: 0)
+        let (pipes, token, claimed) = try await parkedAttach(id)
+        let process = RacingProcess(startError: Self.refused, code: 0)
         await #expect(throws: ContainerizationError.self) {
             try await launch(process, id, attached: claimed)
         }

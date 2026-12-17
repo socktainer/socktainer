@@ -45,15 +45,14 @@ actor ContainerExitCodeStore {
         }
     }
 
-    /// The current run's exit code; nil while a launch may have replaced the recorded one.
     func get(id: String) -> Int32? {
-        staleCodes.contains(id) ? nil : codes[id]
+        codes[id]
     }
 
-    /// The last recorded exit code, even one a launch in flight may replace: for readers that
-    /// want an ended run's code (inspect, fallbacks after a stop).
-    func lastRecorded(id: String) -> Int32? {
-        codes[id]
+    /// The recorded code, unless a launch in flight may replace it: what a wait for the
+    /// current run's exit may return.
+    private func current(id: String) -> Int32? {
+        staleCodes.contains(id) ? nil : codes[id]
     }
 
     /// For `condition=next-exit`: the generation of a code already recorded when the wait
@@ -62,11 +61,11 @@ actor ContainerExitCodeStore {
         codes[id] == nil ? nil : generations[id, default: 0]
     }
 
-    /// The current run's code (`get`), unless it is the one `baseline` (from
+    /// The current run's code (`current`), unless it is the one `baseline` (from
     /// `nextExitBaseline`) marks as an earlier run's and no new run has started since.
     func get(id: String, after baseline: Int?) -> Int32? {
         if let baseline, generations[id, default: 0] == baseline { return nil }
-        return get(id: id)
+        return current(id: id)
     }
 
     /// Marks a launch of `id` in flight, before it is bootstrapped: hides the recorded code.
@@ -77,9 +76,8 @@ actor ContainerExitCodeStore {
 
     /// Settles a launch begun by `beginLaunch` and returns the generation of the current run.
     ///
-    /// A launched run clears the previous code. Once no launch is in flight, a code no launch
-    /// cleared shows again: a launch that won the race cleared it; if none did, the previous
-    /// run's code still holds.
+    /// A launched run clears the previous code. If no launch succeeded and none is in flight,
+    /// the previous code shows again.
     @discardableResult
     func endLaunch(id: String, launched: Bool) -> Int {
         let pending = pendingLaunches[id, default: 0] - 1
@@ -130,7 +128,7 @@ actor ContainerExitCodeStore {
     /// race that `wait(condition:)` is subject to under load — the recorder calls `set(id:)`
     /// with the real code once the init process exits, which resumes the waiter deterministically.
     func waitForCode(id: String) async -> Int32 {
-        if let code = get(id: id) { return code }
+        if let code = current(id: id) { return code }
         return await withCheckedContinuation { continuation in
             waiters[id, default: []].append(continuation)
         }
@@ -559,14 +557,13 @@ struct ClientContainerService: ClientContainerProtocol {
         let launched: Bool
         let codeGeneration: Int
         do {
+            var startError: (any Error)?
             do {
                 try await beforeStart(containerId)
+                try await process.start()
             } catch {
-                await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: false)
-                throw error
+                startError = error
             }
-            var startError: (any Error)?
-            do { try await process.start() } catch { startError = error }
             launched = startError == nil
             // The attach monitor also records under the hex id, so a next-exit wait by it
             // needs a new generation too.
@@ -867,7 +864,7 @@ struct ClientContainerService: ClientContainerProtocol {
             }
         }
 
-        let code = await ContainerExitCodeStore.shared.lastRecorded(id: id) ?? 0
+        let code = await ContainerExitCodeStore.shared.get(id: id) ?? 0
         return RESTContainerWait(statusCode: Int64(code))
     }
 

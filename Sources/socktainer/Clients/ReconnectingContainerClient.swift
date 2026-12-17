@@ -61,13 +61,7 @@ actor ReconnectingContainerClient<Client: Sendable> {
         }
     }
 
-    /// `ContainerClient`'s own methods (`create`, `get`, `bootstrap`, `kill`, `stop`,
-    /// `delete`, `createProcess`, `dial`, ...) wrap the XPC-layer error in an outer
-    /// `ContainerizationError(.internalError, cause: error)` before it reaches us, so the
-    /// stale-connection code is usually buried in `cause` rather than on the error we
-    /// catch directly. Walk the chain to find it, the same way apple/container's own
-    /// callers unwrap `cause` (e.g. `MachineCreate.swift`'s `error.cause as?
-    /// ContainerizationError`).
+    /// `.interrupted` anywhere in the chain: `ContainerClient` wraps the XPC-layer error.
     private static func isStaleConnection(_ error: ContainerizationError) -> Bool {
         ContainerizationError.hasCode(.interrupted, in: error)
     }

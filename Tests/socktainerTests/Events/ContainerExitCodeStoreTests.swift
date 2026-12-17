@@ -56,10 +56,10 @@ struct ContainerExitCodeStoreTests {
         await store.beginLaunch(id: "race")
         await store.beginLaunch(id: "race")
         await store.endLaunch(id: "race", launched: false)
-        #expect(await store.get(id: "race") == nil, "the other launch is still in flight")
-        #expect(await store.lastRecorded(id: "race") == 9)
+        #expect(await store.get(id: "race", after: nil) == nil, "the other launch is still in flight")
+        #expect(await store.get(id: "race") == 9)
         let generation = await store.endLaunch(id: "race", launched: true)
-        #expect(await store.get(id: "race") == nil)
+        #expect(await store.get(id: "race", after: nil) == nil)
         #expect(await store.set(id: "race", code: 3, generation: generation))
         #expect(await store.waitForCode(id: "race") == 3)
     }
@@ -71,7 +71,7 @@ struct ContainerExitCodeStoreTests {
         await store.beginLaunch(id: "won")
         await store.set(id: "won", code: 5)
         await store.endLaunch(id: "won", launched: false)
-        #expect(await store.get(id: "won") == 5)
+        #expect(await store.get(id: "won", after: nil) == 5)
     }
 
     @Test("when no start launches, the previous code shows again, also to a waiter parked meanwhile")
@@ -83,9 +83,9 @@ struct ContainerExitCodeStoreTests {
         let waiter = Task { await store.waitForCode(id: "failed") }
         try await Task.sleep(nanoseconds: 100_000_000)
         await store.endLaunch(id: "failed", launched: false)
-        #expect(await store.get(id: "failed") == nil, "the other launch is still in flight")
+        #expect(await store.get(id: "failed", after: nil) == nil, "the other launch is still in flight")
         await store.endLaunch(id: "failed", launched: false)
-        #expect(await store.get(id: "failed") == 9)
+        #expect(await store.get(id: "failed", after: nil) == 9)
         #expect(await waiter.value == 9)
     }
 }

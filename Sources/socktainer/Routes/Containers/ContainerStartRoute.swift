@@ -60,13 +60,12 @@ extension ContainerStartRoute {
                     try await client.start(id: id, detachKeys: detachKeys)
                 } catch {
                     req.logger.error("Failed to start container \(id): \(error)")
-                    await ContainerStartRoute.handleFailedStart(container: container, error: error, client: client, req: req)
                     // Something is missing: the container (removed since the lookup above, or
                     // lost by a failed pre-start rebuild), or something it needs, such as its
-                    // network or the default kernel.
-                    if ContainerStartRoute.isNotFound(error), await ContainerStartRoute.lookup(container.id, client: client) == .gone {
-                        throw Abort(.notFound, reason: "No such container: \(id)")
-                    }
+                    // network or the default kernel. Checked before an AutoRemove cleanup.
+                    let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
+                    await ContainerStartRoute.handleFailedStart(container: container, error: error, client: client, req: req)
+                    if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
                     throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) is started")

@@ -79,7 +79,7 @@ struct ContainerWaitRoute: RouteCollection {
                                 guard let container = try? await client.getContainer(id: containerId),
                                     container.status == .running
                                 else {
-                                    let code = await ContainerExitCodeStore.shared.lastRecorded(id: containerId) ?? 1
+                                    let code = await ContainerExitCodeStore.shared.get(id: containerId) ?? 1
                                     statusCode = Int64(code)
                                     break
                                 }
@@ -228,7 +228,7 @@ extension ContainerWaitRoute {
             if let exitCode = event.Actor.Attributes["exitCode"], let code = Int64(exitCode) {
                 return RESTContainerWait(statusCode: code)
             }
-            let recorded = await ContainerExitCodeStore.shared.lastRecorded(id: containerId)
+            let recorded = await ContainerExitCodeStore.shared.get(id: containerId)
             return RESTContainerWait(statusCode: Int64(recorded ?? 0))
         }
         return nil
@@ -253,7 +253,7 @@ extension ContainerWaitRoute {
                 // The container ran and is no longer running: give the recorder a moment to
                 // publish the real code before falling back to a clean exit.
                 guard await sleepUnlessCancelled(stoppedGraceNs) else { return nil }
-                let code = await ContainerExitCodeStore.shared.lastRecorded(id: containerId) ?? 0
+                let code = await ContainerExitCodeStore.shared.get(id: containerId) ?? 0
                 return RESTContainerWait(statusCode: Int64(code))
             }
             guard await sleepUnlessCancelled(waitPollIntervalNs) else { return nil }
