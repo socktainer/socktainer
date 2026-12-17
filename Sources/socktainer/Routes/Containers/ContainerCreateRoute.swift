@@ -295,12 +295,13 @@ extension ContainerCreateRoute {
             }
 
             // Handle Entrypoint and Cmd from request, following Docker semantics
-            let commandLine = ContainerCreateRoute.resolveCommandLine(
+            let (entrypoint, command) = ContainerCreateRoute.resolveEntrypointAndCmd(
                 requestEntrypoint: body.Entrypoint,
                 requestCmd: body.Cmd,
                 imageEntrypoint: imageConfig?.entrypoint,
                 imageCmd: imageConfig?.cmd
             )
+            let commandLine = entrypoint + command
 
             // Use working directory from request if provided and not empty, otherwise from image config
             let finalWorkingDirectory = (body.WorkingDir?.isEmpty == false) ? body.WorkingDir! : workingDirectory
@@ -1053,6 +1054,18 @@ extension ContainerCreateRoute {
         imageEntrypoint: [String]?,
         imageCmd: [String]?
     ) -> [String] {
+        let (entrypoint, cmd) = resolveEntrypointAndCmd(
+            requestEntrypoint: requestEntrypoint, requestCmd: requestCmd, imageEntrypoint: imageEntrypoint, imageCmd: imageCmd)
+        return entrypoint + cmd
+    }
+
+    /// `resolveCommandLine` before joining: the effective Entrypoint and Cmd.
+    static func resolveEntrypointAndCmd(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> (entrypoint: [String], cmd: [String]) {
         var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
         var cmd = requestCmd ?? []
         if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
@@ -1061,7 +1074,7 @@ extension ContainerCreateRoute {
         if entrypoint == [""] {
             entrypoint = []
         }
-        return entrypoint + cmd
+        return (entrypoint, cmd)
     }
 
     /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
