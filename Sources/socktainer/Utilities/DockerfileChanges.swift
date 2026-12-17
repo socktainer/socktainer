@@ -75,9 +75,26 @@ struct SynthesizedImageConfig: Sendable {
 enum DockerfileChangeApplier {
     static func apply(_ changes: [String], to config: inout SynthesizedImageConfig) throws {
         var cmdSet = false
-        for change in changes {
+        for change in instructions(changes) {
             try applyOne(change, to: &config, cmdSet: &cmdSet)
         }
+    }
+
+    /// moby parses the changes joined by newlines: one value may hold several
+    /// instructions, and a trailing backslash continues a line.
+    static func instructions(_ changes: [String]) -> [String] {
+        var result: [String] = []
+        var pending = ""
+        for line in changes.joined(separator: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasSuffix("\\") {
+                pending += line.dropLast()
+            } else {
+                result.append(pending + line)
+                pending = ""
+            }
+        }
+        if !pending.isEmpty { result.append(pending) }
+        return result
     }
 
     private static func applyOne(_ change: String, to config: inout SynthesizedImageConfig, cmdSet: inout Bool) throws {
@@ -115,7 +132,7 @@ enum DockerfileChangeApplier {
         }
     }
 
-    /// moby's `normalizeWorkdir`: a relative WORKDIR is joined to the current one, then cleaned.
+    /// moby's `normalizeWorkdir`: a relative WORKDIR is joined to the current one; both are cleaned.
     static func resolveWorkdir(_ requested: String, from current: String?) -> String {
         let joined = requested.hasPrefix("/") ? requested : "\(current ?? "/")/\(requested)"
         var parts: [Substring] = []

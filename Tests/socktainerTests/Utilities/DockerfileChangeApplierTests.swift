@@ -184,6 +184,15 @@ struct DockerfileChangeApplierTests {
         #expect(config.user == "app")
     }
 
+    @Test("one changes value may hold several instructions and continued lines, like moby")
+    func multiLineChanges() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["ENV A=1\nCMD [\"run\"]", "LABEL a=1 \\\n b=2"], to: &config)
+        #expect(config.env == ["A=1"])
+        #expect(config.cmd == ["run"])
+        #expect(config.labels == ["a": "1", "b": "2"])
+    }
+
     @Test("a relative WORKDIR is joined to the current one, like moby")
     func relativeWorkdir() throws {
         var config = SynthesizedImageConfig()

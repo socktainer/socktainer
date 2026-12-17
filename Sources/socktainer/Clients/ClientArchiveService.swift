@@ -537,7 +537,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// container's mounted layer. The export runs detached because it is
     /// synchronous I/O that can take minutes for large filesystems.
     func exportRootfs(container: ContainerSnapshot) async throws -> URL {
-        await flushIfRunning(container)
         let containerId = container.id
         // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
         let rootfsPath = try resolveRootfsPath(container: container)
@@ -549,6 +548,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.operationFailed(message: "\(error)")
         }
         guard staged.isEmpty else { throw ClientArchiveError.stagedCopiesPending(id: containerId) }
+        await flushIfRunning(container)
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path
