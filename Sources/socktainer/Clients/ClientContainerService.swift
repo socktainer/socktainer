@@ -568,13 +568,13 @@ struct ClientContainerService: ClientContainerProtocol {
             var startError: (any Error)?
             do { try await process.start() } catch { startError = error }
             launched = startError == nil
+            // The attach monitor also records under the hex id, so a next-exit wait by it
+            // needs a new generation too.
+            if launched { await ContainerExitCodeStore.shared.remove(id: hexId) }
             // Before the attach handoff, whose exit monitor records the new run's code.
             codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
             if let startError, !isBenignStartRace(startError) { throw startError }
             if launched {
-                // The attach monitor also records under the hex id, so a next-exit wait by it
-                // needs a new generation too.
-                await ContainerExitCodeStore.shared.remove(id: hexId)
                 try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
                 // An automatic restart (the restart-policy observer marks the instance
                 // pending before it calls start) must spend one unit of the same durable
