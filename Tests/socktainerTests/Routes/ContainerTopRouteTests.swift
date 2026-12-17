@@ -291,6 +291,14 @@ struct ContainerTopRouteTests {
         }
     }
 
+    @Test("a ps error on a stopping container is reported, not a conflict")
+    func stoppingPSFails() async throws {
+        try await top(status: .stopping, result: .success((1, Data(), "error: unknown format"))) { res in
+            #expect(res.status == .internalServerError)
+            #expect(res.body.string.contains("unknown format"))
+        }
+    }
+
     @Test("a stopping container is listed")
     func stopping() async throws {
         try await top(status: .stopping) { res in

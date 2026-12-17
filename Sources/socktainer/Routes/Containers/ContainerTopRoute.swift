@@ -103,7 +103,8 @@ struct ContainerTopRoute: RouteCollection {
 
     /// Whether a failed `ps` lost the race with a stop: the container no longer runs.
     private func stoppedSince(id: String) async -> Bool {
-        (try? await client.getContainer(id: id))?.status != .running
+        let status = (try? await client.getContainer(id: id))?.status
+        return status != .running && status != .stopping
     }
 
     func handler(_ req: Request) async throws -> RESTContainerTop {
@@ -129,6 +130,8 @@ struct ContainerTopRoute: RouteCollection {
         do {
             result = try await run(container, psArgs)
         } catch let failure as GuestCommand.Failure {
+            // A stopping VM refuses new execs.
+            if case .launch = failure, container.status == .stopping { throw notRunning(container) }
             if case .pipes = failure {} else if await stoppedSince(id: id) { throw notRunning(container) }
             var reason = "Error running ps: \(failure)"
             if case .launch = failure { reason += " (top needs /bin/sh in the container)" }
