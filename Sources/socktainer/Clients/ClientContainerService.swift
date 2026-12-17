@@ -36,8 +36,9 @@ actor ContainerExitCodeStore {
 
     func set(id: String, code: Int32) {
         codes[id] = code
-        staleCodes.remove(id)
         cleared.removeValue(forKey: id)
+        // Hidden until the launch in flight settles (`endLaunch` resumes the waiters).
+        guard !staleCodes.contains(id) else { return }
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         if let pending = waiters.removeValue(forKey: id) {
@@ -514,6 +515,7 @@ struct ClientContainerService: ClientContainerProtocol {
 
         do {
             try await prepareForStart(container: container)
+            try DockerEnvFile.restore(for: container.configuration.mounts)
         } catch {
             if let attached {
                 attached.closeAll()
@@ -524,8 +526,10 @@ struct ClientContainerService: ClientContainerProtocol {
 
         let process: ClientProcess
         await ContainerExitCodeStore.shared.beginLaunch(id: container.id)
+        // The attach monitor also records under the hex id, so a next-exit wait by it needs a
+        // new generation too.
+        await ContainerExitCodeStore.shared.remove(id: hexContainerId)
         do {
-            try DockerEnvFile.restore(for: container.configuration.mounts)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexContainerId)
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
@@ -565,9 +569,6 @@ struct ClientContainerService: ClientContainerProtocol {
                 startError = error
             }
             launched = startError == nil
-            // The attach monitor also records under the hex id, so a next-exit wait by it
-            // needs a new generation too.
-            if launched { await ContainerExitCodeStore.shared.remove(id: hexId) }
             // Before the attach handoff, whose exit monitor records the new run's code.
             codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
             if let startError, !isBenignStartRace(startError) { throw startError }

@@ -74,6 +74,21 @@ struct ContainerExitCodeStoreTests {
         #expect(await store.get(id: "won", after: nil) == 5)
     }
 
+    @Test("a code recorded while a launch is in flight stays hidden from waits until it settles")
+    func recordedDuringLaunch() async throws {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "late", code: 9)
+        await store.beginLaunch(id: "late")
+        let waiter = Task { await store.waitForCode(id: "late") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // E.g. a concurrent start that failed, or the previous run's late recorder.
+        await store.set(id: "late", code: 128)
+        #expect(await store.get(id: "late", after: nil) == nil)
+        let generation = await store.endLaunch(id: "late", launched: true)
+        await store.set(id: "late", code: 0, generation: generation)
+        #expect(await waiter.value == 0, "the launched run's code, not the one recorded meanwhile")
+    }
+
     @Test("when no start launches, the previous code shows again, also to a waiter parked meanwhile")
     func noLaunchShowsCode() async throws {
         let store = ContainerExitCodeStore()
