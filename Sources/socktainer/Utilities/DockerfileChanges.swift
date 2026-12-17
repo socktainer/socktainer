@@ -82,7 +82,7 @@ enum DockerfileChangeApplier {
 
     /// moby parses the changes joined by newlines: one value may hold several
     /// instructions, and a trailing backslash continues a line.
-    static func instructions(_ changes: [String]) -> [String] {
+    private static func instructions(_ changes: [String]) -> [String] {
         var result: [String] = []
         var pending = ""
         for line in changes.joined(separator: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
