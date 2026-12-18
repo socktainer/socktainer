@@ -5,29 +5,39 @@ import ContainerResource
 
 /// A `ClientContainerProtocol` mock that always returns the same fixed snapshot for
 /// `list`/`getContainer` and no-ops every mutating call except:
+/// - `getContainer`, which runs `onGet` first, which may throw;
 /// - `start`, which throws `startError`, or clears any stale exit code so a test's own
 ///   `ContainerExitCodeStore.shared.set(...)` starts fresh;
 /// - `restart`, which throws `restartError`;
-/// - `delete`, which throws `deleteError` or records the id.
+/// - `delete`, which throws `deleteError` or records the id;
+/// - `wait`, which throws `waitError`.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
     private let snapshot: ContainerSnapshot
     private let startError: (any Error)?
     private let restartError: (any Error)?
     private let deleteError: (any Error)?
+    private let waitError: (any Error)?
+    private let onGet: (@Sendable () async throws -> Void)?
     private(set) var deleted: [String] = []
 
     init(
         snapshot: ContainerSnapshot, startError: (any Error)? = nil, restartError: (any Error)? = nil,
-        deleteError: (any Error)? = nil
+        deleteError: (any Error)? = nil, waitError: (any Error)? = nil,
+        onGet: (@Sendable () async throws -> Void)? = nil
     ) {
         self.snapshot = snapshot
         self.startError = startError
         self.restartError = restartError
         self.deleteError = deleteError
+        self.waitError = waitError
+        self.onGet = onGet
     }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
+    func getContainer(id: String) async throws -> ContainerSnapshot? {
+        try await onGet?()
+        return snapshot
+    }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {
         if let startError { throw startError }
@@ -43,7 +53,8 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         deleted.append(id)
     }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
-        RESTContainerWait(statusCode: 0)
+        if let waitError { throw waitError }
+        return RESTContainerWait(statusCode: 0)
     }
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) {
         ([], 0)

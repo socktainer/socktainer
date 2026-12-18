@@ -70,6 +70,17 @@ actor ContainerExitCodeStore {
         generations[id, default: 0] += 1
     }
 
+    /// A start succeeded: a later failed start keeps this run's code, not the one before.
+    func started(id: String) {
+        cleared.removeValue(forKey: id)
+    }
+
+    /// Whether a failed start read at `generation` need not wait for an earlier run's code:
+    /// one is recorded or kept, or a newer start opened a generation.
+    func hasEarlierCode(id: String, generation: Int) -> Bool {
+        codes[id] != nil || cleared[id] != nil || generations[id, default: 0] != generation
+    }
+
     /// Records a failed start's exit code as moby's `containerStart` does: 127 and 126 always,
     /// a generic failure only over no earlier code or 0, else the earlier code stays. Opens a
     /// new generation, so a `next-exit` wait that began before the start returns, and a late
@@ -77,10 +88,11 @@ actor ContainerExitCodeStore {
     /// newer start has opened a generation since `generation` was read.
     func recordFailedStart(id: String, code: Int32, generation: Int) -> Int32? {
         guard generations[id, default: 0] == generation else { return nil }
-        let earlier = codes[id] ?? cleared[id]
+        var recorded = code
         // Not the wait-failure sentinel (-1): it stands for an unknown code, as 128 does.
-        let kept = code == ContainerStartRoute.unknownExitCode ? earlier.flatMap { $0 > 0 ? $0 : nil } : nil
-        let recorded = kept ?? code
+        if code == ContainerStartRoute.unknownExitCode, let earlier = codes[id] ?? cleared[id], earlier > 0 {
+            recorded = earlier
+        }
         generations[id, default: 0] += 1
         set(id: id, code: recorded)
         return recorded
@@ -511,6 +523,7 @@ struct ClientContainerService: ClientContainerProtocol {
             codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
             try await ExtraHostsFile.refresh(containerId: container.id)
             try await process.start()
+            await ContainerExitCodeStore.shared.started(id: container.id)
             try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
             // An automatic restart (the restart-policy observer marks the instance
             // pending before it calls start) must spend one unit of the same durable
@@ -530,7 +543,8 @@ struct ClientContainerService: ClientContainerProtocol {
 
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
-            await PendingAttachStart.shared.finish(containerId: container.id, result: .success(process))
+            await PendingAttachStart.shared.finish(
+                containerId: container.id, result: .success(.init(process: process, codeGeneration: codeGeneration)))
             return
         }
 

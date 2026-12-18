@@ -19,6 +19,8 @@ enum ContainerAutoRemoveCleanup {
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
         }
     ) async {
+        // First, so a failed start cannot claim the recorded `--rm` and clean up again.
+        try? await PreStartInjectionStore.shared.clear(containerId: nativeId)
         let cached = await ContainerInfoCache.shared.get(id: hexId)
         let labels = cached?.labels ?? fallbackLabels
 

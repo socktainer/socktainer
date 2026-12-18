@@ -39,6 +39,8 @@ actor PreStartInjectionStore {
     private var stagingRoot: URL?
     private var autoRemove: [String: Bool] = [:]
     private var autoRemoveURL: URL?
+    /// Containers whose recorded `autoRemove` a failed start has claimed (`claimAutoRemove`).
+    private var autoRemoveClaimed: Set<String> = []
 
     func configure(storageDirectory: URL, logger: Logger) {
         stagingRoot = storageDirectory.appendingPathComponent("socktainer-prestart")
@@ -58,7 +60,21 @@ actor PreStartInjectionStore {
     /// carry these files is rebuilt the same way.
     func rememberCreateOptions(containerId: String, autoRemove remove: Bool) throws {
         autoRemove[containerId] = remove
+        autoRemoveClaimed.remove(containerId)
         try persistCreateOptions()
+    }
+
+    enum AutoRemoveClaim { case claimed, taken, notRecorded }
+
+    /// `claimed` for one caller only when the container was created with `autoRemove`, so
+    /// concurrent failed starts remove it once.
+    func claimAutoRemove(containerId: String) -> AutoRemoveClaim {
+        guard autoRemove[containerId] == true else { return .notRecorded }
+        return autoRemoveClaimed.insert(containerId).inserted ? .claimed : .taken
+    }
+
+    func releaseAutoRemoveClaim(containerId: String) {
+        autoRemoveClaimed.remove(containerId)
     }
 
     func createOptions(containerId: String) -> ContainerCreateOptions {
@@ -154,6 +170,7 @@ actor PreStartInjectionStore {
     }
 
     func clear(containerId: String) throws {
+        autoRemoveClaimed.remove(containerId)
         if let root = containerRoot(containerId) {
             // Cleanup only: a staging directory that outlives its container is
             // reclaimed on the next stage, and refusing the delete over it would

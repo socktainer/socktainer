@@ -405,15 +405,12 @@ extension ContainerStartRoute {
             } catch {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
-                // Its exit was reported above; staying stopped, it keeps no DNS aliases. A start
-                // that threw but left it running keeps them.
-                var stopped = true
+                // Its exit was reported above; staying stopped, it keeps no DNS aliases.
                 if let exitSnapshot {
-                    stopped = await handleFailedStart(
-                        container: exitSnapshot, error: error, client: client, logger: logger, dnsServer: dnsServer,
-                        broadcaster: broadcaster)
-                }
-                if stopped, let dnsServer {
+                    await handleFailedStart(
+                        container: exitSnapshot, error: error, client: client, stoppedRun: true, logger: logger,
+                        dnsServer: dnsServer, broadcaster: broadcaster)
+                } else if let dnsServer {
                     let cached = await ContainerInfoCache.shared.get(id: nativeId)
                     ContainerAliasCleanup.unregisterAllAliases(
                         nativeId: nativeId, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
@@ -459,8 +456,8 @@ extension ContainerStartRoute {
     /// `AutoRemove` container. Apple Container removes one only after it ran, so
     /// `docker run --rm` would wait forever.
     ///
-    /// `stoppedRun`: the start followed a stop of a running container (`/restart`), whose
-    /// observer no longer cleans up after it. Returns false when the container is running.
+    /// `stoppedRun`: the start followed a run's end (`/restart`, restart policy), so this path
+    /// drops its aliases. Returns false if the container runs or a newer start took over.
     @discardableResult
     static func handleFailedStart(
         container: ContainerSnapshot,
@@ -471,46 +468,54 @@ extension ContainerStartRoute {
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?
     ) async -> Bool {
-        // No exit observer was armed for a start that failed, so this path owns the mark.
-        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
-        let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
         let hexId = DockerContainerID.hexId(for: container)
         let labels = LabelNormalization.restore(container.configuration.labels)
-        // Give the mark back when the container stays: its exit observers claim it later.
-        let keep = {
-            if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
-        }
         // Read first, so a concurrent start that succeeds (and opens a new generation) wins.
         let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-        // An error the "already running" check missed can leave the container running.
-        if await Self.lookup(container.id, client: client) == .running {
-            await keep()
+        // An error the "already running" check missed can leave the container running, and a
+        // stopping one has a run whose recorder still owns its code.
+        if await Self.lookup(container.id, client: client) == .active { return false }
+        let code = startFailureExitCode(error)
+        if waitsForStoppedRunCode(code: code, stoppedRun: stoppedRun) {
+            // The stopped run's code may still be on its way (2s at most); a generic failure keeps it.
+            for _ in 0..<20 where await !ContainerExitCodeStore.shared.hasEarlierCode(id: container.id, generation: generation) {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard
+            let recordedCode = await ContainerExitCodeStore.shared.recordFailedStart(
+                id: container.id, code: code, generation: generation)
+        else {
+            // A newer start owns the container, its aliases and its --rm mark.
             return false
         }
-        let code = await ContainerExitCodeStore.shared.recordFailedStart(
-            id: container.id, code: startFailureExitCode(error), generation: generation)
-        if let code {
-            // Survives a daemon restart, as a run's exit code does.
-            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
-        }
+        // Survives a daemon restart, as a run's exit code does.
+        try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: recordedCode)
         if stoppedRun, let dnsServer {
-            // It stays stopped, so it keeps no DNS aliases. Its `die` comes from
-            // `ExternalEventWatcher`, which sees the running container stop.
+            // It stays stopped, so it keeps no DNS aliases.
             let cached = await ContainerInfoCache.shared.get(id: container.id)
             ContainerAliasCleanup.unregisterAllAliases(
                 nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
         }
+        // No exit observer was armed for a start that failed, so this path owns the mark. The
+        // recorded option decides when there is one, so only one request removes it and emits
+        // `destroy`; the cache mark goes too, so exit observers leave it alone.
+        let claim = await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id)
+        if claim == .taken { return true }
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
+        let recorded = claim == .claimed
         guard marked || recorded else { return true }
         do {
             try await client.delete(id: container.id)
         } catch ClientContainerError.notFound {
             // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
-            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
         } catch {
             // The native delete may have succeeded before a later cleanup step threw.
             if await Self.lookup(container.id, client: client) != .gone {
                 logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
-                await keep()
+                // Give the claims back: its exit observers claim it later.
+                if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
+                if recorded { await PreStartInjectionStore.shared.releaseAutoRemoveClaim(containerId: container.id) }
                 return true
             }
         }
@@ -535,13 +540,18 @@ extension ContainerStartRoute {
             broadcaster: req.application.storage[EventBroadcasterKey.self])
     }
 
-    enum Presence { case running, present, gone }
+    /// Only a generic failure keeps an earlier code, so only it waits for a stopped run's.
+    static func waitsForStoppedRunCode(code: Int32, stoppedRun: Bool) -> Bool {
+        stoppedRun && code == unknownExitCode
+    }
 
-    /// Whether a container is still there; a lookup that fails for another reason counts as present.
+    /// `active`: running or stopping. `present`: stopped, or the lookup failed for another reason.
+    enum Presence { case active, present, gone }
+
     static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
         do {
             guard let snapshot = try await client.getContainer(id: id) else { return .gone }
-            return snapshot.status == .running ? .running : .present
+            return snapshot.status == .running || snapshot.status == .stopping ? .active : .present
         } catch ClientContainerError.notFound {
             return .gone
         } catch {
