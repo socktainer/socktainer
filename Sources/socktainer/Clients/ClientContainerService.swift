@@ -14,6 +14,10 @@ actor ContainerExitCodeStore {
     private var codes: [String: Int32] = [:]
     private var waiters: [String: [CheckedContinuation<Int32, Never>]] = [:]
     private var generations: [String: Int] = [:]
+    /// Launches of `id` in flight.
+    private var pendingLaunches: [String: Int] = [:]
+    /// Ids whose code predates a launch in flight: hidden until it settles.
+    private var staleCodes: Set<String> = []
     /// The code `remove` cleared for a start, which a failed start may keep (`recordFailedStart`).
     private var cleared: [String: Int32] = [:]
 
@@ -33,6 +37,8 @@ actor ContainerExitCodeStore {
     func set(id: String, code: Int32) {
         codes[id] = code
         cleared.removeValue(forKey: id)
+        // Hidden until the launch in flight settles (`endLaunch` resumes the waiters).
+        guard !staleCodes.contains(id) else { return }
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         if let pending = waiters.removeValue(forKey: id) {
@@ -44,21 +50,52 @@ actor ContainerExitCodeStore {
         codes[id]
     }
 
+    /// The recorded code, unless a launch in flight may replace it: what a wait for the
+    /// current run's exit may return.
+    private func current(id: String) -> Int32? {
+        staleCodes.contains(id) ? nil : codes[id]
+    }
+
     /// For `condition=next-exit`: the generation of a code already recorded when the wait
     /// begins, which belongs to an earlier run; nil when none is recorded.
     func nextExitBaseline(id: String) -> Int? {
         codes[id] == nil ? nil : generations[id, default: 0]
     }
 
-    /// The recorded code, unless it is the one `baseline` (from `nextExitBaseline`) marks as
-    /// an earlier run's and no new run has started since.
+    /// The current run's code (`current`), unless it is the one `baseline` (from
+    /// `nextExitBaseline`) marks as an earlier run's and no new run has started since.
     func get(id: String, after baseline: Int?) -> Int32? {
         if let baseline, generations[id, default: 0] == baseline { return nil }
-        return codes[id]
+        return current(id: id)
+    }
+
+    /// Marks a launch of `id` in flight, before it is bootstrapped: hides the recorded code.
+    func beginLaunch(id: String) {
+        pendingLaunches[id, default: 0] += 1
+        if codes[id] != nil { staleCodes.insert(id) }
+    }
+
+    /// Settles a launch begun by `beginLaunch` and returns the generation of the current run.
+    ///
+    /// A launched run clears the previous code. If no launch succeeded and none is in flight,
+    /// the previous code shows again.
+    @discardableResult
+    func endLaunch(id: String, launched: Bool) -> Int {
+        let pending = pendingLaunches[id, default: 0] - 1
+        pendingLaunches[id] = pending > 0 ? pending : nil
+        if launched {
+            remove(id: id)
+        } else if pending <= 0, staleCodes.remove(id) != nil, let code = codes[id],
+            let waiting = waiters.removeValue(forKey: id)
+        {
+            for continuation in waiting { continuation.resume(returning: code) }
+        }
+        return generations[id, default: 0]
     }
 
     func remove(id: String) {
         if let code = codes.removeValue(forKey: id) { cleared[id] = code }
+        staleCodes.remove(id)
         generations[id, default: 0] += 1
     }
 
@@ -66,6 +103,7 @@ actor ContainerExitCodeStore {
     /// its native id, and must not report that container's exit code.
     func forget(id: String) {
         codes.removeValue(forKey: id)
+        staleCodes.remove(id)
         cleared.removeValue(forKey: id)
         generations[id, default: 0] += 1
     }
@@ -91,7 +129,7 @@ actor ContainerExitCodeStore {
     /// race that `wait(condition:)` is subject to under load — the recorder calls `set(id:)`
     /// with the real code once the init process exits, which resumes the waiter deterministically.
     func waitForCode(id: String) async -> Int32 {
-        if let code = codes[id] { return code }
+        if let code = current(id: id) { return code }
         return await withCheckedContinuation { continuation in
             waiters[id, default: []].append(continuation)
         }
@@ -477,6 +515,7 @@ struct ClientContainerService: ClientContainerProtocol {
 
         do {
             try await prepareForStart(container: container)
+            try DockerEnvFile.restore(for: container.configuration.mounts)
         } catch {
             if let attached {
                 attached.closeAll()
@@ -486,57 +525,81 @@ struct ClientContainerService: ClientContainerProtocol {
         }
 
         let process: ClientProcess
+        await ContainerExitCodeStore.shared.beginLaunch(id: container.id)
+        // The attach monitor also records under the hex id, so a next-exit wait by it needs a
+        // new generation too.
+        await ContainerExitCodeStore.shared.remove(id: hexContainerId)
         do {
-            try DockerEnvFile.restore(for: container.configuration.mounts)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexContainerId)
             process = try await containerClient.withClient { try await $0.bootstrap(id: container.id, stdio: stdio) }
         } catch {
+            await ContainerExitCodeStore.shared.endLaunch(id: container.id, launched: false)
             if let attached {
-                attached.closeAll()
+                // `bootstrap` hands the fds to the XPC message, which closes its copies, before
+                // anything can fail; closing them again could close a reused fd.
+                attached.closeAfterHandoff()
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             // A container that is already booted was started by an earlier request.
-            if Self.isAlreadyStarted(error) { return }
+            if isBenignStartRace(error) { return }
             throw error
         }
 
+        try await Self.launchBooted(process, containerId: container.id, hexId: hexContainerId, attached: attached)
+    }
+
+    /// Starts a booted container's init process, settles the caller's `beginLaunch`, and has
+    /// the attach stream (`attached`) or a background waiter record its exit code. A start
+    /// that loses the race leaves the winner's run alone. `beforeStart` is for tests.
+    static func launchBooted(
+        _ process: any ClientProcess,
+        containerId: String,
+        hexId: String,
+        attached: StdioPipes?,
+        beforeStart: (String) async throws -> Void = { try await ExtraHostsFile.refresh(containerId: $0) }
+    ) async throws {
+        let launched: Bool
         let codeGeneration: Int
         do {
-            // Clear any exit code recorded by a previous run of this container so
-            // /wait blocks for the new init process rather than immediately
-            // returning the stale code (e.g. after a restart).
-            await ContainerExitCodeStore.shared.remove(id: container.id)
-            // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
-            await ContainerExitCodeStore.shared.remove(id: hexContainerId)
-            codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-            try await ExtraHostsFile.refresh(containerId: container.id)
-            try await process.start()
-            try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
-            // An automatic restart (the restart-policy observer marks the instance
-            // pending before it calls start) must spend one unit of the same durable
-            // budget instead of resetting it, so the retry count survives this daemon.
-            if await ContainerRestartState.shared.isPendingRestart(id: container.id) {
-                let attempt = await ContainerRestartState.shared.count(id: container.id)
-                try? await RestartPolicyOverrideStore.shared.recordRestarted(id: hexContainerId, attempt: attempt)
+            var startError: (any Error)?
+            do {
+                try await beforeStart(containerId)
+                try await process.start()
+            } catch {
+                startError = error
+            }
+            launched = startError == nil
+            // Before the attach handoff, whose exit monitor records the new run's code.
+            codeGeneration = await ContainerExitCodeStore.shared.endLaunch(id: containerId, launched: launched)
+            if let startError, !isBenignStartRace(startError) { throw startError }
+            if launched {
+                try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexId)
+                // An automatic restart (the restart-policy observer marks the instance
+                // pending before it calls start) must spend one unit of the same durable
+                // budget instead of resetting it, so the retry count survives this daemon.
+                if await ContainerRestartState.shared.isPendingRestart(id: containerId) {
+                    let attempt = await ContainerRestartState.shared.count(id: containerId)
+                    try? await RestartPolicyOverrideStore.shared.recordRestarted(id: hexId, attempt: attempt)
+                }
             }
         } catch {
             if let attached {
                 attached.closeAfterHandoff()
-                await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
+                await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
             }
-            if Self.isAlreadyStarted(error) { return }
             throw error
         }
 
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
-            await PendingAttachStart.shared.finish(containerId: container.id, result: .success(process))
+            await PendingAttachStart.shared.finish(containerId: containerId, result: .success(process))
             return
         }
+        // The winner's waiter records this run's exit.
+        guard launched else { return }
 
         // Wait for the init process in the background so we can capture its
         // real exit code without blocking the /start response.
-        let containerId = container.id
         let exitLogger = Logger(label: "socktainer.exitcode")
         Task.detached {
             let code = await ContainerExitCodeStore.resolveExitCode(logger: exitLogger) {
@@ -547,13 +610,8 @@ struct ClientContainerService: ClientContainerProtocol {
             guard await ContainerExitCodeStore.shared.set(id: containerId, code: code, generation: codeGeneration) else {
                 return
             }
-            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexContainerId, code: code)
+            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
         }
-    }
-
-    private static func isAlreadyStarted(_ error: Error) -> Bool {
-        let errorMessage = error.localizedDescription
-        return errorMessage.contains("booted") || errorMessage.contains("expected to be in created state")
     }
 
     func stop(id: String, signal: String?, timeout: Int?) async throws {

@@ -48,6 +48,61 @@ struct ContainerExitCodeStoreTests {
         let code = await waiter.value
         #expect(code == 42, "must deliver the recorded code, not a 0 fallback")
     }
+
+    @Test("a start that loses to a concurrent launch waits for that run's code, not the previous one")
+    func concurrentLaunches() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "race", code: 9)
+        await store.beginLaunch(id: "race")
+        await store.beginLaunch(id: "race")
+        await store.endLaunch(id: "race", launched: false)
+        #expect(await store.get(id: "race", after: nil) == nil, "the other launch is still in flight")
+        #expect(await store.get(id: "race") == 9)
+        let generation = await store.endLaunch(id: "race", launched: true)
+        #expect(await store.get(id: "race", after: nil) == nil)
+        #expect(await store.set(id: "race", code: 3, generation: generation))
+        #expect(await store.waitForCode(id: "race") == 3)
+    }
+
+    @Test("a start that does not launch keeps a code the running run recorded meanwhile")
+    func keepsCodeRecordedMeanwhile() async {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "won", code: 9)
+        await store.beginLaunch(id: "won")
+        await store.set(id: "won", code: 5)
+        await store.endLaunch(id: "won", launched: false)
+        #expect(await store.get(id: "won", after: nil) == 5)
+    }
+
+    @Test("a code recorded while a launch is in flight stays hidden from waits until it settles")
+    func recordedDuringLaunch() async throws {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "late", code: 9)
+        await store.beginLaunch(id: "late")
+        let waiter = Task { await store.waitForCode(id: "late") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // E.g. a concurrent start that failed, or the previous run's late recorder.
+        await store.set(id: "late", code: 128)
+        #expect(await store.get(id: "late", after: nil) == nil)
+        let generation = await store.endLaunch(id: "late", launched: true)
+        await store.set(id: "late", code: 0, generation: generation)
+        #expect(await waiter.value == 0, "the launched run's code, not the one recorded meanwhile")
+    }
+
+    @Test("when no start launches, the previous code shows again, also to a waiter parked meanwhile")
+    func noLaunchShowsCode() async throws {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "failed", code: 9)
+        await store.beginLaunch(id: "failed")
+        await store.beginLaunch(id: "failed")
+        let waiter = Task { await store.waitForCode(id: "failed") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await store.endLaunch(id: "failed", launched: false)
+        #expect(await store.get(id: "failed", after: nil) == nil, "the other launch is still in flight")
+        await store.endLaunch(id: "failed", launched: false)
+        #expect(await store.get(id: "failed", after: nil) == 9)
+        #expect(await waiter.value == 9)
+    }
 }
 
 private struct WaitError: Error {}
