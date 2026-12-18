@@ -11,9 +11,14 @@ actor ExecManager {
 
     struct ExecConfig {
         // The container's native id (`ContainerSnapshot.id`), whatever reference
-        // the client created the exec with (a name, a Docker id or a prefix of one),
-        // so `ids(containerId:)` finds it from any of them.
+        // the client created the exec with (a name, a Docker id or a prefix of one):
+        // what start looks the container up by, and what `removeAll` forgets.
         let containerId: String
+        // The container's Docker id (`DockerContainerID.hexId(for:)`), which changes
+        // when a container is recreated under the same name: what exec inspect
+        // reports as `ContainerID`, what `ids(dockerContainerId:)` lists by, and what
+        // start checks, so an exec never runs in a replacement of its container.
+        let dockerContainerId: String
         let cmd: [String]
         let attachStdin: Bool
         let attachStdout: Bool
@@ -28,6 +33,9 @@ actor ExecManager {
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    // Execs whose exit code is only `recordStall`'s provisional -1: their process
+    // has not been seen to exit, so they stay in their container's `ExecIDs`.
+    private var stalledIds: Set<String> = []
     // Creation order, so a container's exec IDs are listed oldest first.
     private var order: [String] = []
 
@@ -41,20 +49,29 @@ actor ExecManager {
     // The container's exec instances that have not exited — created or running —
     // oldest first: what Docker reports as a container's `ExecIDs` on inspect,
     // moby dropping an exec from its container's list as soon as it exits (the
-    // exec itself stays inspectable through GET /exec/{id}/json). `containerId`
-    // is the native id the exec was stored under (see `ExecConfig.containerId`).
-    func ids(containerId: String) -> [String] {
+    // exec itself stays inspectable through GET /exec/{id}/json). Listed by Docker
+    // id, so a replacement container under the same name lists none of the old
+    // one's execs.
+    func ids(dockerContainerId: String) -> [String] {
         order.filter { id in
-            storage[id]?.containerId == containerId && exitCodes[id] == nil
+            storage[id]?.dockerContainerId == dockerContainerId
+                && (exitCodes[id] == nil || stalledIds.contains(id))
         }
     }
 
     // Forgets every exec of a removed container: nothing can start or inspect
     // them any more, and without this their entries would outlive it forever.
+    // Takes the native id, the one thing the delete knows the container by.
     func removeAll(containerId: String) {
-        for id in order where storage[id]?.containerId == containerId {
-            remove(id: id)
+        let removed = Set(order.filter { storage[$0]?.containerId == containerId })
+        guard !removed.isEmpty else { return }
+        for id in removed {
+            storage.removeValue(forKey: id)
+            exitCodes.removeValue(forKey: id)
+            startedIds.remove(id)
+            stalledIds.remove(id)
         }
+        order.removeAll { removed.contains($0) }
     }
 
     func get(id: String) -> ExecConfig? {
@@ -66,6 +83,7 @@ actor ExecManager {
         order.removeAll { $0 == id }
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
+        stalledIds.remove(id)
     }
 
     // Marks an exec as started. Returns false if it doesn't exist or was already
@@ -86,6 +104,15 @@ actor ExecManager {
     // closes to read the exit code, so the exec entry must outlive the stream.
     func setExitCode(id: String, code: Int32) {
         exitCodes[id] = code
+        stalledIds.remove(id)
+    }
+
+    // The process's exit has not been observed in time: GET /exec/{id}/json
+    // reads a provisional -1, but the exec stays in its container's `ExecIDs`
+    // until `setExitCode` records the real exit.
+    func setStalled(id: String) {
+        exitCodes[id] = -1
+        stalledIds.insert(id)
     }
 
     func exitCode(id: String) -> Int32? {
@@ -188,7 +215,7 @@ struct ExecRoute: RouteCollection {
                 OpenStderr: config.attachStderr,
                 OpenStdout: config.attachStdout,
                 CanRemove: true,
-                ContainerID: config.containerId,
+                ContainerID: config.dockerContainerId,
                 DetachKeys: "",
                 Pid: nil
             )
@@ -250,6 +277,7 @@ struct ExecRoute: RouteCollection {
 
             let config = ExecManager.ExecConfig(
                 containerId: container.id,
+                dockerContainerId: DockerContainerID.hexId(for: container),
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,
@@ -306,10 +334,14 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "Exec process not found")
             }
 
-            guard let container = try await client.getContainer(id: config.containerId) else {
+            // The exec's container is gone if its name now holds another container:
+            // the exec must not run in the replacement.
+            guard let container = try await client.getContainer(id: config.containerId),
+                DockerContainerID.hexId(for: container) == config.dockerContainerId
+            else {
                 // Docker phrasing ("No such container: <id>") is load-bearing — see the
                 // matching comment in ContainerInspectRoute.
-                throw Abort(.notFound, reason: "No such container: \(config.containerId)")
+                throw Abort(.notFound, reason: "No such container: \(config.dockerContainerId)")
             }
 
             try client.enforceContainerRunning(container: container)
@@ -751,7 +783,7 @@ struct ExecRoute: RouteCollection {
                                 // the client's GET /exec/{id}/json a provisional -1, but keep the
                                 // process registered (resize/kill) and emit no exec_die until the
                                 // exit is observed and recordExit runs.
-                                await ExecManager.shared.setExitCode(id: execId, code: -1)
+                                await ExecManager.shared.setStalled(id: execId)
                             },
                             flush: { await ExecRoute.flushHijackedOutput(channel) },
                             close: { try? await channel.close() }

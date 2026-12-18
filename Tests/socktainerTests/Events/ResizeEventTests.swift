@@ -95,7 +95,7 @@ struct ResizeEventTests {
     func execResizeStaysSilent() async throws {
         let execId = await ExecManager.shared.create(
             config: ExecManager.ExecConfig(
-                containerId: "resize-exec-ctr", cmd: ["sh"],
+                containerId: "resize-exec-ctr", dockerContainerId: "resize-exec-ctr", cmd: ["sh"],
                 attachStdin: false, attachStdout: true, attachStderr: true,
                 tty: true, detach: false, env: [], user: nil, workingDir: nil
             ))

@@ -8,9 +8,16 @@ import VaporTesting
 
 @testable import socktainer
 
-private func execConfig(containerId: String, cmd: [String] = ["sleep", "infinity"]) -> ExecManager.ExecConfig {
+/// An exec of the container `makeSnapshot(id: containerId)` builds, unless
+/// `dockerContainerId` names another instance of it.
+private func execConfig(
+    containerId: String,
+    dockerContainerId: String? = nil,
+    cmd: [String] = ["sleep", "infinity"]
+) -> ExecManager.ExecConfig {
     ExecManager.ExecConfig(
         containerId: containerId,
+        dockerContainerId: dockerContainerId ?? DockerContainerID.hexId(for: makeSnapshot(id: containerId)),
         cmd: cmd,
         attachStdin: false,
         attachStdout: true,
@@ -134,6 +141,14 @@ struct ExecIDsTests {
             }
             #expect(await ExecManager.shared.get(id: execId)?.containerId == id)
             try #expect(await inspectExecIDs(app, id) == [execId])
+
+            // Exec inspect reports the container's Docker id, as moby does, not
+            // the native name nor the reference the exec was created with.
+            try await app.testing().test(.GET, "/v1.51/exec/\(execId)/json") { res async throws in
+                #expect(res.status == .ok)
+                let body = try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any]
+                #expect(body?["ContainerID"] as? String == DockerContainerID.hexId(for: makeSnapshot(id: id)))
+            }
             await ExecManager.shared.remove(id: execId)
         }
     }
@@ -148,13 +163,76 @@ struct ExecIDsTests {
         await #expect(throws: DeleteFailed.self) {
             try await ClientContainerService.deleteNative(nativeId: id) { throw DeleteFailed() }
         }
-        #expect(await ExecManager.shared.ids(containerId: id) == [execId])
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)) == [execId])
 
         try await ClientContainerService.deleteNative(nativeId: id) {}
-        #expect(await ExecManager.shared.ids(containerId: id).isEmpty)
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
         #expect(await ExecManager.shared.get(id: execId) == nil)
-        #expect(await ExecManager.shared.ids(containerId: "execids-kept") == [other])
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId("execids-kept")) == [other])
 
         await ExecManager.shared.remove(id: other)
     }
+
+    @Test("Deleting a container forgets all its execs, started, exited or not")
+    func deleteForgetsManyExecs() async throws {
+        let id = "execids-deleted-many"
+        var execIds: [String] = []
+        for index in 0..<50 {
+            let execId = await ExecManager.shared.create(config: execConfig(containerId: id))
+            if index.isMultiple(of: 2) { _ = await ExecManager.shared.markStarted(id: execId) }
+            if index.isMultiple(of: 3) { await ExecManager.shared.setExitCode(id: execId, code: 0) }
+            execIds.append(execId)
+        }
+        let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept-many"))
+
+        try await ClientContainerService.deleteNative(nativeId: id) {}
+        for execId in execIds { #expect(await ExecManager.shared.get(id: execId) == nil) }
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId("execids-kept-many")) == [other])
+
+        await ExecManager.shared.remove(id: other)
+    }
+
+    @Test("An exec whose exit only stalled stays listed until its real exit is recorded")
+    func stalledExecStaysListed() async throws {
+        let id = "execids-stalled"
+        let execId = await ExecManager.shared.create(config: execConfig(containerId: id))
+        _ = await ExecManager.shared.markStarted(id: execId)
+
+        // The provisional -1 is what GET /exec/{id}/json reads meanwhile.
+        await ExecManager.shared.setStalled(id: execId)
+        #expect(await ExecManager.shared.exitCode(id: execId) == -1)
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)) == [execId])
+
+        await ExecManager.shared.setExitCode(id: execId, code: 0)
+        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
+
+        await ExecManager.shared.remove(id: execId)
+    }
+
+    @Test("An exec of an earlier container under the same name is neither listed nor started in the replacement")
+    func execOfReplacedContainer() async throws {
+        let id = "execids-replaced"
+        let execId = await ExecManager.shared.create(
+            config: execConfig(containerId: id, dockerContainerId: String(repeating: "0", count: 64)))
+
+        try await withRoutes(container: makeSnapshot(id: id)) { app in
+            #expect(try await inspectExecIDs(app, id) == nil)
+            try await app.testing().test(
+                .POST, "/v1.51/exec/\(execId)/start",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Detach":true}"#)
+            ) { res async throws in
+                #expect(res.status == .notFound)
+            }
+        }
+        // Not marked started: the start was refused before anything ran.
+        #expect(await ExecManager.shared.markStarted(id: execId))
+
+        await ExecManager.shared.remove(id: execId)
+    }
+}
+
+private func dockerId(_ nativeId: String) -> String {
+    DockerContainerID.hexId(for: makeSnapshot(id: nativeId))
 }

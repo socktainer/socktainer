@@ -9,7 +9,7 @@ struct ExecExitCodeWaitTests {
     private func makeStartedExec() async -> String {
         let execId = await ExecManager.shared.create(
             config: ExecManager.ExecConfig(
-                containerId: "devcontainer-lifecycle",
+                containerId: "devcontainer-lifecycle", dockerContainerId: "devcontainer-lifecycle",
                 cmd: ["sh", "-c", "exit 42"],
                 attachStdin: false,
                 attachStdout: true,

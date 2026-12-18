@@ -86,7 +86,7 @@ extension ContainerInspectRoute {
 
             // The execs created through this API and not exited yet, which clients
             // look up one by one with GET /exec/{id}/json.
-            let execIDs = await ExecManager.shared.ids(containerId: container.id)
+            let execIDs = await ExecManager.shared.ids(dockerContainerId: DockerContainerID.hexId(for: container))
 
             // uniquingKeysWith rather than uniqueKeysWithValues: one container port published on several host ports
             // (`-p 27017:27017 -p 27018:27017`) repeats the key, and a duplicate would trap and take down the daemon.
