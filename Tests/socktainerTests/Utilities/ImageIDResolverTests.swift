@@ -1,4 +1,7 @@
+import ContainerAPIClient
 import ContainerPersistence
+import ContainerResource
+import ContainerizationError
 import ContainerizationOCI
 import Testing
 
@@ -156,5 +159,78 @@ struct ImageIDResolverTests {
         #expect(!ImageIDResolver.repositoryMatches("registry.example.com/team/app", "docker.io/team/app:latest"))
         #expect(!ImageIDResolver.repositoryMatches("docker.io/team/app", "registry.example.com/team/app:latest"))
         #expect(ImageIDResolver.repositoryMatches("docker.io/team/app", "team/app:latest"))
+    }
+
+    // MARK: - canonical key preference
+
+    static let config = ContainerSystemConfig()
+
+    private static func stored(_ reference: String, digest: String, annotated name: String) -> ClientImage {
+        ClientImage(
+            description: ImageDescription(
+                reference: reference,
+                descriptor: Descriptor(
+                    mediaType: "application/vnd.oci.image.index.v1+json", digest: digest, size: 0,
+                    annotations: [AnnotationKeys.containerizationImageName: name]
+                )
+            )
+        )
+    }
+
+    @Test("a moved tag selects its new image, not the backup that inherited its name")
+    func movedTag() async throws {
+        let latest = "docker.io/library/foo:latest"
+        let backup = Self.stored("docker.io/library/foo:bad", digest: Self.image.digest, annotated: latest)
+        let current = Self.stored(latest, digest: "sha256:\(Self.indexHex)", annotated: "docker.io/library/foo:good")
+        let images = [backup, current]
+        for input in ["foo", "foo:latest", latest] {
+            let image = try await ImageIDResolver.get(input, containerSystemConfig: Self.config) { images }
+            #expect(image.reference == latest)
+            #expect(image.digest == current.digest)
+        }
+        let saved = try await ImageIDResolver.resolve("foo:bad", containerSystemConfig: Self.config) { images }
+        #expect(saved.image.digest == backup.digest)
+    }
+
+    @Test("a repository digest still selects the saved image regardless of its tag")
+    func savedDigest() async throws {
+        let backup = Self.stored("docker.io/library/foo:bad", digest: Self.image.digest, annotated: "docker.io/library/foo:latest")
+        let resolved = try await ImageIDResolver.resolve("foo@\(Self.image.digest)", containerSystemConfig: Self.config) { [backup] }
+        #expect(resolved.byID)
+        #expect(resolved.image.reference == backup.reference)
+    }
+
+    @Test("a legacy library-prefixed key accepts the implicit latest tag")
+    func libraryAlias() async throws {
+        let legacy = Self.stored("library/foo:latest", digest: Self.image.digest, annotated: "library/foo:latest")
+        let resolved = try await ImageIDResolver.resolve("library/foo", containerSystemConfig: Self.config) { [legacy] }
+        #expect(resolved.image.reference == legacy.reference)
+    }
+
+    @Test("removing a moved tag does not expose the backup to a second delete")
+    func removedTag() async throws {
+        let latest = "docker.io/library/foo:latest"
+        let backup = Self.stored("docker.io/library/foo:bad", digest: Self.image.digest, annotated: latest)
+        do {
+            _ = try await ImageIDResolver.resolve(latest, containerSystemConfig: Self.config) { [backup] }
+            Issue.record("deleted tag still resolved")
+        } catch let error as ContainerizationError {
+            #expect(error.isCode(.notFound))
+        }
+    }
+
+    @Test("a legacy short key resolves alone but never shadows a canonical key")
+    func legacyShortKey() async throws {
+        let short = "docker-mongodb:latest"
+        let full = "docker.io/library/\(short)"
+        let legacy = Self.stored(short, digest: Self.image.digest, annotated: short)
+        let current = Self.stored(full, digest: "sha256:\(Self.indexHex)", annotated: full)
+        for input in ["docker-mongodb", short, full] {
+            let alone = try await ImageIDResolver.resolve(input, containerSystemConfig: Self.config) { [legacy] }
+            #expect(alone.image.digest == legacy.digest)
+            let both = try await ImageIDResolver.resolve(input, containerSystemConfig: Self.config) { [legacy, current] }
+            #expect(both.image.digest == current.digest)
+            #expect(!both.byID)
+        }
     }
 }

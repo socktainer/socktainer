@@ -9,6 +9,8 @@ import Foundation
 import Logging
 import Vapor
 
+import struct ContainerizationOCI.Image
+
 struct ContainerCreateRoute: RouteCollection {
     /// Docker Engine's message for a duplicate container name. Testcontainers only switches to reuse
     /// when the error matches `[Tt]he container name .* is already in use by .*`.
@@ -166,43 +168,37 @@ extension ContainerCreateRoute {
             // Validate the requested platform only if provided
             var requestedPlatform = try Platform(from: containerPlatform)
 
-            // Check if image exists locally; resolve an image ID to its reference
-            let imageReference: String
+            let localImage: ClientImage
             do {
-                imageReference = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig).reference
+                localImage = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig)
             } catch {
                 throw ContainerCreateRoute.imageExistenceError(error, image: body.Image)
             }
 
-            // Fetch the image; on arm64 hosts fall back to amd64 (Rosetta) when no arm64
-            // variant is available. Cases handled (see RosettaFallback.shouldRetryAsAmd64):
-            //   1. Image not cached: the pull fails with "does not support required platforms"
-            //   2. Image cached as amd64: fetch's config(for: arm64) fails with "platform linux/arm64"
-            //   3. Fetch returns the cached image anyway: config(for: arm64) is checked below
-            // containerConfiguration.rosetta is set below when requestedPlatform becomes amd64.
-            var img: ClientImage
-            do {
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: requestedPlatform,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                if requestedPlatform.architecture == "arm64",
-                    (try? await img.config(for: requestedPlatform)) == nil
-                {
-                    throw ContainerizationError(.unsupported, message: "platform \(requestedPlatform.description)")
+            // ClientImage.fetch looks the tag up again by annotation, which can select a backup
+            // after a retag. Use the resolved image directly, pulling only for missing content.
+            func loadImage(for platform: Platform) async throws -> (ClientImage, ContainerizationOCI.Image) {
+                do {
+                    return (localImage, try await localImage.config(for: platform))
+                } catch let error as ContainerizationError where error.isCode(.notFound) {
+                    let pulled = try await ClientImage.pull(
+                        reference: localImage.reference,
+                        platform: platform,
+                        scheme: RegistryScheme.scheme(forReference: localImage.reference, internalDnsDomain: systemConfig.dns.domain),
+                        containerSystemConfig: systemConfig
+                    )
+                    return (pulled, try await pulled.config(for: platform))
                 }
-            } catch let fetchError where RosettaFallback.shouldRetryAsAmd64(fetchError, requested: requestedPlatform) {
-                let amd64 = RosettaFallback.amd64(like: requestedPlatform)
+            }
+
+            let img: ClientImage
+            let config: ContainerizationOCI.Image
+            do {
+                (img, config) = try await loadImage(for: requestedPlatform)
+            } catch let error where RosettaFallback.shouldRetryAsAmd64(error, requested: requestedPlatform) {
                 req.logger.info("\(body.Image) has no arm64 variant — falling back to amd64 (Rosetta)")
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: amd64,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                requestedPlatform = amd64
+                requestedPlatform = RosettaFallback.amd64(like: requestedPlatform)
+                (img, config) = try await loadImage(for: requestedPlatform)
             }
 
             // Unpack a fetched image before use
@@ -221,7 +217,7 @@ extension ContainerCreateRoute {
             _ = try await initImage.getCreateSnapshot(
                 platform: .current)
 
-            let imageConfig = try await img.config(for: requestedPlatform).config
+            let imageConfig = config.config
             let rawImageConfig = try await ImageVolumeConfiguration.read(image: img, platform: requestedPlatform)
             let imageVolumes = rawImageConfig?.Volumes
 
