@@ -142,3 +142,62 @@ struct AppleContainerCompatibilityActionTests {
         }
     }
 }
+
+@Suite("Apple Container check-only outcome")
+struct AppleContainerCheckOnlyOutcomeTests {
+
+    @Test("a matching version reports both versions and exits 0")
+    func compatible() async {
+        let required = getAppleContainerVersion()
+        let outcome = await AppleContainerVersionCheck.checkOnlyOutcome {
+            "container-apiserver version \(required) (build: release, commit: abc1234)"
+        }
+
+        #expect(outcome.exitCode == 0)
+        #expect(outcome.message.contains("requires \(required)"))
+        #expect(outcome.message.contains("reports \(required)"))
+    }
+
+    @Test("a version mismatch reports both versions and exits 1")
+    func incompatible() async {
+        let outcome = await AppleContainerVersionCheck.checkOnlyOutcome {
+            "container-apiserver version 99.0.0"
+        }
+
+        #expect(outcome.exitCode == 1)
+        #expect(outcome.message.contains("requires \(getAppleContainerVersion())"))
+        #expect(outcome.message.contains("reports 99.0.0"))
+        #expect(!outcome.message.contains("--no-check-compatibility"))
+    }
+
+    @Test("an unreachable service exits 69 and says how to start it")
+    func unavailable() async {
+        let outcome = await AppleContainerVersionCheck.checkOnlyOutcome {
+            throw ContainerizationError(.interrupted, message: "XPC connection error: Connection invalid")
+        }
+
+        #expect(outcome.exitCode == 69)
+        #expect(outcome.message.contains("requires \(getAppleContainerVersion())"))
+        #expect(outcome.message.contains("container system start"))
+    }
+
+    @Test("an empty reported version is unreadable and exits 69, not a mismatch")
+    func emptyVersion() async {
+        for reported in ["", "  \n"] {
+            let outcome = await AppleContainerVersionCheck.checkOnlyOutcome { reported }
+
+            #expect(outcome.exitCode == 69)
+            #expect(outcome.message.contains("empty version"))
+        }
+    }
+
+    @Test("an undetectable version exits 69")
+    func detectionFailed() async {
+        let outcome = await AppleContainerVersionCheck.checkOnlyOutcome {
+            throw ContainerizationError(.internalError, message: "failed to decode apiServerVersion")
+        }
+
+        #expect(outcome.exitCode == 69)
+        #expect(outcome.message.contains("failed to decode apiServerVersion"))
+    }
+}
