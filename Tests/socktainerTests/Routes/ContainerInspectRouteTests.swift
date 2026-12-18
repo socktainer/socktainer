@@ -79,6 +79,27 @@ struct ContainerInspectRouteNetworkSettingsTests {
         }
     }
 
+    @Test("A container created with --rm reports HostConfig.AutoRemove, one created without it false")
+    func autoRemoveIsReported() async throws {
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: "c-rm", autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
+        let removed = makeSnapshot(id: "c-rm", status: .running, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: removed) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-rm/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.HostConfig.AutoRemove == true)
+            }
+        }
+        try await PreStartInjectionStore.shared.clear(containerId: "c-rm")
+        let kept = makeSnapshot(id: "c-kept", status: .running, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: kept) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-kept/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.HostConfig.AutoRemove == false)
+            }
+        }
+    }
+
     @Test("A stopped container still reports its configured network attachment")
     func stoppedContainerReportsConfiguredNetwork() async throws {
         let container = makeSnapshot(

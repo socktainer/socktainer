@@ -36,11 +36,24 @@ actor PreStartInjectionStore {
         let hostPath: String
     }
 
+    /// A create in flight: its options are on record before the container exists,
+    /// and stay so only if that create is the one that makes the container.
+    struct CreateClaim: Sendable {
+        let containerId: String
+        fileprivate let token = UUID()
+        fileprivate let autoRemove: Bool
+    }
+
     private var stagingRoot: URL?
+    /// Options of the containers that were created.
     private var autoRemove: [String: Bool] = [:]
+    /// Options of the creates still in flight, by name, oldest first.
+    private var claims: [String: [CreateClaim]] = [:]
     private var autoRemoveURL: URL?
+    private var logger = Logger(label: "PreStartInjectionStore")
 
     func configure(storageDirectory: URL, logger: Logger) {
+        self.logger = logger
         stagingRoot = storageDirectory.appendingPathComponent("socktainer-prestart")
         let url = storageDirectory.appendingPathComponent("socktainer-prestart-create-options.json")
         autoRemoveURL = url
@@ -54,21 +67,71 @@ actor PreStartInjectionStore {
         }
     }
 
-    /// Remember what the container was created with, so a container rebuilt to
-    /// carry these files is rebuilt the same way.
-    func rememberCreateOptions(containerId: String, autoRemove remove: Bool) throws {
-        autoRemove[containerId] = remove
-        try persistCreateOptions()
+    /// Record what a container is about to be created with, so a container rebuilt
+    /// to carry staged files is rebuilt the same way. Recorded before the create, as
+    /// a claim the create then confirms or withdraws: a create that fails, on a name
+    /// already taken above all, must not take away the options of the container
+    /// holding that name.
+    func claimCreateOptions(containerId: String, autoRemove remove: Bool) throws -> CreateClaim {
+        let claim = CreateClaim(containerId: containerId, autoRemove: remove)
+        claims[containerId, default: []].append(claim)
+        do {
+            try persistCreateOptions()
+        } catch {
+            drop(claim)
+            throw error
+        }
+        return claim
     }
 
+    /// The create made the container: its options are the container's.
+    func confirm(_ claim: CreateClaim) {
+        drop(claim)
+        autoRemove[claim.containerId] = claim.autoRemove
+        persistAfterCreate()
+    }
+
+    /// The create failed: forget its options, and only them.
+    func withdraw(_ claim: CreateClaim) {
+        drop(claim)
+        persistAfterCreate()
+    }
+
+    private func drop(_ claim: CreateClaim) {
+        claims[claim.containerId]?.removeAll { $0.token == claim.token }
+        if claims[claim.containerId]?.isEmpty == true {
+            claims[claim.containerId] = nil
+        }
+    }
+
+    /// The options of the container, or of the create making it before it is done.
     func createOptions(containerId: String) -> ContainerCreateOptions {
-        ContainerCreateOptions(autoRemove: autoRemove[containerId] ?? false)
+        ContainerCreateOptions(
+            autoRemove: autoRemove[containerId] ?? claims[containerId]?.last?.autoRemove ?? false)
+    }
+
+    /// Reported, not thrown: the create it follows has already happened or failed,
+    /// and the options in memory are right either way.
+    private func persistAfterCreate() {
+        do {
+            try persistCreateOptions()
+        } catch {
+            logger.error("\(error)")
+        }
     }
 
     private func persistCreateOptions() throws {
         guard let autoRemoveURL else { return }
+        // A create still in flight wins on disk: if socktainer stops before it is
+        // confirmed, the container it made (if any) is the one holding the name.
+        var recorded = autoRemove
+        for (id, pending) in claims {
+            if let last = pending.last {
+                recorded[id] = last.autoRemove
+            }
+        }
         do {
-            try JSONEncoder().encode(autoRemove).write(to: autoRemoveURL)
+            try JSONEncoder().encode(recorded).write(to: autoRemoveURL)
         } catch {
             throw PreStartInjectionError.unrecordedCreateOptions(underlying: error)
         }
@@ -104,8 +167,7 @@ actor PreStartInjectionStore {
     /// mirrors the guest path, so two files never collide.
     func stage(containerId: String, guestPath: String, source: URL, mode: UInt32) throws {
         guard let root = containerRoot(containerId) else { return }
-        let relative = guestPath.hasPrefix("/") ? String(guestPath.dropFirst()) : guestPath
-        let destination = root.appendingPathComponent("files").appendingPathComponent(relative)
+        let destination = stagedFileURL(root: root, guestPath: guestPath)
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Staged into place only once the copy is on disk: removing the previous
@@ -129,27 +191,49 @@ actor PreStartInjectionStore {
         }
     }
 
-    /// Carry staged files and create options over to a container rebuilt under
-    /// a new name.
+    /// Where a staged file is kept: under the container's root, at its guest path.
+    private func stagedFileURL(root: URL, guestPath: String) -> URL {
+        let relative = guestPath.hasPrefix("/") ? String(guestPath.dropFirst()) : guestPath
+        return root.appendingPathComponent("files").appendingPathComponent(relative)
+    }
+
+    /// Carry staged files and create options over to a new name, all or nothing:
+    /// on a throw, both are still under the old name. A record left under the new
+    /// name by a container gone since is replaced, so moving back undoes a move.
     func move(from oldId: String, to newId: String) throws {
-        if let oldRoot = containerRoot(oldId), let newRoot = containerRoot(newId),
-            FileManager.default.fileExists(atPath: oldRoot.path)
-        {
-            let files = try pending(containerId: oldId)
-            try? FileManager.default.removeItem(at: newRoot)
-            try FileManager.default.moveItem(at: oldRoot, to: newRoot)
-            let moved = files.map {
-                StagedFile(
-                    guestPath: $0.guestPath,
-                    hostPath: newRoot.path + $0.hostPath.dropFirst(oldRoot.path.count))
+        let previous = autoRemove
+        autoRemove[newId] = autoRemove.removeValue(forKey: oldId)
+        do {
+            if autoRemove != previous {
+                try persistCreateOptions()
             }
+            try moveStagedFiles(from: oldId, to: newId)
+        } catch {
+            autoRemove = previous
+            try? persistCreateOptions()
+            throw error
+        }
+    }
+
+    private func moveStagedFiles(from oldId: String, to newId: String) throws {
+        guard let oldRoot = containerRoot(oldId), let newRoot = containerRoot(newId),
+            FileManager.default.fileExists(atPath: oldRoot.path)
+        else { return }
+        let files = try pending(containerId: oldId)
+        try? FileManager.default.removeItem(at: newRoot)
+        try FileManager.default.moveItem(at: oldRoot, to: newRoot)
+        // Derived from the guest path rather than the old host path, so the paths
+        // stay right whatever state an earlier move left the manifest in.
+        let moved = files.map {
+            StagedFile(guestPath: $0.guestPath, hostPath: stagedFileURL(root: newRoot, guestPath: $0.guestPath).path)
+        }
+        do {
             if let manifest = manifestURL(newId) {
                 try JSONEncoder().encode(moved).write(to: manifest)
             }
-        }
-        if let remove = autoRemove.removeValue(forKey: oldId) {
-            autoRemove[newId] = remove
-            try persistCreateOptions()
+        } catch {
+            try? FileManager.default.moveItem(at: newRoot, to: oldRoot)
+            throw error
         }
     }
 

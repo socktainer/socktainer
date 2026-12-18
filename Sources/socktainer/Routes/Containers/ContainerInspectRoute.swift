@@ -176,9 +176,13 @@ extension ContainerInspectRoute {
                 .mapValues { bindings in
                     bindings.map { PortBinding(HostIp: $0.hostAddress.description, HostPort: "\($0.hostPort)") }
                 }
+            // `--rm`, as recorded when the container was created: Apple Container's snapshot
+            // does not carry it. Docker reports false for a container created without it.
+            let autoRemove = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
             let hostConfig = HostConfig(
                 restartPolicy: restartPolicy,
-                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts)
+                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
+                autoRemove: autoRemove
             )
 
             // Enhanced network settings with proper port mapping
