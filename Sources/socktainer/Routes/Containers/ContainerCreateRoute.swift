@@ -510,13 +510,22 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels["socktainer.dns.names"] = dnsNames.joined(separator: ",")
             }
+            // The same aliases keyed by network, so start registers each only where it was given (#579).
+            if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
+                containerLabels[NetworkScopedDNSNames.label] = networkNames
+            }
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
             // `docker run --network <name>` (HostConfig.NetworkMode) — both need
             // DNS forwarder configured as the container's nameserver so container names
             // resolve inside the VM via SocktainerDNSServer.
-            let endpointsKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            // Prefer the network that carries the Compose service name, so the sidecar sits on
+            // the project's own network rather than one shared with other projects (#579).
+            let endpointsKeys = NetworkScopedDNSNames.sidecarCandidates(
+                endpointsConfig: body.NetworkingConfig?.EndpointsConfig,
+                serviceName: body.Labels?["com.docker.compose.service"]
+            )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: body.HostConfig?.NetworkMode
@@ -550,6 +559,8 @@ extension ContainerCreateRoute {
             ),
                 let dnsManager = req.application.storage[NetworkDNSManagerKey.self]
             {
+                // Recorded so a later start ensures this same network's sidecar.
+                containerLabels[NetworkScopedDNSNames.sidecarNetworkLabel] = sidecarNetwork
                 do {
                     let dnsIP = try await dnsManager.ensureDNSContainer(networkId: sidecarNetwork)
                     let existing = containerConfiguration.dns
