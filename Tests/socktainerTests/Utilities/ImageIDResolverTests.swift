@@ -233,4 +233,24 @@ struct ImageIDResolverTests {
             #expect(!both.byID)
         }
     }
+
+    @Test("pushImage matches only the exact normalized live store key")
+    func pushImageMatchesExactCanonicalKey() throws {
+        let short = "foo:latest"
+        let full = "docker.io/library/\(short)"
+        let legacy = Self.stored(short, digest: Self.image.digest, annotated: full)
+        let stale = Self.stored("docker.io/library/foo:bad", digest: Self.image.digest, annotated: full)
+        let canonical = Self.stored(full, digest: "sha256:\(Self.indexHex)", annotated: "docker.io/library/foo:good")
+
+        for images in [[legacy], [stale]] {
+            do {
+                _ = try ClientImageService.pushImage(for: full, in: images)
+                Issue.record("expected notFound for \(images.map(\.reference))")
+            } catch ClientImageError.notFound(let id) {
+                #expect(id == full)
+            }
+        }
+        #expect(try ClientImageService.pushImage(for: full, in: [canonical]).digest == canonical.digest)
+        #expect(try ClientImageService.pushImage(for: full, in: [legacy, canonical]).digest == canonical.digest)
+    }
 }
