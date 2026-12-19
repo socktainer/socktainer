@@ -55,7 +55,7 @@ struct ExecResizeRouteTests {
         // Register an exec so ExecManager.shared.get() returns non-nil,
         // but leave ProcessRegistry empty (simulates: exec ran and exited).
         let config = ExecManager.ExecConfig(
-            containerId: "test-ctr",
+            containerId: "test-ctr", dockerContainerId: "test-ctr",
             cmd: ["sh"],
             attachStdin: false,
             attachStdout: true,

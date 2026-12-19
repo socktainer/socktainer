@@ -225,7 +225,7 @@ private func drainUntilSentinel(_ stream: AsyncStream<DockerEvent>, broadcaster:
 
 private func makeExecConfig() -> ExecManager.ExecConfig {
     ExecManager.ExecConfig(
-        containerId: "web", cmd: ["sh", "-c", "sleep 1"],
+        containerId: "web", dockerContainerId: "web", cmd: ["sh", "-c", "sleep 1"],
         attachStdin: true, attachStdout: true, attachStderr: false,
         tty: true, detach: false, env: [], user: nil, workingDir: nil
     )
