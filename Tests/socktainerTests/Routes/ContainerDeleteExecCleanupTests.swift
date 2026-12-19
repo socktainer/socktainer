@@ -101,6 +101,64 @@ struct ContainerDeleteExecCleanupTests {
 
         #expect(await ExecManager.shared.get(id: exec) == nil, "exec must not outlive a container removed elsewhere")
     }
+
+    @Test(
+        "startExec rejects a replacement container with 404 and checks matching/nil IDs",
+        arguments: ["replacement", "same", "nil"]
+    )
+    func startExecChecksContainerIdentity(scenario: String) async throws {
+        let nativeId = "start-exec-\(scenario)-\(UUID().uuidString.lowercased())"
+        let snapshot = try makeContainerSnapshot(
+            nativeId: nativeId, networks: [],
+            labels: [AppleContainerTimestampResolver.legacyCreationTimestampLabel: "100"], status: .stopped)
+        let recordedHexId: String? =
+            switch scenario {
+            case "replacement": DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 200))
+            case "same": DockerContainerID.hexId(for: snapshot)
+            default: nil
+            }
+        let isReplacement = scenario == "replacement"
+        try await withApp(configure: { _ in }) { app in
+            let router = app.regexRouter(with: app.logger)
+            app.setRegexRouter(router)
+            router.installMiddleware(on: app)
+            try app.register(collection: ExecRoute(client: StoppedContainerMock(snapshot: snapshot)))
+            let exec = await ExecManager.shared.create(config: Self.makeConfig(nativeId, hexId: recordedHexId))
+            do {
+                try await app.testing().test(
+                    .POST, "/v1.51/exec/\(exec)/start",
+                    headers: ["Content-Type": "application/json"],
+                    body: ByteBuffer(string: #"{"Detach":true}"#)
+                ) { res async in
+                    #expect(res.status == (isReplacement ? .notFound : .conflict))
+                    if isReplacement, let recordedHexId {
+                        #expect(res.body.string.contains("No such container: \(recordedHexId)"))
+                    }
+                }
+                #expect(await ExecManager.shared.isRunning(id: exec) == false)
+                #expect(await ExecManager.shared.markStarted(id: exec) == true)
+            } catch {
+                await ExecManager.shared.remove(id: exec)
+                throw error
+            }
+            await ExecManager.shared.remove(id: exec)
+        }
+    }
+}
+
+/// Returns a fixed stopped snapshot whose `enforceContainerRunning` throws 409.
+private struct StoppedContainerMock: ClientContainerProtocol {
+    let snapshot: ContainerSnapshot
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
+    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
+    func enforceContainerRunning(container: ContainerSnapshot) throws { throw Abort(.conflict, reason: "Container is not running") }
+    func start(id: String, detachKeys: String?) async throws {}
+    func stop(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func kill(id: String, signal: String?) async throws {}
+    func delete(id: String) async throws {}
+    func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
+    func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
 }
 
 /// A container removed outside socktainer: lookups find nothing and the delete reports it missing.

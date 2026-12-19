@@ -301,6 +301,13 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "No such container: \(config.containerId)")
             }
 
+            // A replacement container can reuse the stored name; reject it before enforcing running or marking started.
+            if let expectedHexId = config.containerHexId,
+                DockerContainerID.hexId(for: container) != expectedHexId
+            {
+                throw Abort(.notFound, reason: "No such container: \(expectedHexId)")
+            }
+
             try client.enforceContainerRunning(container: container)
 
             // Apply the request's Env/User/WorkingDir before marking the exec
