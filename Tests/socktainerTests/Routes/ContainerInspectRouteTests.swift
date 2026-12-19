@@ -37,7 +37,8 @@ private func makeSnapshot(
     id: String,
     status: RuntimeStatus,
     configuredNetworks: [AttachmentConfiguration],
-    liveNetworks: [ContainerResource.Attachment]
+    liveNetworks: [ContainerResource.Attachment],
+    rlimits: [ProcessConfiguration.Rlimit] = []
 ) -> ContainerSnapshot {
     let processConfig = ProcessConfiguration(
         executable: "/bin/sh",
@@ -45,7 +46,8 @@ private func makeSnapshot(
         environment: [],
         workingDirectory: "/",
         terminal: false,
-        user: .id(uid: 0, gid: 0)
+        user: .id(uid: 0, gid: 0),
+        rlimits: rlimits
     )
     let imageDesc = ImageDescription(
         reference: "alpine:latest",
@@ -96,6 +98,48 @@ struct ContainerInspectRouteNetworkSettingsTests {
             try await app.testing().test(.GET, "/v1.51/containers/c-kept/json") { res async throws in
                 let inspect = try res.content.decode(RESTContainerInspect.self)
                 #expect(inspect.HostConfig.AutoRemove == false)
+            }
+        }
+    }
+
+    @Test("Configured rlimits round-trip as ordered HostConfig.Ulimits including -1 for unlimited")
+    func ulimitsRoundTripInOrder() async throws {
+        let json = #"{"Ulimits":[{"Name":"nofile","Soft":1024,"Hard":64000},{"Name":"memlock","Soft":-1,"Hard":-1},{"Name":"core","Soft":0,"Hard":-1}]}"#
+        let rlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: JSONDecoder().decode(HostConfig.self, from: Data(json.utf8)))
+        let container = makeSnapshot(id: "c-ulimits", status: .stopped, configuredNetworks: [], liveNetworks: [], rlimits: rlimits)
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-ulimits/json") { res async throws in
+                #expect(res.status == .ok)
+                let ulimits = try #require(res.content.decode(RESTContainerInspect.self).HostConfig.Ulimits)
+                #expect(ulimits.map(\.Name) == ["nofile", "memlock", "core"])
+                #expect(ulimits.map(\.Soft) == [1024, -1, 0])
+                #expect(ulimits.map(\.Hard) == [64000, -1, -1])
+            }
+        }
+        let unset = makeSnapshot(id: "c-no-ulimits", status: .stopped, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: unset) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-no-ulimits/json") { res async throws in
+                #expect(res.status == .ok)
+                #expect(try res.content.decode(RESTContainerInspect.self).HostConfig.Ulimits == nil)
+                let body = try #require(JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any])
+                #expect((body["HostConfig"] as? [String: Any])?["Ulimits"] == nil)
+            }
+        }
+    }
+
+    @Test("A finite rlimit above Int.max clamps instead of trapping or reporting unlimited")
+    func overflowRlimitClamps() async throws {
+        let overflow = UInt64(Int.max) + 1
+        let container = makeSnapshot(
+            id: "c-ulimits-clamp", status: .stopped, configuredNetworks: [], liveNetworks: [],
+            rlimits: [.init(limit: "RLIMIT_DATA", soft: overflow, hard: overflow)])
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c-ulimits-clamp/json") { res async throws in
+                #expect(res.status == .ok)
+                let ulimits = try #require(res.content.decode(RESTContainerInspect.self).HostConfig.Ulimits)
+                #expect(ulimits.map(\.Name) == ["data"])
+                #expect(ulimits.map(\.Soft) == [Int.max])
+                #expect(ulimits.map(\.Hard) == [Int.max])
             }
         }
     }
