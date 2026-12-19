@@ -109,7 +109,8 @@ struct ClientImageServicePruneTests {
     }
 }
 
-private actor FakePruneStore: ImageDeletionStore {
+/// Shared with `ImageIDResolverTests`: an in-memory store whose lookups run the real `ImageIDResolver`.
+actor FakePruneStore: ImageDeletionStore {
     private var images: [ClientImage]
     private var failRefsAfterDelete: Bool
     private(set) var deleteCalls: [String] = []

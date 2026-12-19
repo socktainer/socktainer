@@ -234,6 +234,31 @@ struct ImageIDResolverTests {
         }
     }
 
+    @Test("deleting a name removes only its canonical key, after which a legacy short key answers to that name")
+    func deleteExposesLegacyShortKey() async throws {
+        let short = "foo:latest"
+        let full = "docker.io/library/\(short)"
+        let legacy = Self.stored(short, digest: Self.image.digest, annotated: short)
+        let current = Self.stored(full, digest: "sha256:\(Self.indexHex)", annotated: full)
+        let store = FakePruneStore(images: [legacy, current])
+
+        let result = try await ClientImageService.delete(id: "foo", containerSystemConfig: Self.config, imageStore: store)
+
+        #expect(await store.deleteCalls == [full])
+        #expect(result.untagged == full)
+        #expect(result.deletedDigest == current.digest)
+        let alive = await store.aliveReferences
+        #expect(alive == [short])
+        // Known limitation, documented on ImageReferenceCanonicalizer: the name is not retired with its canonical key.
+        let remaining = [legacy, current].filter { alive.contains($0.reference) }
+        for input in ["foo", short, full] {
+            let next = try await ImageIDResolver.resolve(input, containerSystemConfig: Self.config) { remaining }
+            #expect(next.image.reference == short)
+            #expect(next.image.digest == legacy.digest)
+            #expect(!next.byID)
+        }
+    }
+
     @Test("pushImage matches only the exact normalized live store key")
     func pushImageMatchesExactCanonicalKey() throws {
         let short = "foo:latest"
