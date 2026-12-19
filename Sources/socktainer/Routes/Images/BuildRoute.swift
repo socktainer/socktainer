@@ -252,6 +252,15 @@ extension BuildRoute {
         return [["aux": ["ID": imageID]], ["stream": "Successfully built \(shortID)\n"]] + tagged
     }
 
+    /// The name the builder tags the image with, and so the store key it loads under: the canonical
+    /// form of the requested tag, or a throwaway name for an untagged build. The builder shim also
+    /// copies it into the `com.apple.containerization.image.name` annotation that `ClientImage.get`
+    /// matches first, so a short name here would shadow later builds of the same tag.
+    static func buildImageName(targetImageName: String?, buildID: String, systemConfig: ContainerSystemConfig) throws -> String {
+        try ImageReferenceCanonicalizer.canonical(
+            targetImageName ?? "socktainer-untagged-build:\(buildID.lowercased())", containerSystemConfig: systemConfig)
+    }
+
     /// The builder's configuration for a build. It is never quiet, whatever the request's
     /// `q`: in quiet mode apple/container's `BuildStdio` drops the builder's output without
     /// answering it, and the builder waits for that answer, so any build that produces
@@ -563,14 +572,9 @@ extension BuildRoute {
         let tempURL = builderExportPath.appendingPathComponent(buildID)
         try FileManager.default.createDirectory(at: tempURL, withIntermediateDirectories: true, attributes: nil)
 
-        // Validate and normalize image name
         // The builder rejects a build without a tag ("ref missing in build context"), so an
         // untagged build is exported under a throwaway name and renamed once loaded.
-        let buildName: String = try {
-            let parsedReference = try Reference.parse(targetImageName ?? "socktainer-untagged-build:\(buildID.lowercased())")
-            parsedReference.normalize()
-            return parsedReference.description
-        }()
+        let buildName = try buildImageName(targetImageName: targetImageName, buildID: buildID, systemConfig: systemConfig)
         let imageName = targetImageName == nil ? nil : buildName
 
         // Setup exports - use BuildCommand approach
