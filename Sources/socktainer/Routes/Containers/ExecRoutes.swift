@@ -46,8 +46,7 @@ actor ExecManager {
         startedIds.remove(id)
     }
 
-    // Drops every exec belonging to a removed container instance. waitForExitCode polls and holds no continuations,
-    // so a concurrent waiter just times out and returns nil.
+    // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
     func removeAll(forContainerHexId hexId: String) {
         for (id, config) in storage where config.containerHexId == hexId {
             remove(id: id)
@@ -81,12 +80,11 @@ actor ExecManager {
     }
 
     // The Docker client reads the exit code with a single GET /exec/{id}/json
-    // right after the start stream closes, so the stream must not close before
-    // the exit code is recorded. Exit-code recording is bounded by the wait
-    // tasks' XPC-stall fallback, so this poll always resolves.
+    // right after the start stream closes. Wait for a code or the deadline while
+    // the exec exists. After a purge, setExitCode ignores all late writes.
     func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000, pollNanoseconds: UInt64 = 25_000_000) async -> Int32? {
         let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
-        while exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
+        while storage[id] != nil && exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
             try? await Task.sleep(nanoseconds: pollNanoseconds)
         }
         return exitCodes[id]
