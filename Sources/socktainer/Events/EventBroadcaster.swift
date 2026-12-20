@@ -117,9 +117,7 @@ actor EventBroadcaster {
 
     func broadcast(_ event: DockerEvent) {
         if event.Type == "container" || event.Type == "image" {
-            let now = Date()
-            recentEvents = recentEvents.filter { now.timeIntervalSince($0.value) < 60 }
-            recentEvents["\(event.Actor.ID)/\(event.Action)"] = now
+            markEmitted(id: event.Actor.ID, action: event.Action)
         }
         for continuation in continuations.values {
             continuation.yield(event)
@@ -128,6 +126,19 @@ actor EventBroadcaster {
 
     /// Open `stream()` subscriptions; one drops once its stream is released.
     var subscriberCount: Int { continuations.count }
+
+    /// moby's `tag` event for a reference a route created (import, commit). The watcher
+    /// must not report the new reference as a `pull`.
+    func broadcastCreatedTag(reference: String, digest: String) {
+        markEmitted(id: reference, action: "pull")
+        broadcast(DockerEvent.make(type: "image", action: "tag", actorID: digest, attributes: ["name": reference]))
+    }
+
+    private func markEmitted(id: String, action: String) {
+        let now = Date()
+        recentEvents = recentEvents.filter { now.timeIntervalSince($0.value) < 60 }
+        recentEvents["\(id)/\(action)"] = now
+    }
 
     func emittedRecently(id: String, action: String, within interval: TimeInterval) -> Bool {
         guard let last = recentEvents["\(id)/\(action)"] else { return false }

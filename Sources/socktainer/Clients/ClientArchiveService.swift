@@ -75,6 +75,16 @@ enum ClientArchiveError: Error, LocalizedError {
     }
 }
 
+extension ClientArchiveError {
+    /// The HTTP error for a failed `exportRootfs` (export and commit).
+    func exportAbort(action: String, container: String) -> Abort {
+        switch self {
+        case .rootfsNotFound: Abort(.notFound, reason: localizedDescription)
+        default: Abort(.internalServerError, reason: "Error \(action) container \(container): \(localizedDescription)")
+        }
+    }
+}
+
 /// POSIX `st_mode` in Go's `os.FileMode` encoding, which is what the Docker API
 /// carries: permission bits are shared, but Go keeps the file type in the high
 /// bits rather than in `S_IFMT`.
@@ -149,7 +159,8 @@ protocol ClientArchiveProtocol: Sendable {
 
     /// Export the container's entire root filesystem as an uncompressed tar
     /// (docker export). The caller owns the returned file and deletes it when done.
-    func exportRootfs(containerId: String) async throws -> URL
+    /// A running guest's page cache is flushed first.
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL
 }
 
 /// Service for performing archive operations on container filesystems
@@ -514,11 +525,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// snapshot — the same guarantee moby gives when exporting a running
     /// container's mounted layer. The export runs detached because it is
     /// synchronous I/O that can take minutes for large filesystems.
-    func exportRootfs(containerId: String) async throws -> URL {
-        let rootfsPath = getRootfsPath(containerId: containerId)
-        guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
-            throw ClientArchiveError.rootfsNotFound(id: containerId)
-        }
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL {
+        let containerId = container.id
+        // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
+        let rootfsPath = try resolveRootfsPath(container: container)
+        await flushIfRunning(container)
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path

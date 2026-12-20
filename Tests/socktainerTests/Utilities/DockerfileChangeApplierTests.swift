@@ -184,6 +184,44 @@ struct DockerfileChangeApplierTests {
         #expect(config.user == "app")
     }
 
+    @Test("one changes value may hold several instructions and continued lines, like moby")
+    func multiLineChanges() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["ENV A=1\nCMD [\"run\"]", "LABEL a=1 \\\n b=2"], to: &config)
+        #expect(config.env == ["A=1"])
+        #expect(config.cmd == ["run"])
+        #expect(config.labels == ["a": "1", "b": "2"])
+    }
+
+    @Test("an escaped trailing backslash ends the line; spaces after a continuation are allowed, like buildkit")
+    func continuationBackslash() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["ENV A=one\\\\", "ENV B=two", "LABEL a=1 \\ \t\n b=2"], to: &config)
+        #expect(config.env == ["A=one\\", "B=two"])
+        #expect(config.labels == ["a": "1", "b": "2"])
+    }
+
+    @Test("a relative WORKDIR is joined to the current one, like moby")
+    func relativeWorkdir() throws {
+        var config = SynthesizedImageConfig()
+        config.workingDir = "/app"
+        try DockerfileChangeApplier.apply(["WORKDIR sub/../lib"], to: &config)
+        #expect(config.workingDir == "/app/lib")
+        var empty = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["WORKDIR sub"], to: &empty)
+        #expect(empty.workingDir == "/sub")
+    }
+
+    @Test("ENTRYPOINT drops the Cmd unless a CMD came first, like moby")
+    func entrypointDropsCmd() throws {
+        var config = SynthesizedImageConfig()
+        config.cmd = ["serve"]
+        try DockerfileChangeApplier.apply(["ENTRYPOINT [\"/entry\"]"], to: &config)
+        #expect(config.cmd == nil)
+        try DockerfileChangeApplier.apply(["CMD [\"run\"]", "ENTRYPOINT [\"/entry\"]"], to: &config)
+        #expect(config.cmd == ["run"])
+    }
+
     @Test("WORKDIR sets the config's working directory")
     func workdirInstruction() throws {
         var config = SynthesizedImageConfig()
@@ -191,11 +229,27 @@ struct DockerfileChangeApplierTests {
         #expect(config.workingDir == "/srv/app")
     }
 
-    @Test("an instruction this endpoint does not support (e.g. STOPSIGNAL) is rejected, not silently dropped")
+    @Test("STOPSIGNAL sets the stop signal")
+    func stopSignal() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["STOPSIGNAL SIGINT"], to: &config)
+        #expect(config.stopSignal == "SIGINT")
+        #expect(config.toDict()["StopSignal"] as? String == "SIGINT")
+    }
+
+    @Test("an invalid STOPSIGNAL is rejected")
+    func invalidStopSignal() throws {
+        var config = SynthesizedImageConfig()
+        #expect(throws: DockerfileChangeError.self) {
+            try DockerfileChangeApplier.apply(["STOPSIGNAL BOGUS"], to: &config)
+        }
+    }
+
+    @Test("an instruction this endpoint does not support (e.g. ONBUILD) is rejected, not silently dropped")
     func unsupportedInstructionIsRejected() throws {
         var config = SynthesizedImageConfig()
         #expect(throws: DockerfileChangeError.self) {
-            try DockerfileChangeApplier.apply(["STOPSIGNAL SIGTERM"], to: &config)
+            try DockerfileChangeApplier.apply(["ONBUILD RUN true"], to: &config)
         }
     }
 
@@ -213,5 +267,144 @@ struct DockerfileChangeApplierTests {
         try DockerfileChangeApplier.apply(["  "], to: &config)
         #expect(config.cmd == nil)
         #expect(config.env.isEmpty)
+    }
+
+    private func applied(_ changes: [String], env: [String]) throws -> SynthesizedImageConfig {
+        var config = SynthesizedImageConfig()
+        config.env = env
+        try DockerfileChangeApplier.apply(changes, to: &config)
+        return config
+    }
+
+    @Test("a commit's ENV extends a variable from the container's env, like moby")
+    func envExtendsPath() throws {
+        let config = try applied(["ENV PATH=/opt/bin:$PATH"], env: ["PATH=/usr/bin:/bin"])
+        #expect(config.env == ["PATH=/opt/bin:/usr/bin:/bin"])
+    }
+
+    @Test("${VAR:-word}, ${VAR-word}, ${VAR:+word} and ${VAR+word} follow the shell's set and null rules")
+    func defaultAndAlternative() throws {
+        let config = try applied(
+            ["ENV A=${UNSET:-x} B=${EMPTY:-y} C=${EMPTY-z} D=${SET:+alt} E=${UNSET:+alt} F=${EMPTY+alt} G=${SET}"],
+            env: ["EMPTY=", "SET=v"])
+        #expect(config.env == ["EMPTY=", "SET=v", "A=x", "B=y", "C=", "D=alt", "E=", "F=alt", "G=v"])
+    }
+
+    @Test("pattern modifiers #, % and / expand, like buildkit")
+    func patternModifiers() throws {
+        let config = try applied([#"ENV STEM=${BASE%.txt} EXT=${BASE##*.} DOC=${BASE/foo/doc}"#], env: ["BASE=foo.txt"])
+        #expect(config.env == ["BASE=foo.txt", "STEM=foo", "EXT=txt", "DOC=doc.txt"])
+    }
+
+    @Test("an escaped dollar stays literal, outside and inside double quotes")
+    func escapedDollar() throws {
+        let config = try applied(["ENV A=\\$PATH B=\"\\$PATH\" C=\"$PATH\""], env: ["PATH=/bin"])
+        #expect(config.env == ["PATH=/bin", "A=$PATH", "B=$PATH", "C=/bin"])
+    }
+
+    @Test("single quotes keep their text literal, backslashes included")
+    func singleQuotesBlockExpansion() throws {
+        let config = try applied(["ENV A='$PATH ${X:-y} \\n'"], env: ["PATH=/bin"])
+        #expect(config.env == ["PATH=/bin", "A=$PATH ${X:-y} \\n"])
+    }
+
+    @Test("ENV pairs on one line see the env from before it, not each other")
+    func envPairsSeePreviousEnv() throws {
+        let config = try applied(["ENV A=2 B=$A", "ENV C=$A"], env: ["A=1"])
+        #expect(config.env == ["A=2", "B=1", "C=2"])
+    }
+
+    @Test("the legacy ENV form expands its whole value")
+    func legacyEnvExpands() throws {
+        let config = try applied(["ENV GREETING hello  $NAME"], env: ["NAME=you"])
+        #expect(config.env == ["NAME=you", "GREETING=hello  you"])
+    }
+
+    @Test("WORKDIR, USER, LABEL, VOLUME, EXPOSE and STOPSIGNAL expand variables")
+    func otherInstructionsExpand() throws {
+        let config = try applied(
+            [
+                "WORKDIR $HOME/app", "USER ${APP_USER:-nobody}", "LABEL version=$VERSION", "VOLUME $DATA /logs",
+                "EXPOSE $PORTS 9000/udp", "STOPSIGNAL $SIG",
+            ],
+            env: ["HOME=/root", "VERSION=1.2", "DATA=/data", "PORTS=80 443", "SIG=SIGINT"])
+        #expect(config.workingDir == "/root/app")
+        #expect(config.user == "nobody")
+        #expect(config.labels == ["version": "1.2"])
+        #expect(config.volumes == ["/data", "/logs"])
+        #expect(config.exposedPorts == ["80/tcp", "443/tcp", "9000/udp"])
+        #expect(config.stopSignal == "SIGINT")
+    }
+
+    @Test("VOLUME in JSON form expands its paths too")
+    func volumeJSONExpands() throws {
+        let config = try applied(["VOLUME [\"$DATA\", \"/logs\"]"], env: ["DATA=/data"])
+        #expect(config.volumes == ["/data", "/logs"])
+    }
+
+    @Test("CMD and ENTRYPOINT are not expanded, in either form")
+    func cmdAndEntrypointKeepVariables() throws {
+        let exec = try applied(["ENTRYPOINT [\"echo\", \"$PATH\"]", "CMD [\"$HOME\"]"], env: ["PATH=/bin", "HOME=/root"])
+        #expect(exec.entrypoint == ["echo", "$PATH"])
+        #expect(exec.cmd == ["$HOME"])
+        let shell = try applied(["CMD echo $PATH"], env: ["PATH=/bin"])
+        #expect(shell.cmd == ["/bin/sh", "-c", "echo $PATH"])
+    }
+
+    @Test("an import expands against an empty env")
+    func importExpandsAgainstEmptyEnv() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["ENV PATH=$PATH:/opt/bin HOME=${HOME:-/root}"], to: &config)
+        #expect(config.env == ["PATH=:/opt/bin", "HOME=/root"])
+    }
+
+    @Test("a bad substitution is rejected, as moby rejects it", arguments: ["ENV A=${B", "ENV A=${}", "ENV A=${B?}", "ENV A=${B:?gone}", "ENV A=${B.c}"])
+    func badSubstitutionIsRejected(change: String) throws {
+        var config = SynthesizedImageConfig()
+        #expect(throws: DockerfileChangeError.self) {
+            try DockerfileChangeApplier.apply([change], to: &config)
+        }
+    }
+
+    @Test(
+        "CRLF line ends split instructions and are dropped, like moby",
+        arguments: [
+            ["ENV A=1\r\nCMD x"], ["ENV A=1\r", "CMD x"], ["ENV A=1\r\r\nCMD x\r"],
+        ])
+    func crlfLineEnds(changes: [String]) throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(changes, to: &config)
+        #expect(config.env == ["A=1"])
+        #expect(config.cmd == ["/bin/sh", "-c", "x"])
+    }
+
+    @Test("a backslash before a CR still continues the line")
+    func continuationBeforeCR() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(["ENV A=1 \\\r", "B=2"], to: &config)
+        #expect(config.env == ["A=1", "B=2"])
+    }
+
+    @Test(
+        "blank lines inside a continuation are skipped, like buildkit",
+        arguments: [
+            ["ENV A=1 \\", "", "  \t", "B=2"], ["ENV A=1 \\\n\n   \nB=2"],
+        ])
+    func blankContinuationLines(changes: [String]) throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(changes, to: &config)
+        #expect(config.env == ["A=1", "B=2"])
+    }
+
+    @Test("comment lines are dropped, at top level and inside a continuation, like buildkit")
+    func commentLines() throws {
+        var config = SynthesizedImageConfig()
+        try DockerfileChangeApplier.apply(
+            ["# a comment \\", "  # indented", "ENV A=1 \\", "# inside", "  # indented inside", "B=2"], to: &config)
+        #expect(config.env == ["A=1", "B=2"])
+        // Only a whole line is a comment: buildkit rejects `#` as an ENV word.
+        #expect(throws: DockerfileChangeError.self) {
+            try DockerfileChangeApplier.apply(["ENV C=3 # not a comment"], to: &config)
+        }
     }
 }
