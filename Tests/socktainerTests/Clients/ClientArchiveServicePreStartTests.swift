@@ -51,6 +51,151 @@ struct ClientArchiveServicePreStartTests {
         #expect(try String(contentsOf: file, encoding: .utf8) == "root:x:0:0:root\n")
     }
 
+    @Test("exporting a never-started container includes its staged copies over the image's files")
+    func neverStartedContainerExportIncludesStagedCopies() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(
+            digest: "abc123", files: ["/etc/passwd": "root:x:0:0:root\n", "/etc/app.conf": "image\n"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+        try await expectStagedCopiesExported(fixture: fixture, container: container)
+    }
+
+    @Test("exporting a started container includes its staged copies over the rootfs files")
+    func startedContainerExportIncludesStagedCopies() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeRootfs(
+            containerId: "web", files: ["/etc/passwd": "root:x:0:0:root\n", "/etc/app.conf": "rootfs\n"])
+        let container = try fixture.makeContainer(id: "web", status: .stopped, startedDate: Date())
+        try await expectStagedCopiesExported(fixture: fixture, container: container)
+    }
+
+    /// Stages `/etc/app.conf` (also in the rootfs) and `/opt/app/run.sh` (whose
+    /// parents are not), then checks the export holds both once, with the staged content.
+    private func expectStagedCopiesExported(fixture: PreStartFixture, container: ContainerSnapshot) async throws {
+        let staging = fixture.appSupport.appendingPathComponent("staged")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let conf = staging.appendingPathComponent("app.conf")
+        let script = staging.appendingPathComponent("run.sh")
+        try "staged\n".write(to: conf, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o750], ofItemAtPath: script.path)
+        let staged: [PreStartInjectionStore.StagedFile] = [
+            .init(guestPath: "/etc/app.conf", hostPath: conf.path),
+            .init(guestPath: "/opt/app/run.sh", hostPath: script.path),
+        ]
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in }, stagedFiles: { _ in staged })
+
+        let tarURL = try await service.exportRootfs(container: container)
+        defer { try? FileManager.default.removeItem(at: tarURL) }
+        #expect(!FileManager.default.fileExists(atPath: tarURL.appendingPathExtension("rootfs").path))
+
+        let data = try Data(contentsOf: tarURL)
+        let paths = try fixture.tarEntries(data).map { StagedCopyArchive.normalize($0.path) }
+        #expect(paths.filter { $0 == "etc/app.conf" }.count == 1)
+        #expect(paths.contains("opt"))
+        #expect(paths.contains("opt/app"))
+
+        let extracted = try fixture.extractTar(data)
+        defer { try? FileManager.default.removeItem(at: extracted) }
+        let root = extracted
+        #expect(try String(contentsOf: root.appendingPathComponent("etc/app.conf"), encoding: .utf8) == "staged\n")
+        #expect(try String(contentsOf: root.appendingPathComponent("etc/passwd"), encoding: .utf8) == "root:x:0:0:root\n")
+        let runSh = root.appendingPathComponent("opt/app/run.sh")
+        #expect(try String(contentsOf: runSh, encoding: .utf8) == "#!/bin/sh\n")
+        let mode = try FileManager.default.attributesOfItem(atPath: runSh.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o750)
+    }
+
+    @Test("exporting leaves out a staged copy a client mount covers")
+    func exportSkipsStagedCopyUnderClientMount() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeRootfs(containerId: "web", files: ["/etc/app.conf": "rootfs\n"])
+        let staging = fixture.appSupport.appendingPathComponent("staged")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let conf = staging.appendingPathComponent("app.conf")
+        let script = staging.appendingPathComponent("run.sh")
+        try "staged\n".write(to: conf, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: script, atomically: true, encoding: .utf8)
+        let staged: [PreStartInjectionStore.StagedFile] = [
+            .init(guestPath: "/etc/app.conf", hostPath: conf.path),
+            .init(guestPath: "/opt/run.sh", hostPath: script.path),
+        ]
+        // Started: rebuilt with the client's mount at /etc/app.conf and the staged copy it left.
+        var container = try fixture.makeContainer(id: "web", status: .stopped, startedDate: Date())
+        container.configuration.mounts = [
+            .virtiofs(source: "/tmp/client-app.conf", destination: "/etc/app.conf", options: []),
+            staged[1].mount,
+        ]
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in }, stagedFiles: { _ in staged })
+
+        let tarURL = try await service.exportRootfs(container: container)
+        defer { try? FileManager.default.removeItem(at: tarURL) }
+
+        let extracted = try fixture.extractTar(try Data(contentsOf: tarURL))
+        defer { try? FileManager.default.removeItem(at: extracted) }
+        #expect(try String(contentsOf: extracted.appendingPathComponent("etc/app.conf"), encoding: .utf8) == "rootfs\n")
+        #expect(try String(contentsOf: extracted.appendingPathComponent("opt/run.sh"), encoding: .utf8) == "#!/bin/sh\n")
+    }
+
+    @Test("exporting leaves out a staged copy a client mount covers through a rootfs symlink")
+    func exportSkipsStagedCopyUnderClientMountThroughSymlink() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(digest: "abc123", files: ["/run/.keep": ""], links: ["/var/run": "/run"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let staging = fixture.appSupport.appendingPathComponent("staged")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let token = staging.appendingPathComponent("token")
+        try "secret\n".write(to: token, atomically: true, encoding: .utf8)
+        let staged: [PreStartInjectionStore.StagedFile] = [.init(guestPath: "/var/run/token", hostPath: token.path)]
+        var container = try fixture.makeContainer(id: "web")
+        container.configuration.mounts = [.virtiofs(source: "/tmp/client-run", destination: "/run", options: [])]
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in }, stagedFiles: { _ in staged })
+
+        let tarURL = try await service.exportRootfs(container: container)
+        defer { try? FileManager.default.removeItem(at: tarURL) }
+
+        let paths = try fixture.tarEntries(try Data(contentsOf: tarURL)).map { StagedCopyArchive.normalize($0.path) }
+        #expect(paths.contains("run/.keep"))
+        #expect(!paths.contains("run/token"))
+        #expect(!paths.contains("var/run/token"))
+    }
+
+    @Test("a failed staged-file lookup during export is an archive error")
+    func stagedFileLookupFailureIsArchiveError() async throws {
+        struct LookupFailed: Error {}
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+
+        try fixture.writeSnapshot(digest: "abc123", files: ["/etc/passwd": "root:x:0:0:root\n"])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+        let service = ClientArchiveService(
+            appSupportPath: fixture.appSupport, flushGuest: { _ in }, stagedFiles: { _ in throw LookupFailed() })
+
+        do {
+            let tarURL = try await service.exportRootfs(container: container)
+            try? FileManager.default.removeItem(at: tarURL)
+            Issue.record("expected operationFailed")
+        } catch let error as ClientArchiveError {
+            guard case .operationFailed = error else {
+                Issue.record("expected operationFailed, got \(error)")
+                return
+            }
+        }
+    }
+
     @Test("a path absent from the snapshot throws pathNotFound")
     func missingPathInSnapshotThrowsPathNotFound() async throws {
         let fixture = PreStartFixture()
@@ -364,7 +509,7 @@ private struct PreStartFixture {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("prestart-\(UUID().uuidString)")
         // No real guest sync: a unit test must not reach XPC (the running-container
         // test would otherwise exec /bin/sync through ContainerClient).
-        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in })
+        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in }, stagedFiles: { _ in [] })
     }
 
     func cleanUp() {
