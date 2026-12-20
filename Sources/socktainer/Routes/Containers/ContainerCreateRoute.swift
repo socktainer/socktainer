@@ -295,12 +295,13 @@ extension ContainerCreateRoute {
             }
 
             // Handle Entrypoint and Cmd from request, following Docker semantics
-            let commandLine = ContainerCreateRoute.resolveCommandLine(
+            let (entrypoint, command) = ContainerCreateRoute.resolveEntrypointAndCmd(
                 requestEntrypoint: body.Entrypoint,
                 requestCmd: body.Cmd,
                 imageEntrypoint: imageConfig?.entrypoint,
                 imageCmd: imageConfig?.cmd
             )
+            let commandLine = entrypoint + command
 
             // Use working directory from request if provided and not empty, otherwise from image config
             let finalWorkingDirectory = (body.WorkingDir?.isEmpty == false) ? body.WorkingDir! : workingDirectory
@@ -474,6 +475,9 @@ extension ContainerCreateRoute {
             guard !LabelNormalization.containsReservedKey(originalLabels) else {
                 throw Abort(.badRequest, reason: "Label key '\(LabelNormalization.mappingKey)' is reserved for internal use")
             }
+            if let key = CommitImageConfig.CreateRecord.reservedKey(in: originalLabels) {
+                throw Abort(.badRequest, reason: "Label key '\(key)' is reserved for internal use")
+            }
             var containerLabels = LabelNormalization.sanitize(originalLabels)
             if let mapping = LabelNormalization.buildMapping(originalLabels) {
                 containerLabels[LabelNormalization.mappingKey] = mapping
@@ -494,6 +498,20 @@ extension ContainerCreateRoute {
                     req.logger.warning("Failed to encode healthcheck config: \(error) — healthcheck will not be persisted")
                 }
             }
+
+            // Apple Container keeps one command line and no image metadata; record what
+            // `docker commit` needs to rebuild the image config.
+            let createRecord = CommitImageConfig.CreateRecord(
+                Entrypoint: entrypoint,
+                Cmd: command,
+                ExposedPorts: Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys).sorted(),
+                Volumes: Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys).sorted(),
+                ImageLabels: imageConfig?.labels ?? [:],
+                ImageStopSignal: imageConfig?.stopSignal,
+                // moby commits the env as requested, not as rewritten.
+                Env: finalEnv == mergedEnv ? nil : mergedEnv
+            )
+            containerLabels.merge(createRecord.labels()) { _, record in record }
 
             // Apple Container has no native restart-policy concept; persist the requested
             // policy the same way as Healthcheck so the start route's die observer can honor it.
@@ -1050,6 +1068,18 @@ extension ContainerCreateRoute {
         imageEntrypoint: [String]?,
         imageCmd: [String]?
     ) -> [String] {
+        let (entrypoint, cmd) = resolveEntrypointAndCmd(
+            requestEntrypoint: requestEntrypoint, requestCmd: requestCmd, imageEntrypoint: imageEntrypoint, imageCmd: imageCmd)
+        return entrypoint + cmd
+    }
+
+    /// `resolveCommandLine` before joining: the effective Entrypoint and Cmd.
+    static func resolveEntrypointAndCmd(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> (entrypoint: [String], cmd: [String]) {
         var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
         var cmd = requestCmd ?? []
         if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
@@ -1058,7 +1088,7 @@ extension ContainerCreateRoute {
         if entrypoint == [""] {
             entrypoint = []
         }
-        return entrypoint + cmd
+        return (entrypoint, cmd)
     }
 
     /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
