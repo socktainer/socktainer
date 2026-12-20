@@ -59,7 +59,14 @@ actor ContainerInfoCache {
     func consumeAutoRemove(id: String) -> Bool {
         guard let sibling = autoRemoveSibling[id] else { return false }
         autoRemoveSibling.removeValue(forKey: id)
-        autoRemoveSibling.removeValue(forKey: sibling)
+        // Not a newer container's mark, made under the name since.
+        if autoRemoveSibling[sibling] == id { autoRemoveSibling.removeValue(forKey: sibling) }
         return true
+    }
+
+    /// `consumeAutoRemove`, returning the hex id the mark was made with.
+    func consumeAutoRemove(id: String, nativeId: String) -> String? {
+        guard let sibling = autoRemoveSibling[id], consumeAutoRemove(id: id) else { return nil }
+        return id == nativeId ? sibling : id
     }
 }
