@@ -122,6 +122,19 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerInfoCache.shared.remove(id: container.id)
     }
 
+    @Test("a removed wait whose container a failed start deleted returns the recorded code")
+    func removedWaitAfterDelete() async throws {
+        let container = try snapshot("rm-wait-removed-start-fails")
+        let mock = StaticSnapshotClientMock(snapshot: container, waitError: ClientContainerError.notFound(id: "hex-ref"))
+        await #expect(throws: ClientContainerError.self) {
+            try await ContainerWaitRoute.waitRemoved(containerId: "hex-ref", nativeId: container.id, client: mock)
+        }
+        await ContainerExitCodeStore.shared.set(id: container.id, code: 127)
+        let result = try await ContainerWaitRoute.waitRemoved(containerId: "hex-ref", nativeId: container.id, client: mock)
+        #expect(result.StatusCode == 127)
+        await ContainerExitCodeStore.shared.remove(id: container.id)
+    }
+
     @Test("a persisted --rm container an exit observer already cleaned up is not cleaned up again")
     func recordedAutoRemoveAfterObserver() async throws {
         let container = try snapshot("rm-recorded-observer-done")
