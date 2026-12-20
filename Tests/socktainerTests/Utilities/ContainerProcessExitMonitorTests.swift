@@ -29,6 +29,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -61,11 +62,40 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
 
         #expect(code == 0)
+        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
+        #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("a run whose monitor begins after a later start failed keeps that start's code")
+    func lateMonitorKeepsFailedStartCode() async {
+        let hexId = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+        // Handed over with the process when the run started.
+        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
+        _ = await ContainerExitCodeStore.shared.recordFailedStart(
+            id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: codeGeneration)
+
+        _ = await ContainerProcessExitMonitor.run(
+            wait: { 0 },
+            hexId: hexId,
+            nativeId: nativeId,
+            fallbackImage: "alpine:latest",
+            fallbackLabels: [:],
+            dnsServer: nil,
+            broadcaster: nil,
+            runEpoch: 0,
+            codeGeneration: codeGeneration,
+            outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0
+        )
+
         #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
         #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
@@ -85,6 +115,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -113,6 +144,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -143,6 +175,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -190,6 +223,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
