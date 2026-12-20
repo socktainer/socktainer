@@ -16,6 +16,8 @@ actor ContainerExitCodeStore {
     private var generations: [String: Int] = [:]
     /// The code `remove` cleared for a start, which a failed start may keep (`recordFailedStart`).
     private var cleared: [String: Int32] = [:]
+    /// The generation of a start that failed after booting the container: no run records under it.
+    private var bootFailedGeneration: [String: Int] = [:]
 
     /// Returns the current exit-code generation token for `id`.
     func currentGeneration(id: String) -> Int {
@@ -67,7 +69,18 @@ actor ContainerExitCodeStore {
     func forget(id: String) {
         codes.removeValue(forKey: id)
         cleared.removeValue(forKey: id)
+        bootFailedGeneration.removeValue(forKey: id)
         generations[id, default: 0] += 1
+    }
+
+    /// A start failed after booting the container, before its run began.
+    func failedAfterBoot(id: String) {
+        bootFailedGeneration[id] = generations[id, default: 0]
+    }
+
+    /// Whether the failed start that read `generation` booted the container and began no run.
+    func bootedWithoutRun(id: String, generation: Int) -> Bool {
+        bootFailedGeneration[id] == generation
     }
 
     /// Records a failed start's exit code as moby's `containerStart` does: 127 and 126 always,
@@ -525,6 +538,8 @@ struct ClientContainerService: ClientContainerProtocol {
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             if Self.isAlreadyStarted(error) { return }
+            // No run began, so no recorder reports it (`handleFailedStart`).
+            await ContainerExitCodeStore.shared.failedAfterBoot(id: container.id)
             throw error
         }
 

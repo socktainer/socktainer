@@ -80,8 +80,8 @@ enum ContainerProcessExitMonitor {
         // fire ContainerDeleteRoute's cleanup. Only the observer that reported the exit does it,
         // so `destroy` cannot precede the `die` it belongs to; with no broadcaster at all there
         // is no ordering to keep and this monitor is the only thing that can clean up.
-        // consumeAutoRemove still gates on --rm and dedups a second observer racing the exit.
-        if ownsDieEvent || broadcaster == nil, await ContainerInfoCache.shared.consumeAutoRemove(id: hexId) {
+        // claimForExit still gates on --rm and dedups a second observer or a failed start racing the exit.
+        if ownsDieEvent || broadcaster == nil, await ContainerAutoRemoveCleanup.claimForExit(markId: hexId, nativeId: nativeId) {
             await ContainerAutoRemoveCleanup.perform(
                 hexId: hexId,
                 nativeId: nativeId,
