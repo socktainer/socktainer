@@ -25,10 +25,10 @@ struct PendingAttachStartTests {
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         #expect(await registry.claim(containerId: "c1") != nil)
-        await registry.finish(containerId: "c1", result: .success(StubProcess(id: "p1")))
+        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p1"), codeGeneration: 0)))
 
-        let process = try await registry.waitForStart(containerId: "c1", token: token)
-        #expect(process.id == "p1")
+        let started = try await registry.waitForStart(containerId: "c1", token: token)
+        #expect(started.process.id == "p1")
     }
 
     @Test("an attach waiting for the start resumes once the start finishes")
@@ -42,9 +42,9 @@ struct PendingAttachStartTests {
         let waiter = Task { try await registry.waitForStart(containerId: "c1", token: token) }
         try await Task.sleep(nanoseconds: 20_000_000)
         #expect(await registry.claim(containerId: "c1") != nil)
-        await registry.finish(containerId: "c1", result: .success(StubProcess(id: "p2")))
+        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p2"), codeGeneration: 0)))
 
-        #expect(try await waiter.value.id == "p2")
+        #expect(try await waiter.value.process.id == "p2")
     }
 
     @Test("a failed start ends the waiting attach with an error")
@@ -89,8 +89,8 @@ struct PendingAttachStartTests {
         #expect(await registry.claim(containerId: "c1") != nil)
         #expect(await registry.cancel(containerId: "c1", token: token) == false, "the start path owns the pipes now")
 
-        await registry.finish(containerId: "c1", result: .success(StubProcess(id: "p3")))
-        #expect(try await registry.waitForStart(containerId: "c1", token: token).id == "p3")
+        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p3"), codeGeneration: 0)))
+        #expect(try await registry.waitForStart(containerId: "c1", token: token).process.id == "p3")
     }
 
     @Test("a second attach to the same stopped container is refused")
@@ -186,14 +186,14 @@ struct PendingAttachStartTests {
         let starter = Task {
             try await Task.sleep(nanoseconds: 20_000_000)
             _ = await PendingAttachStart.shared.claim(containerId: id)
-            await PendingAttachStart.shared.finish(containerId: id, result: .success(StubProcess(id: "p4")))
+            await PendingAttachStart.shared.finish(containerId: id, result: .success(.init(process: StubProcess(id: "p4"), codeGeneration: 0)))
         }
-        let process = await PendingAttachStart.awaitStart(
+        let started = await PendingAttachStart.awaitStart(
             containerId: id, token: token, pipes: pipes,
             clientGone: { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000) } })
         try await starter.value
 
-        #expect(process?.id == "p4")
+        #expect(started?.process.id == "p4")
     }
 }
 

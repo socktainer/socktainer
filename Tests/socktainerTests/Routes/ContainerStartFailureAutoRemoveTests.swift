@@ -294,7 +294,9 @@ struct ContainerStartFailureAutoRemoveTests {
 
         _ = await ContainerProcessExitMonitor.run(
             wait: { 0 }, hexId: hexId, nativeId: container.id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil,
-            broadcaster: nil, runEpoch: 0, outputFlushGraceNs: 0, exitCodeRetryDelayNs: 0)
+            broadcaster: nil, runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: container.id), outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0)
 
         #expect(await ContainerInfoCache.shared.get(id: container.id) == nil, "the later observer cleaned it up")
         #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id, hexId: hexId) == .taken)

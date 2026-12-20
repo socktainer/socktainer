@@ -545,7 +545,8 @@ struct ClientContainerService: ClientContainerProtocol {
 
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
-            await PendingAttachStart.shared.finish(containerId: container.id, result: .success(process))
+            await PendingAttachStart.shared.finish(
+                containerId: container.id, result: .success(.init(process: process, codeGeneration: codeGeneration)))
             return
         }
 
