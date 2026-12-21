@@ -541,7 +541,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             // A container that is already booted was started by an earlier request.
-            if Self.isAlreadyStarted(error) { return }
+            if isBenignStartRace(error) { return }
             throw error
         }
 
@@ -570,7 +570,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 attached.closeAfterHandoff()
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
-            if Self.isAlreadyStarted(error) { return }
+            if isBenignStartRace(error) { return }
             // No run began, so no recorder reports it (`handleFailedStart`).
             await ContainerExitCodeStore.shared.failedAfterBoot(id: container.id)
             throw error
@@ -598,11 +598,6 @@ struct ClientContainerService: ClientContainerProtocol {
             }
             try? await RestartPolicyOverrideStore.shared.recordExit(id: hexContainerId, code: code)
         }
-    }
-
-    private static func isAlreadyStarted(_ error: Error) -> Bool {
-        let errorMessage = error.localizedDescription
-        return errorMessage.contains("booted") || errorMessage.contains("expected to be in created state")
     }
 
     func stop(id: String, signal: String?, timeout: Int?) async throws {
