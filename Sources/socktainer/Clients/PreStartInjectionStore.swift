@@ -51,6 +51,10 @@ actor PreStartInjectionStore {
     private var claims: [String: [CreateClaim]] = [:]
     private var autoRemoveURL: URL?
     private var logger = Logger(label: "PreStartInjectionStore")
+    /// Docker ids of the containers whose recorded `autoRemove` a failed start or an exit
+    /// observer has claimed (`claimAutoRemove`): by creation, as a container reusing the name
+    /// has its own.
+    private var autoRemoveClaimed: Set<String> = []
 
     func configure(storageDirectory: URL, logger: Logger) {
         self.logger = logger
@@ -102,6 +106,23 @@ actor PreStartInjectionStore {
         if claims[claim.containerId]?.isEmpty == true {
             claims[claim.containerId] = nil
         }
+    }
+
+    enum AutoRemoveClaim { case claimed, taken, notRecorded }
+
+    /// `claimed` for one caller only when the container was created with `autoRemove`, so
+    /// concurrent failed starts and exit observers (`claimForExit`) remove it once.
+    /// `hexId`: the Docker id of the creation being removed. Stays `taken` after the claimer's
+    /// delete clears the recorded option.
+    func claimAutoRemove(containerId: String, hexId: String) -> AutoRemoveClaim {
+        if autoRemoveClaimed.contains(hexId) { return .taken }
+        guard autoRemove[containerId] == true else { return .notRecorded }
+        autoRemoveClaimed.insert(hexId)
+        return .claimed
+    }
+
+    func releaseAutoRemoveClaim(hexId: String) {
+        autoRemoveClaimed.remove(hexId)
     }
 
     /// The options of the container, or of the create making it before it is done.

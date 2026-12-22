@@ -16,6 +16,10 @@ actor ContainerExitCodeStore {
     private var generations: [String: Int] = [:]
     /// The code `remove` cleared for a start, which a failed start may keep (`recordFailedStart`).
     private var cleared: [String: Int32] = [:]
+    /// The generation of a start that failed after booting the container: no run records under it.
+    private var bootFailedGeneration: [String: Int] = [:]
+    /// The generation `remove` replaced before its run's code arrived: that code is kept in `cleared`.
+    private var removedGeneration: [String: Int] = [:]
 
     /// Returns the current exit-code generation token for `id`.
     func currentGeneration(id: String) -> Int {
@@ -25,7 +29,14 @@ actor ContainerExitCodeStore {
     /// Records `code` only when `generation` still matches the active run for `id`.
     @discardableResult
     func set(id: String, code: Int32, generation: Int) -> Bool {
-        guard generations[id, default: 0] == generation else { return false }
+        guard generations[id, default: 0] == generation else {
+            // The run a start replaced before its code arrived: a failed start may keep it.
+            if removedGeneration[id] == generation {
+                removedGeneration.removeValue(forKey: id)
+                cleared[id] = code
+            }
+            return false
+        }
         set(id: id, code: code)
         return true
     }
@@ -33,6 +44,7 @@ actor ContainerExitCodeStore {
     func set(id: String, code: Int32) {
         codes[id] = code
         cleared.removeValue(forKey: id)
+        removedGeneration.removeValue(forKey: id)
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         if let pending = waiters.removeValue(forKey: id) {
@@ -57,8 +69,17 @@ actor ContainerExitCodeStore {
         return codes[id]
     }
 
-    func remove(id: String) {
-        if let code = codes.removeValue(forKey: id) { cleared[id] = code }
+    /// `keepsLateCode`: a code arriving for the replaced run is kept for a failed start; only
+    /// ids a failed start records under need it.
+    func remove(id: String, keepsLateCode: Bool = true) {
+        if let code = codes.removeValue(forKey: id) {
+            cleared[id] = code
+            removedGeneration.removeValue(forKey: id)
+        } else if keepsLateCode {
+            // The replaced run's code is pending: an older cleared one must not stand in for it.
+            cleared.removeValue(forKey: id)
+            removedGeneration[id] = generations[id, default: 0]
+        }
         generations[id, default: 0] += 1
     }
 
@@ -67,7 +88,30 @@ actor ContainerExitCodeStore {
     func forget(id: String) {
         codes.removeValue(forKey: id)
         cleared.removeValue(forKey: id)
+        bootFailedGeneration.removeValue(forKey: id)
+        removedGeneration.removeValue(forKey: id)
         generations[id, default: 0] += 1
+    }
+
+    /// A start succeeded: a later failed start keeps this run's code, not the one before.
+    func started(id: String) {
+        cleared.removeValue(forKey: id)
+        removedGeneration.removeValue(forKey: id)
+    }
+
+    /// Whether a failed start read at `generation` has the earlier code known, or a newer start took over.
+    func earlierCodeSettled(id: String, generation: Int) -> Bool {
+        codes[id] != nil || cleared[id] != nil || generations[id, default: 0] != generation
+    }
+
+    /// A start failed after booting the container, before its run began.
+    func failedAfterBoot(id: String) {
+        bootFailedGeneration[id] = generations[id, default: 0]
+    }
+
+    /// Whether the failed start that read `generation` booted the container and began no run.
+    func bootedWithoutRun(id: String, generation: Int) -> Bool {
+        bootFailedGeneration[id] == generation
     }
 
     /// Records a failed start's exit code as moby's `containerStart` does: 127 and 126 always,
@@ -77,10 +121,11 @@ actor ContainerExitCodeStore {
     /// newer start has opened a generation since `generation` was read.
     func recordFailedStart(id: String, code: Int32, generation: Int) -> Int32? {
         guard generations[id, default: 0] == generation else { return nil }
-        let earlier = codes[id] ?? cleared[id]
+        var recorded = code
         // Not the wait-failure sentinel (-1): it stands for an unknown code, as 128 does.
-        let kept = code == ContainerStartRoute.unknownExitCode ? earlier.flatMap { $0 > 0 ? $0 : nil } : nil
-        let recorded = kept ?? code
+        if code == ContainerStartRoute.unknownExitCode, let earlier = codes[id] ?? cleared[id], earlier > 0 {
+            recorded = earlier
+        }
         generations[id, default: 0] += 1
         set(id: id, code: recorded)
         return recorded
@@ -507,10 +552,11 @@ struct ClientContainerService: ClientContainerProtocol {
             // returning the stale code (e.g. after a restart).
             await ContainerExitCodeStore.shared.remove(id: container.id)
             // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
-            await ContainerExitCodeStore.shared.remove(id: hexContainerId)
+            await ContainerExitCodeStore.shared.remove(id: hexContainerId, keepsLateCode: false)
             codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
             try await ExtraHostsFile.refresh(containerId: container.id)
             try await process.start()
+            await ContainerExitCodeStore.shared.started(id: container.id)
             try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
             // An automatic restart (the restart-policy observer marks the instance
             // pending before it calls start) must spend one unit of the same durable
@@ -525,12 +571,15 @@ struct ClientContainerService: ClientContainerProtocol {
                 await PendingAttachStart.shared.finish(containerId: container.id, result: .failure(error))
             }
             if Self.isAlreadyStarted(error) { return }
+            // No run began, so no recorder reports it (`handleFailedStart`).
+            await ContainerExitCodeStore.shared.failedAfterBoot(id: container.id)
             throw error
         }
 
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
-            await PendingAttachStart.shared.finish(containerId: container.id, result: .success(process))
+            await PendingAttachStart.shared.finish(
+                containerId: container.id, result: .success(.init(process: process, codeGeneration: codeGeneration)))
             return
         }
 

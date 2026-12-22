@@ -33,6 +33,8 @@ extension ContainerRestartRoute {
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            } catch {
+                throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")
             }
 
             if let nativeId = snapshot?.id {
