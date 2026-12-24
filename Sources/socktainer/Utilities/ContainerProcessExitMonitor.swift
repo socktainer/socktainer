@@ -46,9 +46,8 @@ enum ContainerProcessExitMonitor {
         // any die observer wakes and races ahead.
         try? await Task.sleep(nanoseconds: outputFlushGraceNs)
         // A later start, or a failed one, keeps its own code.
-        if await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration) {
-            await ContainerExitCodeStore.shared.set(id: hexId, code: code)
-            // An attached run records its exit here instead of in `startInternal`, so the durable
+        if await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration, alias: hexId) {
+            // An attached run records its exit here instead of in `launch`, so the durable
             // lifecycle needs the same fact: daemon recovery decides on-failure restarts from the
             // persisted exit code, and an unrecorded one is indistinguishable from "still running".
             // Containers the attach route bootstrapped on its own have no lifecycle record, and

@@ -41,6 +41,17 @@ struct DieEventOwnershipTests {
         #expect(await ownership.claimForStart(id: "c1", epoch: run, generation: 2))
     }
 
+    @Test("a start held up since before a restart does not take the restarted run's reservation")
+    func lateStartKeepsNewerReservation() async {
+        let ownership = DieEventOwnership()
+        let restarted = await ownership.beginRestartedRun(id: "c1")
+        await ownership.reserveForStart(id: "c1", epoch: restarted, generation: 2)
+
+        #expect(await ownership.beginRun(id: "c1") == restarted)
+        await ownership.reserveForStart(id: "c1", epoch: restarted, generation: 1)
+        #expect(await ownership.claimForStart(id: "c1", epoch: restarted, generation: 2))
+    }
+
     @Test("a claimed run stays claimed, so a late observer cannot double-emit")
     func ownershipSurvivesTheRun() async {
         let ownership = DieEventOwnership()

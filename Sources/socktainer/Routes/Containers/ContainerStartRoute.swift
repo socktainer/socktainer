@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerResource
+import ContainerizationError
 import Foundation
 import Logging
 import Vapor
@@ -28,8 +29,7 @@ extension ContainerStartRoute {
                 throw Abort(.badRequest, reason: "Missing container ID")
             }
 
-            let query = try req.query.decode(ContainerStartQuery.self)
-            let detachKeys = query.detachKeys
+            _ = try req.query.decode(ContainerStartQuery.self)
 
             let preStartSnapshot: ContainerSnapshot?
             do {
@@ -41,71 +41,72 @@ extension ContainerStartRoute {
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             }
 
-            let runEpoch: Int
-            do {
-                guard let container = preStartSnapshot else {
-                    throw Abort(.notFound, reason: "No such container: \(id)")
-                }
-
-                await ContainerRestartState.shared.reset(id: container.id)
-
-                await ContainerStartRoute.ensureDNSSidecarBeforeStart(for: container, req: req)
-
-                // If container is already running, return success (Docker CLI behavior)
-                if container.status == .running {
-                    req.logger.debug("Container \(id) is already running")
-                    // Joins the run the attach route opened rather than starting a new one:
-                    // `docker run` bootstraps through attach and then starts, and both observers
-                    // must land on the same run for one of them to lose.
-                    runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                } else {
-                    // Try to start the container
-                    try await client.start(id: id, detachKeys: detachKeys)
-                    // Executing now, and this request caused it: open a run so the exit is
-                    // claimable.
-                    runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                    req.logger.debug("Started container \(id)")
-                }
-
-            } catch {
-                // Started anyway: by another request that won the race, or despite the error
-                // (`handleFailedStart` returns false when the container is running).
-                var isAlreadyRunning = isBenignStartRace(error)
-                if !isAlreadyRunning, let container = preStartSnapshot {
-                    isAlreadyRunning = await !ContainerStartRoute.handleFailedStart(
-                        container: container, error: error, client: client, req: req)
-                }
-
-                guard isAlreadyRunning else {
-                    req.logger.error("Failed to start container \(id): \(error)")
-                    throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
-                }
-                req.logger.debug("Container \(id) was already running or bootstrapped")
-                // Started by whoever won the race — the attach path — so join its run.
-                runEpoch = await DieEventOwnership.shared.beginRun(id: preStartSnapshot?.id ?? id)
+            guard let container = preStartSnapshot else {
+                throw Abort(.notFound, reason: "No such container: \(id)")
             }
 
+            // The canonical 64-char Docker ID the create event returned, for the cache and all
+            // lifecycle events, however /start named the container.
+            let eventId = DockerContainerID.hexId(for: container)
+
+            await ContainerStartRoute.ensureDNSSidecarBeforeStart(for: container, req: req)
+
+            let codeGenerationBefore = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+            let generation: Int
+            do {
+                // A running container goes through the start too: only it can tell a run that is
+                // set up from one started elsewhere, and fail an attach parked for this start.
+                // By the native id, under which the attach parks.
+                switch try await client.startRun(id: container.id, hexId: eventId, reason: .user) {
+                case .started(let started):
+                    generation = started
+                case .alreadyRunning, .superseded:
+                    // The start that launched the run reports it and applies its restart policy.
+                    req.logger.debug("Container \(id) is already running")
+                    return .noContent
+                }
+            } catch {
+                var (error, codeGeneration) = ClientContainerError.unwrappingFailedStart(error)
+                if codeGeneration == nil, error is StartStateUnknownError, container.startedDate == nil {
+                    // A never-started --rm container still goes, unless it runs after all (Apple
+                    // refuses then): `docker run --rm` waits for its removal.
+                    codeGeneration = codeGenerationBefore
+                }
+                req.logger.error("Failed to start container \(id): \(error)")
+                // Something is missing: the container (removed since the lookup above, or
+                // lost by a failed pre-start rebuild), or something it needs, such as its
+                // network or the default kernel. Checked before an AutoRemove cleanup.
+                let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
+                await ContainerStartRoute.handleFailedStart(
+                    container: container, codeGeneration: codeGeneration, client: client, req: req)
+                if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
+                throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
+            }
+            req.logger.debug("Started container \(id)")
+            // Joins the run an attached client (`docker run`, `docker start -a`) opened while the
+            // start booted with its pipes, so both observers land on the same run and one of them
+            // loses; otherwise this request opens the run.
+            let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
+
             let startedSnapshot = await ContainerStartRoute.performPostStartSetup(
-                id: id,
+                nativeId: container.id,
+                hexId: eventId,
                 client: client,
                 dnsServer: req.application.storage[SocktainerDNSServerKey.self],
                 healthManager: req.application.storage[HealthCheckManagerKey.self],
                 logger: req.logger
             )
 
-            let metadataSnapshot = startedSnapshot ?? preStartSnapshot
-            // Derive the canonical 64-char Docker ID once here so the cache and all
-            // lifecycle events use the same stable id the create event returned.
-            let eventId = metadataSnapshot.map { DockerContainerID.hexId(for: $0) } ?? id
-            if let snap = metadataSnapshot {
-                // Store under canonical hexId so later lookups by the Docker hex ID always
-                // hit, regardless of whether /start was called by name or short ID.
-                let containerIP = ContainerStartRoute.dnsAttachmentIP(in: startedSnapshot)
+            let started = startedSnapshot ?? container
+            let labels = LabelNormalization.restore(started.configuration.labels)
+            let containerIP = ContainerStartRoute.dnsAttachmentIP(in: startedSnapshot)
+            // Without one, the name may be a new container's by now.
+            if startedSnapshot != nil {
                 await ContainerInfoCache.shared.set(
                     hexId: eventId,
-                    nativeId: snap.id,
-                    image: snap.configuration.image.reference,
-                    labels: LabelNormalization.restore(snap.configuration.labels),
+                    nativeId: started.id,
+                    image: started.configuration.image.reference,
+                    labels: labels,
                     ip: containerIP
                 )
             }
@@ -115,51 +116,39 @@ extension ContainerStartRoute {
             }
 
             // moby logs per-volume "mount" events while setting up the container's mounts,
-            // before the "start" event (daemon/volumes_unix.go). Same pragmatism as the
-            // ungated "start" below: a redundant /start re-emits them.
-            if let snap = metadataSnapshot {
-                await VolumeMountEvents.broadcastMounts(for: snap, containerId: eventId, broadcaster: broadcaster)
-            }
+            // before the "start" event (daemon/volumes_unix.go).
+            await VolumeMountEvents.broadcastMounts(for: started, containerId: eventId, broadcaster: broadcaster)
 
-            // Emit "start" on every successful /start. We intentionally do NOT gate this on
-            // "did this call transition the container to running": for a foreground `docker run`,
-            // the attach route bootstraps and starts the container BEFORE /start is invoked, so
-            // /start sees it already running — indistinguishable from a redundant `docker start`.
-            // Gating dropped the start (and die) events for the common `docker run` case, so we
-            // accept a possible extra event on the rare redundant `docker start` instead.
+            // Only for the start that launched or adopted the run, as moby does.
             let event = DockerEvent.simpleEvent(
                 id: eventId,
                 type: "container",
                 status: "start",
-                image: metadataSnapshot?.configuration.image.reference ?? "",
-                name: metadataSnapshot?.id ?? id,
-                labels: LabelNormalization.restore(metadataSnapshot?.configuration.labels ?? [:])
+                image: started.configuration.image.reference,
+                name: started.id,
+                labels: labels
             )
             await broadcaster.broadcast(event)
 
             // Observe the container process exit to fire the "die" event.
             // Runs as a detached background task — the start route returns immediately.
-            if let snap = metadataSnapshot {
-                let restartPolicy = RestartPolicyManager.decode(from: snap.configuration.labels)
-                let generation = await ContainerRestartState.shared.currentGeneration(id: snap.id)
-                await ContainerStartRoute.armRestartObserver(
-                    nativeId: snap.id,
-                    eventId: eventId,
-                    image: snap.configuration.image.reference,
-                    name: snap.id,
-                    labels: LabelNormalization.restore(snap.configuration.labels),
-                    ip: ContainerStartRoute.dnsAttachmentIP(in: startedSnapshot),
-                    refreshCache: false,
-                    restartPolicy: restartPolicy,
-                    generation: generation,
-                    runEpoch: runEpoch,
-                    broadcaster: broadcaster,
-                    dnsServer: req.application.storage[SocktainerDNSServerKey.self],
-                    healthManager: req.application.storage[HealthCheckManagerKey.self],
-                    client: client,
-                    logger: req.logger
-                )
-            }
+            await ContainerStartRoute.armRestartObserver(
+                nativeId: started.id,
+                eventId: eventId,
+                image: started.configuration.image.reference,
+                name: started.id,
+                labels: labels,
+                ip: containerIP,
+                refreshCache: false,
+                restartPolicy: RestartPolicyManager.decode(from: started.configuration.labels),
+                generation: generation,
+                runEpoch: runEpoch,
+                broadcaster: broadcaster,
+                dnsServer: req.application.storage[SocktainerDNSServerKey.self],
+                healthManager: req.application.storage[HealthCheckManagerKey.self],
+                client: client,
+                logger: req.logger
+            )
 
             return .noContent
         }
@@ -213,7 +202,7 @@ extension ContainerStartRoute {
             // stale one broadcasts its own "die" for an exit the current observer already owns.
             // The newer /start superseded this observer's reservation, so the claim below would
             // fail anyway — but returning here also skips its unmount and restart-policy work.
-            guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
+            guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                 return
             }
 
@@ -263,11 +252,11 @@ extension ContainerStartRoute {
                 // bounded by the failure limit below instead of running indefinitely.
                 var consecutiveProbeFailures = 0
                 while !confirmedStopped, consecutiveProbeFailures < Self.unknownExitProbeFailureLimit {
-                    guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
+                    guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
-                    guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
+                    guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
                     do {
@@ -387,28 +376,47 @@ extension ContainerStartRoute {
                 }
                 return
             }
-            // Record the attempt only once we're actually about to restart — a concurrent
-            // /start or /restart landing during the backoff sleep above must not inflate
-            // RestartCount for a restart that the generation check just aborted.
-            let attempt = await ContainerRestartState.shared.nextAttempt(id: nativeId)
             let restartedEpoch: Int
+            let restartedGeneration: Int
             do {
-                try await client.start(id: nativeId, detachKeys: nil)
+                // Counts the attempt only if it launches: a concurrent /start or /restart
+                // must not inflate RestartCount.
+                var outcome: ContainerStartOutcome?
+                for retriesLeft in (0..<5).reversed() where outcome == nil {
+                    do {
+                        outcome = try await client.startRun(id: nativeId, hexId: eventId, reason: .restartPolicy(after: generation))
+                    } catch let error as StartStateUnknownError where retriesLeft > 0 {
+                        // Nothing else would restart it.
+                        logger.warning("restart-policy: retrying the restart of \(nativeId): \(error)")
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                }
+                guard case .started(let started)? = outcome else {
+                    await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                    logger.info("restart-policy: not restarting \(nativeId) — \(outcome.map { "\($0)" } ?? "")")
+                    // An explicit stop leaves it stopped, without DNS as on any other exit (#579).
+                    if outcome == .superseded, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                        await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                    }
+                    return
+                }
+                restartedGeneration = started
                 // A restart is a new run: it needs its own claim. The exit that triggered it
                 // ended the previous run, whose observer keeps the claim it broadcast under, so
                 // this must not join it — every restart after the first would go unreported.
                 restartedEpoch = await DieEventOwnership.shared.beginRestartedRun(id: nativeId)
             } catch {
+                let (error, codeGeneration) = ClientContainerError.unwrappingFailedStart(error)
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
-                logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
+                logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(nextAttemptNumber)): \(error)")
                 // Its exit was reported above; staying stopped, it keeps no DNS aliases. A newer
                 // lifecycle (a manual start) that took over keeps them, which may be why this
                 // start failed (#579).
                 let current = await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation)
                 if let exitSnapshot {
                     await handleFailedStart(
-                        container: exitSnapshot, error: error, client: client, stoppedRun: current, logger: logger,
-                        dnsServer: dnsServer, broadcaster: broadcaster)
+                        container: exitSnapshot, codeGeneration: codeGeneration, client: client, stoppedRun: current,
+                        logger: logger, dnsServer: dnsServer, broadcaster: broadcaster)
                 } else if current {
                     await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 }
@@ -417,7 +425,7 @@ extension ContainerStartRoute {
             await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
 
             let restartedSnapshot = await ContainerStartRoute.performPostStartSetup(
-                id: nativeId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
+                nativeId: nativeId, hexId: eventId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
             )
 
             // Refresh the cache before broadcasting "start" so a listener that reacts to the
@@ -431,7 +439,7 @@ extension ContainerStartRoute {
                 ip: ContainerStartRoute.dnsAttachmentIP(in: restartedSnapshot),
                 refreshCache: restartedSnapshot != nil,
                 restartPolicy: restartPolicy,
-                generation: generation,
+                generation: restartedGeneration,
                 runEpoch: restartedEpoch,
                 broadcaster: broadcaster,
                 dnsServer: dnsServer,
@@ -448,17 +456,24 @@ extension ContainerStartRoute {
         }
     }
 
+    /// Whether `error`, or any error it wraps (e.g. a failed bootstrap), is a not-found.
+    static func isNotFound(_ error: any Error) -> Bool {
+        if case ClientContainerError.notFound = error { return true }
+        return ContainerizationError.hasCode(.notFound, in: error)
+    }
+
     /// What moby does after a failed start (of `/start`, `/restart` or a restart-policy
-    /// restart): record the exit code, so a waiting client returns at once, and remove an
-    /// `AutoRemove` container. Apple Container removes one only after it ran, so
-    /// `docker run --rm` would wait forever.
+    /// restart), whose exit code the launch recorded: remove an `AutoRemove` container. Apple
+    /// Container removes one only after it ran, so `docker run --rm` would wait forever.
     ///
-    /// `stoppedRun`: the start followed a run's end (`/restart`, restart policy), so this path
-    /// drops its aliases. Returns false if the container runs or a newer start took over.
+    /// `codeGeneration`: the exit-code generation the launch opened; nil when the start tried
+    /// nothing, so there is nothing to remove. `stoppedRun`: the start followed a run's end
+    /// (`/restart`, restart policy), so this path drops its aliases. Returns false if a newer
+    /// start took over.
     @discardableResult
     static func handleFailedStart(
         container: ContainerSnapshot,
-        error: any Error,
+        codeGeneration: Int?,
         client: ClientContainerProtocol,
         stoppedRun: Bool = false,
         logger: Logger,
@@ -467,46 +482,13 @@ extension ContainerStartRoute {
     ) async -> Bool {
         let hexId = DockerContainerID.hexId(for: container)
         let labels = LabelNormalization.restore(container.configuration.labels)
-        // Read first, so a concurrent start that succeeds (and opens a new generation) wins.
-        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-        // An error the "already running" check missed can leave the container running, and a
-        // stopping one has a run whose recorder still owns its code. A stopped run's recorder
-        // no longer does (`/restart` reset it), and a start that failed after booting it began
-        // none, so its stop is waited for (2s at most).
-        var presence = await Self.lookup(container.id, client: client)
-        let bootedWithoutRun = await ContainerExitCodeStore.shared.bootedWithoutRun(id: container.id, generation: generation)
-        let noRun = stoppedRun || bootedWithoutRun
-        if noRun {
-            for _ in 0..<20 where presence == .stopping {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                presence = await Self.lookup(container.id, client: client)
-            }
-        }
-        if presence == .running || (presence == .stopping && !noRun) { return false }
-        let code = startFailureExitCode(error)
-        if stoppedRun && code == unknownExitCode {
-            // Only a generic failure keeps an earlier code, so only it waits for the stopped
-            // run's, which may still be on its way (2s at most).
-            for _ in 0..<20 {
-                if await ContainerExitCodeStore.shared.earlierCodeSettled(id: container.id, generation: generation) { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        guard
-            let recordedCode = await ContainerExitCodeStore.shared.recordFailedStart(
-                id: container.id, code: code, generation: generation)
-        else {
+        if let codeGeneration, await ContainerExitCodeStore.shared.currentGeneration(id: container.id) != codeGeneration {
             // A newer start owns the container, its aliases and its --rm mark.
             return false
         }
-        // Survives a daemon restart, as a run's exit code does.
-        try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: recordedCode)
-        if stoppedRun, let dnsServer {
-            // It stays stopped, so it keeps no DNS aliases.
-            let cached = await ContainerInfoCache.shared.get(id: container.id)
-            ContainerAliasCleanup.unregisterAllAliases(
-                nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
-        }
+        // It stays stopped, so it keeps no DNS aliases.
+        if stoppedRun { await unregisterDNSAfterExit(nativeId: container.id, labels: labels, dnsServer: dnsServer) }
+        if codeGeneration == nil { return true }
         // No exit observer was armed for a start that failed, so this path owns the mark. The
         // recorded option decides when there is one, so only one request removes it and emits
         // `destroy`; the cache mark goes too, so exit observers leave it alone.
@@ -534,6 +516,11 @@ extension ContainerStartRoute {
                 return true
             }
         }
+        // It was not running. Keeps the code the launch recorded, if any.
+        if let codeGeneration {
+            _ = await ContainerExitCodeStore.shared.recordFailedStart(
+                id: container.id, code: unknownExitCode, generation: codeGeneration, alias: hexId)
+        }
         await ContainerAutoRemoveCleanup.perform(
             hexId: hexId,
             nativeId: container.id,
@@ -547,25 +534,20 @@ extension ContainerStartRoute {
 
     @discardableResult
     static func handleFailedStart(
-        container: ContainerSnapshot, error: any Error, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
+        container: ContainerSnapshot, codeGeneration: Int?, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
     ) async -> Bool {
         await handleFailedStart(
-            container: container, error: error, client: client, stoppedRun: stoppedRun, logger: req.logger,
+            container: container, codeGeneration: codeGeneration, client: client, stoppedRun: stoppedRun, logger: req.logger,
             dnsServer: req.application.storage[SocktainerDNSServerKey.self],
             broadcaster: req.application.storage[EventBroadcasterKey.self])
     }
 
-    /// `present`: stopped, or the lookup failed for another reason.
-    enum Presence { case running, stopping, present, gone }
+    /// `present` also when the lookup failed for another reason.
+    enum Presence { case present, gone }
 
     static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
         do {
-            guard let snapshot = try await client.getContainer(id: id) else { return .gone }
-            switch snapshot.status {
-            case .running: return .running
-            case .stopping: return .stopping
-            default: return .present
-            }
+            return try await client.getContainer(id: id) == nil ? .gone : .present
         } catch ClientContainerError.notFound {
             return .gone
         } catch {
@@ -626,11 +608,6 @@ extension ContainerStartRoute {
             await ContainerInfoCache.shared.set(hexId: eventId, nativeId: nativeId, image: image, labels: labels, ip: ip)
         }
 
-        // A restart's internal stop step (ClientContainerService.restart) marks the container
-        // explicitly-stopped; clear it here so the new observer doesn't mistake a manual
-        // restart for a stop that should suppress restart-policy enforcement on the next exit.
-        _ = await ContainerRestartState.shared.consumeExplicitlyStopped(id: nativeId)
-
         // Reserve the `die` event before the process can exit: the attach route's exit monitor
         // emits it for containers nothing else observes, and it must defer to this observer,
         // whose event carries execDuration and the post-start labels. A newer /start replaces
@@ -649,21 +626,21 @@ extension ContainerStartRoute {
     /// (re-)starts its healthcheck loop. Shared by the HTTP handler and the internal
     /// restart-policy restart, so both leave a restarted container's DNS/health state current.
     static func performPostStartSetup(
-        id: String,
+        nativeId: String,
+        hexId: String,
         client: ClientContainerProtocol,
         dnsServer: SocktainerDNSServer?,
         healthManager: HealthCheckManager?,
         logger: Logger
     ) async -> ContainerSnapshot? {
-        // Resolve through getContainer: clients commonly start containers by the hex ID
-        // returned from create, which the native lookup rejects. Retry up to 5 times
+        // Not one that took the name since, which is not this start's. Retry up to 5 times
         // (500 ms total): Apple Container may return the container before the vmnet IP
         // is assigned, leaving networks[] empty on the first fetch.
-        var startedSnapshot = (try? await client.getContainer(id: id)) ?? nil
+        var startedSnapshot = (try? await client.getContainer(hexId: hexId, nativeId: nativeId)) ?? nil
         if startedSnapshot?.networks.isEmpty == true {
             for _ in 0..<5 {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                if let refreshed = try? await client.getContainer(id: id),
+                if let refreshed = try? await client.getContainer(hexId: hexId, nativeId: nativeId),
                     !refreshed.networks.isEmpty
                 {
                     startedSnapshot = refreshed
@@ -698,9 +675,6 @@ extension ContainerStartRoute {
 
         // Kick off the healthcheck probe loop if a healthcheck label is set.
         // The label was JSON-encoded by the create route from body.Healthcheck.
-        // Reuse startedSnapshot (already resolved via client.getContainer, which handles
-        // hex IDs) rather than calling ContainerClient().get(id:) directly — the raw call
-        // would fail when the client sends the hex digest instead of the Apple Container name.
         // Use snapshot.id (the native Apple Container name) as the HealthCheckManager key so
         // it matches the lookup in ContainerInspectRoute and ContainerListRoute, which read
         // health via container.id (the native name, not the hex digest).

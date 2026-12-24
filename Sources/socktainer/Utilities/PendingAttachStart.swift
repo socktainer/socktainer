@@ -94,12 +94,18 @@ actor PendingAttachStart {
         log.info("[attach] attach stream for \(containerId) never started; released its stdio")
     }
 
+    /// The token of the attach waiting now, for `claim(containerId:parkedAs:)`.
+    func parkedToken(containerId: String) -> UUID? {
+        entries[containerId]?.token
+    }
+
     /// Called by the start path before it boots the container. Returns the parked pipes, which
-    /// the caller then owns, or nil when no attach is waiting. A start that arrives before the
-    /// attach stream has adopted its entry waits for it, so the pipes only go to a container
-    /// whose output has a reader.
-    func claim(containerId: String) async -> StdioPipes? {
+    /// the caller then owns, or nil when no attach is waiting, or, given `parked` (`parkedToken`),
+    /// not that one. A start that arrives before the attach stream has adopted its entry waits
+    /// for it, so the pipes only go to a container whose output has a reader.
+    func claim(containerId: String, parkedAs parked: UUID? = nil) async -> StdioPipes? {
         guard var entry = entries[containerId], !entry.claimed else { return nil }
+        if let parked, entry.token != parked { return nil }
         if !entry.adopted {
             let token = entry.token
             await withCheckedContinuation { continuation in

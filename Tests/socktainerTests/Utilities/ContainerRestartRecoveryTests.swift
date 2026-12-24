@@ -224,6 +224,7 @@ struct ContainerRestartRecoveryTests {
     @Test("A waiter from a previous generation cannot overwrite a newer run")
     func rejectsStaleWaiter() async throws {
         let snapshot = try recoverySnapshot(policy: "no", status: .running)
+        let id = DockerContainerID.hexId(for: snapshot)
         let gate = RecoveryExitGate()
         let report = await recover(client: RecoveryClient(snapshot: snapshot), store: RestartPolicyOverrideStore()) { _ in
             await gate.wait()
@@ -231,9 +232,13 @@ struct ContainerRestartRecoveryTests {
         await ContainerRestartState.shared.reset(id: snapshot.id)
         await ContainerExitCodeStore.shared.remove(id: snapshot.id)
         await ContainerExitCodeStore.shared.set(id: snapshot.id, code: 23)
+        // The newer run, still running, has no exit code yet.
+        try await RestartPolicyOverrideStore.shared.recordStarted(id: id)
         await gate.complete(7)
         for task in report.waitTasks { await task.value }
         #expect(await ContainerExitCodeStore.shared.get(id: snapshot.id) == 23)
+        #expect(await RestartPolicyOverrideStore.shared.lifecycle(id: id)?.lastExitCode == nil)
+        await RestartPolicyOverrideStore.shared.remove(id: id)
         await cleanUpRecovery(snapshot)
     }
 

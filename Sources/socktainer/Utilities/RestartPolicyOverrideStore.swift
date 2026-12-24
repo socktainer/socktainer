@@ -119,7 +119,7 @@ actor RestartPolicyOverrideStore {
 
     /// Records that a start was requested for `id` before invoking the runtime.
     /// The retry budget is evidence of past runs and survives the intent: only a
-    /// successful start (`recordStarted` / `recordRestarted`) begins the new
+    /// successful start (`recordStarted`) begins the new
     /// lifecycle that resets it, so a start that fails — or a daemon that dies
     /// mid-start — cannot spend or erase the budget the previous runs earned.
     func recordStartIntent(id: String) throws {
@@ -134,9 +134,11 @@ actor RestartPolicyOverrideStore {
     /// `docker rm` that landed mid-start must survive the start that raced it. A
     /// stop that already completed is superseded — that is how a sequential
     /// stop-then-start (and a recovery restore) keeps its fresh lifecycle.
-    func recordStarted(id: String) throws {
+    /// `attempts`: the automatic restarts the run counts as, 0 for a user's start.
+    func recordStarted(id: String, attempts: Int = 0) throws {
+        guard (0..<Int.max).contains(attempts) else { throw PersistenceError.invalidRestartAttempts }
         try mutate { document in
-            document.lifecycles[id] = Self.freshRunRecord(after: document.lifecycles[id], restartAttempts: nil)
+            document.lifecycles[id] = Self.freshRunRecord(after: document.lifecycles[id], restartAttempts: attempts)
         }
     }
 
@@ -156,16 +158,13 @@ actor RestartPolicyOverrideStore {
 
     /// Records that automatic restart `attempt` completed for `id`.
     func recordRestarted(id: String, attempt: Int) throws {
-        guard (0..<Int.max).contains(attempt) else { throw PersistenceError.invalidRestartAttempts }
-        try mutate { document in
-            document.lifecycles[id] = Self.freshRunRecord(after: document.lifecycles[id], restartAttempts: attempt)
-        }
+        try recordStarted(id: id, attempts: attempt)
     }
 
     /// A completed run's evidence — its exit code and retry budget — gives way to
     /// the new run, but an unfinished stop or removal outlives it.
-    private static func freshRunRecord(after previous: RestartLifecycleRecord?, restartAttempts: Int?) -> RestartLifecycleRecord {
-        var record = RestartLifecycleRecord(hasStarted: true, manuallyStopped: false, pendingAction: nil, restartAttempts: restartAttempts ?? 0)
+    private static func freshRunRecord(after previous: RestartLifecycleRecord?, restartAttempts: Int) -> RestartLifecycleRecord {
+        var record = RestartLifecycleRecord(hasStarted: true, manuallyStopped: false, pendingAction: nil, restartAttempts: restartAttempts)
         if let previous, previous.pendingAction == .stop || previous.pendingAction == .remove {
             record.manuallyStopped = previous.manuallyStopped
             record.pendingAction = previous.pendingAction

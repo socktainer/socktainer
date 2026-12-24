@@ -171,12 +171,8 @@ enum ContainerRestartRecovery {
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
                 let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)
                 let started = await ContainerStartRoute.performPostStartSetup(
-                    id: hexId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
+                    nativeId: container.id, hexId: hexId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
                 )
-                // The canonical lookup must still describe the instance we started.
-                if let started, DockerContainerID.hexId(for: started) != hexId {
-                    throw RecoveryError.instanceReplaced
-                }
                 let snapshot = started ?? container
                 await armObserver(
                     container: snapshot, policy: policy, generation: generation, runEpoch: runEpoch,
@@ -196,7 +192,6 @@ enum ContainerRestartRecovery {
     }
 
     private enum RecoveryError: Error {
-        case instanceReplaced
         case invalidExitCode
     }
 
@@ -264,7 +259,7 @@ enum ContainerRestartRecovery {
         )
     }
 
-    private static func observeExistingProcess(
+    static func observeExistingProcess(
         nativeId: String, hexId: String, codeGeneration: Int,
         logger: Logger, waitForExit: @escaping ExitWaiter
     ) -> Task<Void, Never> {
@@ -289,7 +284,8 @@ enum ContainerRestartRecovery {
                     id: nativeId, code: ContainerExitCodeStore.waitFailureSentinel, generation: codeGeneration)
                 return
             }
-            await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration)
+            // A newer run's record is not this run's to change.
+            guard await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration) else { return }
             // Commit the real final exit code durably: the recovery decision for a
             // stopped instance needs it to survive this daemon. A failed write only
             // degrades a later recovery to a conservative skip, never to a restart

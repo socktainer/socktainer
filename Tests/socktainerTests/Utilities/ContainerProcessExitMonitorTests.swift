@@ -51,7 +51,7 @@ struct ContainerProcessExitMonitorTests {
         let code = await ContainerProcessExitMonitor.run(
             wait: {
                 // A restart's start failed while this run's exit was being resolved.
-                let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
+                let generation = await ContainerExitCodeStore.shared.beginLaunch(id: nativeId, hexId: hexId)
                 _ = await ContainerExitCodeStore.shared.recordFailedStart(id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: generation)
                 return 0
             },
@@ -80,7 +80,8 @@ struct ContainerProcessExitMonitorTests {
         // Handed over with the process when the run started.
         let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
         _ = await ContainerExitCodeStore.shared.recordFailedStart(
-            id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: codeGeneration)
+            id: nativeId, code: ContainerStartRoute.unknownExitCode,
+            generation: await ContainerExitCodeStore.shared.beginLaunch(id: nativeId, hexId: hexId))
 
         _ = await ContainerProcessExitMonitor.run(
             wait: { 0 },

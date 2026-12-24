@@ -11,6 +11,8 @@ actor ContainerRestartState {
     private var pendingRestart: Set<String> = []
     private var backoffMillis: [String: UInt64] = [:]
     private var generation: [String: Int] = [:]
+    /// The run a restart is stopping: its generation, and the one in its place meanwhile.
+    private var suspended: [String: (observed: Int, by: Int)] = [:]
 
     func markExplicitlyStopped(id: String) {
         explicitlyStopped.insert(id)
@@ -64,9 +66,53 @@ actor ContainerRestartState {
         generation[id] ?? 0
     }
 
+    /// Prepares a launch, under the container's gate, and returns its restart attempt count, or nil
+    /// when the start is superseded. All but a restart-policy restart begin a new lifecycle.
+    func beginLaunch(id: String, reason: ContainerStartReason) -> Int? {
+        if let after = reason.after, !isCurrent(id: id, generation: after) || explicitlyStopped.contains(id) { return nil }
+        switch reason {
+        case .user:
+            reset(id: id)
+        case .restartPolicy:
+            return nextAttempt(id: id)
+        case .recovery(_, let attempts):
+            reset(id: id)
+            restoreAttempts(id: id, count: attempts)
+        }
+        return count(id: id)
+    }
+
+    /// Begins a run in the current lifecycle, observed at the generation returned, which only the
+    /// start that launched or adopted it gets.
+    func newRun(id: String) -> Int {
+        generation[id, default: 0] += 1
+        return generation[id, default: 0]
+    }
+
+    /// Suspends the current run while a restart stops it: its observer waits (`observes`) until
+    /// `resumeRun`, if the stop fails, or the next lifecycle.
+    func suspendRun(id: String) {
+        let observed = currentGeneration(id: id)
+        suspended[id] = (observed, newRun(id: id))
+    }
+
+    /// Makes the suspended run current again, unless another began since.
+    func resumeRun(id: String) {
+        guard let run = suspended.removeValue(forKey: id), isCurrent(id: id, generation: run.by) else { return }
+        generation[id] = run.observed
+    }
+
+    /// `isCurrent`, for the observer of an exit: waits while a restart is stopping the run.
+    func observes(id: String, generation: Int) async -> Bool {
+        while let run = suspended[id], run.observed == generation, isCurrent(id: id, generation: run.by) {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return isCurrent(id: id, generation: generation)
+    }
+
     /// Starts a fresh restart-policy lifecycle for a container: clears its explicit-stop flag,
     /// attempt count, pending-restart flag, and backoff state, and bumps its generation token.
-    /// Called on every user-driven `/start` and on delete.
+    /// Called for every user-driven launch and on delete.
     func reset(id: String) {
         explicitlyStopped.remove(id)
         attempts.removeValue(forKey: id)
