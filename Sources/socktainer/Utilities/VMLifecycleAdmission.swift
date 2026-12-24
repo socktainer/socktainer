@@ -23,6 +23,9 @@ actor VMLifecycleAdmission {
     private var available: Int
     private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
+    /// How many wait for a slot.
+    var queued: Int { waiters.count }
+
     init(limit: Int) {
         self.limit = limit
         self.available = limit

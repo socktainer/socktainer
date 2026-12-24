@@ -487,7 +487,7 @@ private actor UnknownExitMock: ClientContainerProtocol {
         if let postStartSnapshot {
             snapshot = postStartSnapshot
         }
-        // Mirrors ClientContainerService.startInternal: clear the previous run's code so
+        // Mirrors ClientContainerService.launch: clear the previous run's code so
         // the newly-armed observer awaits the next exit instead of a stale one.
         await ContainerExitCodeStore.shared.remove(id: id)
     }

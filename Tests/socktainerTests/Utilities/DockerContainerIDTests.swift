@@ -182,4 +182,19 @@ struct DockerContainerIDTests {
         )
         #expect(result == .match("my-container"))
     }
+
+    @Test("a container rebuilt with its creation time pinned keeps its Docker id")
+    func pinnedCreationKeepsId() throws {
+        // A container created outside socktainer: its creation time is that of its directory.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let containers = AppleContainerTimestampResolver.appSupportURL.appendingPathComponent("containers")
+        let id = String(repeating: "../", count: containers.pathComponents.count - 1) + directory.path.dropFirst()
+        var container = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.102", network: "default", labels: [:])
+        let hexId = DockerContainerID.hexId(for: container)
+
+        container.configuration = ClientContainerService.pinningCreation(container)
+        try FileManager.default.removeItem(at: directory)
+        #expect(DockerContainerID.hexId(for: container) == hexId)
+    }
 }
