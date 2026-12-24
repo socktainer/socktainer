@@ -24,6 +24,8 @@ enum ContainerRestartRecovery {
         case retryBudgetUnknown
         case retryBudgetExhausted
         case unsupportedStatus
+        /// Another start launched or adopted the run, or an explicit stop came.
+        case startedElsewhere
     }
 
     struct Skipped: Sendable {
@@ -65,12 +67,14 @@ enum ContainerRestartRecovery {
 
         for listed in containers {
             let hexId = DockerContainerID.hexId(for: listed)
+            // Read before the state it decides on: a start since then supersedes recovery's.
+            let seenGeneration = await ContainerRestartState.shared.currentGeneration(id: listed.id)
             do {
                 if ClientContainerService.isDNSSidecar(listed) {
                     report.skipped.append(Skipped(id: hexId, reason: .sidecar))
                     continue
                 }
-                guard let container = try await client.getContainer(id: hexId),
+                guard var container = try await client.getContainer(id: hexId),
                     DockerContainerID.hexId(for: container) == hexId,
                     !ClientContainerService.isDNSSidecar(container)
                 else {
@@ -96,33 +100,33 @@ enum ContainerRestartRecovery {
                 await ContainerRestartState.shared.restoreAttempts(id: container.id, count: record?.restartAttempts ?? 0)
 
                 if container.status == .running {
-                    try await store.recordObservedRunning(id: hexId)
-                    await ContainerExitCodeStore.shared.remove(id: container.id)
-                    let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)
-                    let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
-                    let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                    let observedRecord = await store.lifecycle(id: hexId)
-                    let manualStop = observedRecord?.manuallyStopped == true || observedRecord?.pendingAction == .stop
-                    await armObserver(
-                        container: container, policy: policy, generation: generation, runEpoch: runEpoch,
-                        client: client, broadcaster: broadcaster,
-                        dnsServer: dnsServer, healthManager: healthManager, logger: logger
-                    )
-                    // armRestartObserver consumes any explicit-stop mark so a restart is
-                    // never mistaken for a manual stop; re-mark after arming so a stop
-                    // that was still in flight when the daemon died keeps suppressing
-                    // restart-policy enforcement on this adopted run's exit.
-                    if manualStop {
-                        await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
+                    let run = try await ClientContainerService.adoptIfRunning(
+                        id: container.id, hexId: hexId, store: store, waitForExit: waitForExit,
+                        lookup: { try await client.getContainer(id: hexId) })
+                    if let run {
+                        // A stop that was still in flight when the daemon died keeps suppressing
+                        // restart-policy enforcement on this adopted run's exit.
+                        let observed = await store.lifecycle(id: hexId)
+                        if observed?.manuallyStopped == true || observed?.pendingAction == .stop {
+                            await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
+                        }
+                        await armObserver(
+                            container: container, policy: policy, generation: run.generation,
+                            runEpoch: await DieEventOwnership.shared.beginRun(id: container.id),
+                            client: client, broadcaster: broadcaster,
+                            dnsServer: dnsServer, healthManager: healthManager, logger: logger
+                        )
+                        report.waitTasks.append(run.exit)
+                        report.adopted.append(hexId)
+                        logger.info("restart-recovery: adopted running container \(container.id)")
+                        continue
                     }
-                    report.waitTasks.append(
-                        observeExistingProcess(
-                            nativeId: container.id, hexId: hexId, codeGeneration: codeGeneration,
-                            logger: logger, waitForExit: waitForExit
-                        ))
-                    report.adopted.append(hexId)
-                    logger.info("restart-recovery: adopted running container \(container.id)")
-                    continue
+                    // It stopped since, or a start launched or adopted its run.
+                    guard let current = try await client.getContainer(id: hexId), current.status == .stopped else {
+                        report.skipped.append(Skipped(id: hexId, reason: .startedElsewhere))
+                        continue
+                    }
+                    container = current
                 }
 
                 if let reason = stoppedSkipReason(status: container.status, record: record, policy: policy) {
@@ -145,31 +149,19 @@ enum ContainerRestartRecovery {
                     continue
                 }
 
-                // Intent precedes the external side effect. If the daemon dies in
-                // this interval, the next recovery will not invent a completed start.
-                await ContainerRestartState.shared.reset(id: container.id)
-                do {
-                    try await store.recordStartIntent(id: hexId)
-                    try await client.start(id: hexId, detachKeys: nil)
-                } catch {
-                    await restoreStoppedExitCode(container: container, record: latestRecord)
-                    throw error
-                }
-                // The start is durable evidence now: a fresh run clears the manual-stop
-                // mark and the previous run's exit code. (A production client records
-                // the same fact itself; recording it here keeps the store correct for
-                // any client and leaves the failed-start intent readable above.)
-                try await store.recordStarted(id: hexId)
-                // The Engine keeps the persisted retry count across a daemon restart:
-                // this start spends one unit of the same budget instead of resetting
-                // it. The generic start path resets the count, so re-apply it for a
-                // bounded `on-failure` policy and continue the in-session counter.
-                if policy?.Name == "on-failure", let completedAttempts = record?.restartAttempts {
-                    try await store.recordRestarted(id: hexId, attempt: completedAttempts + 1)
-                    await ContainerRestartState.shared.restoreAttempts(id: container.id, count: completedAttempts + 1)
+                // First, so a failed start keeps the code.
+                await restoreStoppedExitCode(container: container, record: latestRecord)
+                // The Engine keeps the persisted retry count across a daemon restart: this
+                // start spends one unit of an `on-failure` budget instead of resetting it.
+                let attempts = policy?.Name == "on-failure" ? (latestRecord?.restartAttempts).map { $0 + 1 } ?? 0 : 0
+                let outcome = try await client.startRun(
+                    id: container.id, hexId: hexId, reason: .recovery(after: seenGeneration, attempts: attempts))
+                guard case .started(let generation) = outcome else {
+                    report.skipped.append(Skipped(id: hexId, reason: .startedElsewhere))
+                    logger.info("restart-recovery: skipped \(container.id): \(outcome)")
+                    continue
                 }
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)
                 let started = await ContainerStartRoute.performPostStartSetup(
                     nativeId: container.id, hexId: hexId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
                 )
@@ -200,7 +192,7 @@ enum ContainerRestartRecovery {
     /// persisted exit code instead of `0`. Unknown sentinel codes (`< 0`) stay absent.
     private static func restoreStoppedExitCode(container: ContainerSnapshot, record: RestartLifecycleRecord?) async {
         guard container.status == .stopped, let exitCode = record?.lastExitCode, exitCode >= 0 else { return }
-        await ContainerExitCodeStore.shared.set(id: container.id, code: exitCode)
+        await ContainerExitCodeStore.shared.restore(id: container.id, code: exitCode)
     }
 
     private static func stoppedSkipReason(

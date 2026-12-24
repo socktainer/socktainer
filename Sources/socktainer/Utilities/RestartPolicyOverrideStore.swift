@@ -156,11 +156,6 @@ actor RestartPolicyOverrideStore {
         }
     }
 
-    /// Records that automatic restart `attempt` completed for `id`.
-    func recordRestarted(id: String, attempt: Int) throws {
-        try recordStarted(id: id, attempts: attempt)
-    }
-
     /// A completed run's evidence — its exit code and retry budget — gives way to
     /// the new run, but an unfinished stop or removal outlives it.
     private static func freshRunRecord(after previous: RestartLifecycleRecord?, restartAttempts: Int) -> RestartLifecycleRecord {
