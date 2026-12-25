@@ -2,6 +2,7 @@ import ContainerAPIClient
 import ContainerResource
 import ContainerizationOCI
 import Foundation
+import Logging
 import Testing
 import Vapor
 import VaporTesting
@@ -260,14 +261,14 @@ struct ContainerRestartPolicyPostStartTests {
             }
             #expect(await mock.startCallCount() == 1)
 
-            // Redundant /start on the now-running container: skips client.start() but still
-            // bumps the generation and arms a second observer on the same nativeId.
+            // Redundant /start on the now-running container: goes through the client's start,
+            // which in this mock starts again and so arms a second observer on the same nativeId.
             let runningSnapshot = try makeSnapshot(nativeId: nativeId, ip: ip, network: network, restartPolicyName: "no", status: .running)
             await mock.setSnapshot(runningSnapshot)
             try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/start") { res async in
                 #expect(res.status == .noContent)
             }
-            #expect(await mock.startCallCount() == 1, "an already-running container must not call client.start() again")
+            #expect(await mock.startCallCount() == 2, "only the start, under its gate, can tell whose run it is")
         }
 
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 0)
@@ -380,7 +381,9 @@ struct ContainerRestartPolicyPostStartTests {
     // MARK: - DNS when a restart is abandoned (#579)
 
     /// Starts `nativeId` through the HTTP route with an always policy and DNS registered.
-    private func startWithDNS(_ mock: RestartMock, nativeId: String, dnsServer: SocktainerDNSServer) async throws {
+    private func startWithDNS(
+        _ mock: RestartMock, nativeId: String, dnsServer: SocktainerDNSServer, action: String = "start"
+    ) async throws {
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
@@ -388,7 +391,8 @@ struct ContainerRestartPolicyPostStartTests {
             app.storage[SocktainerDNSServerKey.self] = dnsServer
             app.storage[EventBroadcasterKey.self] = EventBroadcaster()
             try app.register(collection: ContainerStartRoute(client: mock))
-            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/start") { res async in
+            try app.register(collection: ContainerRestartRoute(client: mock))
+            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/\(action)") { res async in
                 #expect(res.status == .noContent)
             }
         }
@@ -410,6 +414,86 @@ struct ContainerRestartPolicyPostStartTests {
         #expect(cleaned, "a container left down by a failed restart must not keep resolving")
         #expect(await mock.startCallCount() == 2, "the restart was attempted")
 
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("A container that took the name of the one started or restarted is not set up in its place", arguments: ["start", "restart"])
+    func replacedAfterStart(action: String) async throws {
+        let nativeId = "replaced-after-\(action)-ctr"
+        var container = try makeSnapshot(nativeId: nativeId, ip: "192.168.65.101", network: "myapp_default", restartPolicyName: "no")
+        container.configuration.labels[DockerContainerID.idSeedLabel] = "first"
+        var replacement = container
+        replacement.configuration.labels[DockerContainerID.idSeedLabel] = "second"
+        let mock = RestartMock(snapshot: container)
+        await mock.replaceOnceStarted(by: replacement)
+        let dnsServer = SocktainerDNSServer()
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: dnsServer, action: action)
+        #expect(dnsServer.listEntries()[nativeId] == nil)
+        #expect(await ContainerInfoCache.shared.get(id: nativeId) == nil)
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: ContainerExitCodeStore.waitFailureSentinel)
+    }
+
+    @Test("A restart whose container lookup fails afterwards still observes the run")
+    func restartArmsWithoutLookup() async throws {
+        let nativeId = "restart-arms-without-lookup-ctr"
+        let snapshot = try makeSnapshot(nativeId: nativeId, ip: "192.168.65.97", network: "myapp_default", restartPolicyName: "no")
+        let restarted = OneShot()
+        let mock = StaticSnapshotClientMock(
+            snapshot: snapshot, onGet: { if await restarted.fired { throw MockStartFailure() } else { await restarted.fire() } })
+        let broadcaster = EventBroadcaster()
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = broadcaster
+            try app.register(collection: ContainerRestartRoute(client: mock))
+            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/restart") { res async in
+                #expect(res.status == .noContent)
+            }
+        }
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        #expect(try await pollUntil(timeoutSeconds: 20) { await broadcaster.emittedRecently(id: hexId, action: "die", within: 60) })
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("A restart-policy restart that cannot tell the container's state is retried")
+    func unknownStateRestartRetries() async throws {
+        let nativeId = "restart-unknown-state-retry-ctr"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.98", network: "myapp_default", restartPolicyName: "always"))
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: SocktainerDNSServer())
+        await mock.failNextStart(StartStateUnknownError(underlying: MockStartFailure()))
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        #expect(try await pollUntil(timeoutSeconds: 20) { await mock.startCallCount() >= 3 })
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("A stop between a launch and arming its observer keeps suppressing the restart policy")
+    func stopBeforeArmingSuppressesRestart() async throws {
+        let nativeId = "restart-stop-before-arm-ctr"
+        let snapshot = try makeSnapshot(nativeId: nativeId, ip: "192.168.65.96", network: "myapp_default", restartPolicyName: "always")
+        let mock = RestartMock(snapshot: snapshot)
+        guard case .started(let generation) = try await mock.startRun(id: nativeId, hexId: nativeId, reason: .user) else {
+            Issue.record("not started")
+            return
+        }
+        // `docker stop`, before the start's request got to arm the observer.
+        await ContainerRestartState.shared.markExplicitlyStopped(id: nativeId)
+        let broadcaster = EventBroadcaster()
+        await ContainerStartRoute.armRestartObserver(
+            nativeId: nativeId, eventId: nativeId, image: "", name: nativeId, labels: [:], ip: nil, refreshCache: false,
+            restartPolicy: RestartPolicy(Name: "always", MaximumRetryCount: nil), generation: generation,
+            runEpoch: await DieEventOwnership.shared.beginRun(id: nativeId), broadcaster: broadcaster, dnsServer: nil,
+            healthManager: nil, client: mock, logger: Logger(label: "test"))
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        #expect(try await pollUntil(timeoutSeconds: 20) { await broadcaster.emittedRecently(id: nativeId, action: "die", within: 60) })
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(await mock.startCallCount() == 1)
         await ContainerRestartState.shared.reset(id: nativeId)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }
@@ -488,10 +572,16 @@ private func makeSnapshot(nativeId: String, ip: String, network: String, restart
 
 private struct MockStartFailure: Error {}
 
+private actor OneShot {
+    private(set) var fired = false
+    func fire() { fired = true }
+}
+
 private actor RestartMock: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot
     private var startCalls = 0
     private var failStarts = false
+    private var nextStartError: StartStateUnknownError?
 
     init(snapshot: ContainerSnapshot) {
         self.snapshot = snapshot
@@ -503,6 +593,20 @@ private actor RestartMock: ClientContainerProtocol {
 
     func startCallCount() -> Int { startCalls }
 
+    private var replacement: ContainerSnapshot?
+    func replaceOnceStarted(by replacement: ContainerSnapshot) { self.replacement = replacement }
+
+    func failNextStart(_ error: StartStateUnknownError) { nextStartError = error }
+
+    func startRun(id: String, hexId: String, reason: ContainerStartReason) async throws -> ContainerStartOutcome {
+        if let error = nextStartError {
+            nextStartError = nil
+            startCalls += 1
+            throw error
+        }
+        return try await launchingStart(id: id, hexId: hexId, reason: reason)
+    }
+
     func setFailStarts(_ fail: Bool) { failStarts = fail }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
@@ -511,7 +615,8 @@ private actor RestartMock: ClientContainerProtocol {
     func start(id: String, detachKeys: String?) async throws {
         startCalls += 1
         if failStarts { throw MockStartFailure() }
-        // Mirrors ClientContainerService.startInternal, which clears any exit code recorded by
+        if let replacement { snapshot = replacement }
+        // Mirrors ClientContainerService.launch, which clears any exit code recorded by
         // the previous run so the newly-armed observer awaits the *next* exit, not a stale one.
         await ContainerExitCodeStore.shared.remove(id: id)
     }
@@ -522,6 +627,7 @@ private actor RestartMock: ClientContainerProtocol {
         if snapshot.status == .running {
             await ContainerRestartState.shared.markExplicitlyStopped(id: snapshot.id)
         }
+        if let replacement { snapshot = replacement }
         await ContainerExitCodeStore.shared.remove(id: id)
     }
     func kill(id: String, signal: String?) async throws {}

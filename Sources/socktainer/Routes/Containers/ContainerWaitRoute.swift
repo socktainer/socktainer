@@ -50,9 +50,9 @@ struct ContainerWaitRoute: RouteCollection {
             // Before the headers: once they arrive the client may start the container.
             // Read for the native id too, which failed starts and detached runs record under.
             let store = ContainerExitCodeStore.shared
-            var readBaselines: [String: Int?] = [:]
+            var readBaselines: [String: Int] = [:]
             for id in Set([containerId, nativeId]) {
-                readBaselines[id] = .some(condition == .nextExit ? await store.nextExitBaseline(id: id) : nil)
+                readBaselines[id] = await store.waitBaseline(id: id, nextExit: condition == .nextExit)
             }
             let baselines = readBaselines
 
@@ -90,7 +90,7 @@ struct ContainerWaitRoute: RouteCollection {
                         }
                         result = RESTContainerWait(statusCode: statusCode)
                     } else if condition == .removed {
-                        result = try await client.wait(id: containerId, condition: condition)
+                        result = try await waitRemoved(containerId: containerId, nativeId: nativeId, client: client)
                     } else {
                         // Subscribe before returning so a die event fired during the wait is
                         // never missed by this listener.
@@ -126,6 +126,21 @@ extension ContainerWaitRoute {
     /// How long the stopped-state watcher gives the recorder to publish an exit code.
     static let stoppedGraceNs: UInt64 = 750_000_000
 
+    /// `condition=removed`. A container removed since the preflight, e.g. an `--rm` one whose
+    /// start failed, returns its recorded exit code.
+    static func waitRemoved(containerId: String, nativeId: String, client: ClientContainerProtocol) async throws
+        -> RESTContainerWait
+    {
+        do {
+            return try await client.wait(id: containerId, condition: .removed)
+        } catch ClientContainerError.notFound(let id) {
+            guard let code = await ContainerExitCodeStore.shared.get(id: nativeId) else {
+                throw ClientContainerError.notFound(id: id)
+            }
+            return RESTContainerWait(statusCode: Int64(code))
+        }
+    }
+
     /// Resolves `condition=not-running` from whichever source answers first.
     ///
     /// No single source is reliable:
@@ -144,24 +159,21 @@ extension ContainerWaitRoute {
         client: ClientContainerProtocol,
         condition: ContainerWaitCondition = .notRunning,
         /// The ids to poll `ContainerExitCodeStore` for (default: `containerId`), with their
-        /// `next-exit` baselines (`nextExitBaseline`), read before the response began.
-        baselines: [String: Int?]? = nil,
+        /// baselines (`waitBaseline`), read before the response began.
+        baselines: [String: Int]? = nil,
         events: AsyncStream<DockerEvent>? = nil,
         storeTimeoutNs: UInt64 = 30_000_000_000
     ) async -> RESTContainerWait {
-        await withTaskGroup(of: RESTContainerWait?.self) { group in
+        let current = await ContainerExitCodeStore.shared.currentGeneration(id: containerId)
+        let polled = baselines ?? [containerId: current]
+        return await withTaskGroup(of: RESTContainerWait?.self) { group in
             group.addTask {
                 try? await client.wait(id: containerId, condition: condition)
             }
-            let polled = baselines ?? [containerId: nil]
             group.addTask {
                 let maxPolls = Int(storeTimeoutNs / waitPollIntervalNs)
                 for _ in 0..<maxPolls {
-                    for (id, baseline) in polled {
-                        if let code = await ContainerExitCodeStore.shared.get(id: id, after: baseline) {
-                            return RESTContainerWait(statusCode: Int64(code))
-                        }
-                    }
+                    if let code = await recordedCode(polled) { return RESTContainerWait(statusCode: Int64(code)) }
                     // Cancellation must end this loop: swallowing it would keep polling for the
                     // rest of the timeout after a sibling source already answered.
                     guard await sleepUnlessCancelled(waitPollIntervalNs) else { return nil }
@@ -175,6 +187,7 @@ extension ContainerWaitRoute {
                 await stoppedStateResult(
                     containerId: containerId,
                     client: client,
+                    baselines: polled,
                     storeTimeoutNs: storeTimeoutNs
                 )
             }
@@ -196,6 +209,13 @@ extension ContainerWaitRoute {
                 )
             )
         }
+    }
+
+    private static func recordedCode(_ baselines: [String: Int]) async -> Int32? {
+        for (id, baseline) in baselines {
+            if let code = await ContainerExitCodeStore.shared.get(id: id, since: baseline) { return code }
+        }
+        return nil
     }
 
     /// Returns false when the surrounding task was cancelled, so a polling loop can stop
@@ -239,6 +259,7 @@ extension ContainerWaitRoute {
     private static func stoppedStateResult(
         containerId: String,
         client: ClientContainerProtocol,
+        baselines: [String: Int],
         storeTimeoutNs: UInt64
     ) async -> RESTContainerWait? {
         var sawRunning = false
@@ -253,7 +274,7 @@ extension ContainerWaitRoute {
                 // The container ran and is no longer running: give the recorder a moment to
                 // publish the real code before falling back to a clean exit.
                 guard await sleepUnlessCancelled(stoppedGraceNs) else { return nil }
-                let code = await ContainerExitCodeStore.shared.get(id: containerId) ?? 0
+                let code = await recordedCode(baselines) ?? 0
                 return RESTContainerWait(statusCode: Int64(code))
             }
             guard await sleepUnlessCancelled(waitPollIntervalNs) else { return nil }

@@ -23,7 +23,7 @@ struct ContainerRestartRecoveryTests {
         try await previous.recordStopped(id: id)
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let broadcaster = EventBroadcaster()
 
         let report = await recover(client: client, store: store, broadcaster: broadcaster)
@@ -45,9 +45,9 @@ struct ContainerRestartRecoveryTests {
         await store.set(id: id, policy: RestartPolicy(Name: "on-failure", MaximumRetryCount: 1))
         try await store.recordStarted(id: id)
         // One restart already spent; the exit that exhausted the budget followed it.
-        try await store.recordRestarted(id: id, attempt: 1)
+        try await store.recordStarted(id: id, attempts: 1)
         try await store.recordExit(id: id, code: 7)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -71,7 +71,7 @@ struct ContainerRestartRecoveryTests {
         if !pending { try await previous.recordStopped(id: id) }
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -89,7 +89,7 @@ struct ContainerRestartRecoveryTests {
         if scenario != "never" { try await store.recordStarted(id: id) }
         if scenario == "pending-start" { try await store.recordStartIntent(id: id) }
         if scenario == "pending-remove" { try await store.recordRemoveIntent(id: id) }
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -109,7 +109,7 @@ struct ContainerRestartRecoveryTests {
         try data.write(to: directory.appendingPathComponent("socktainer-restart-policy-overrides.json"))
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -122,7 +122,7 @@ struct ContainerRestartRecoveryTests {
         let snapshot = try recoverySnapshot(policy: "no", status: .running)
         let id = DockerContainerID.hexId(for: snapshot)
         let store = RestartPolicyOverrideStore()
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let broadcaster = EventBroadcaster()
         let stream = await broadcaster.stream()
         let firstDie = Task { () -> DockerEvent? in
@@ -157,7 +157,7 @@ struct ContainerRestartRecoveryTests {
         let id = DockerContainerID.hexId(for: snapshot)
         let store = RestartPolicyOverrideStore()
         try await store.recordStopIntent(id: id, hasStarted: false)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let broadcaster = EventBroadcaster()
 
         let report = await recover(client: client, store: store, broadcaster: broadcaster, waitForExit: { _ in 0 })
@@ -224,6 +224,7 @@ struct ContainerRestartRecoveryTests {
     @Test("A waiter from a previous generation cannot overwrite a newer run")
     func rejectsStaleWaiter() async throws {
         let snapshot = try recoverySnapshot(policy: "no", status: .running)
+        let id = DockerContainerID.hexId(for: snapshot)
         let gate = RecoveryExitGate()
         let report = await recover(client: RecoveryClient(snapshot: snapshot), store: RestartPolicyOverrideStore()) { _ in
             await gate.wait()
@@ -231,9 +232,13 @@ struct ContainerRestartRecoveryTests {
         await ContainerRestartState.shared.reset(id: snapshot.id)
         await ContainerExitCodeStore.shared.remove(id: snapshot.id)
         await ContainerExitCodeStore.shared.set(id: snapshot.id, code: 23)
+        // The newer run, still running, has no exit code yet.
+        try await RestartPolicyOverrideStore.shared.recordStarted(id: id)
         await gate.complete(7)
         for task in report.waitTasks { await task.value }
         #expect(await ContainerExitCodeStore.shared.get(id: snapshot.id) == 23)
+        #expect(await RestartPolicyOverrideStore.shared.lifecycle(id: id)?.lastExitCode == nil)
+        await RestartPolicyOverrideStore.shared.remove(id: id)
         await cleanUpRecovery(snapshot)
     }
 
@@ -279,10 +284,76 @@ struct ContainerRestartRecoveryTests {
                 complete: { await store.remove(id: id) }
             )
         }
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let report = await recover(client: client, store: store)
         #expect(!report.skipped.contains { $0.id == id && $0.reason == .removalPending })
         #expect(report.started == [id])
+        await cleanUpRecovery(snapshot)
+    }
+
+    @Test("A start since recovery looked supersedes recovery's start")
+    func supersededByNewerStart() async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let id = DockerContainerID.hexId(for: snapshot)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: id)
+        // A `/start` launched a run, which exited, after recovery listed the container.
+        let client = StaticSnapshotClientMock(
+            snapshot: snapshot, onGet: { await ContainerRestartState.shared.reset(id: snapshot.id) },
+            onStart: { _ in Issue.record("started") })
+        let report = await recover(client: client, store: store)
+        #expect(report.skipped.map(\.reason) == [.startedElsewhere])
+        #expect(report.failed.isEmpty)
+        // A later recovery must not read it as a start still pending.
+        #expect(await store.lifecycle(id: id)?.pendingAction == nil)
+        await cleanUpRecovery(snapshot)
+    }
+
+    @Test("Recovery leaves a running container to the start that launched or adopted it")
+    func leavesTrackedRun() async throws {
+        let snapshot = try recoverySnapshot(policy: "always", status: .running)
+        let hexId = DockerContainerID.hexId(for: snapshot)
+        let gate = RecoveryExitGate()
+        let run = try #require(
+            try await ClientContainerService.adoptIfRunning(
+                id: snapshot.id, hexId: hexId, store: RestartPolicyOverrideStore(), waitForExit: { _ in await gate.wait() },
+                lookup: { snapshot }))
+        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: snapshot.id)
+        // Its policy makes recovery look at it.
+        let report = await recover(client: RecoveryClient(snapshot: snapshot), store: RestartPolicyOverrideStore())
+        #expect(report.adopted.isEmpty)
+        #expect(report.skipped.map(\.reason) == [.startedElsewhere])
+        // Its exit still counts, and its observer stays current.
+        #expect(await ContainerExitCodeStore.shared.currentGeneration(id: snapshot.id) == codeGeneration)
+        #expect(await ContainerRestartState.shared.isCurrent(id: snapshot.id, generation: run.generation))
+        await gate.complete(0)
+        await cleanUpRecovery(snapshot)
+    }
+
+    @Test("A container that stops before recovery adopts it is treated as stopped, not adopted")
+    func stoppedBeforeAdoption() async throws {
+        let running = try recoverySnapshot(policy: "always", status: .running)
+        let id = DockerContainerID.hexId(for: running)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: id)
+        let client = RecoveryClient(snapshot: running, store: store, stopsAfterGet: true)
+        let report = await recover(client: client, store: store)
+        #expect(report.adopted.isEmpty)
+        #expect(report.started == [id])
+        await cleanUpRecovery(running)
+    }
+
+    @Test("A recovery start that cannot look the container up leaves no start intent")
+    func failedLookupLeavesNoIntent() async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let id = DockerContainerID.hexId(for: snapshot)
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: id)
+        let client = StaticSnapshotClientMock(
+            snapshot: snapshot, startError: StartStateUnknownError(underlying: RecoveryTestError.startFailed))
+        let report = await recover(client: client, store: store)
+        #expect(report.failed.map(\.id) == [id])
+        #expect(await store.lifecycle(id: id)?.pendingAction == nil, "or the next daemon start leaves it stopped")
         await cleanUpRecovery(snapshot)
     }
 
@@ -292,7 +363,7 @@ struct ContainerRestartRecoveryTests {
         let id = DockerContainerID.hexId(for: snapshot)
         let store = RestartPolicyOverrideStore()
         try await store.recordStarted(id: id)
-        let client = RecoveryClient(snapshot: snapshot, failStart: true)
+        let client = RecoveryClient(snapshot: snapshot, failStart: true, store: store)
         let report = await recover(client: client, store: store)
         #expect(report.failed.map(\.id) == [id])
         #expect(report.started.isEmpty)
@@ -336,7 +407,7 @@ struct ContainerRestartRecoveryTests {
         // no new run starts.
         let snapshot = try recoverySnapshot(policy: "no", status: .running)
         let store = RestartPolicyOverrideStore()
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let dns = SocktainerDNSServer()
         ContainerStartRoute.registerDNSAliasesOnResume(container: snapshot, dnsServer: dns, logger: Logger(label: "recovery-dns"))
         #expect(!dns.listEntries().isEmpty)
@@ -362,7 +433,7 @@ struct ContainerRestartRecoveryTests {
         try await store.recordExit(id: id, code: 7)
         try await store.recordStopIntent(id: id, hasStarted: true)
         try await store.recordStopped(id: id)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let broadcaster = EventBroadcaster()
 
         let report = await recover(client: client, store: store, broadcaster: broadcaster)
@@ -388,9 +459,9 @@ struct ContainerRestartRecoveryTests {
         try await store.recordStarted(id: id)
         // One restart already spent in a previous daemon session; the exit that
         // followed it is the durable fact recovery reads.
-        try await store.recordRestarted(id: id, attempt: 1)
+        try await store.recordStarted(id: id, attempts: 1)
         try await store.recordExit(id: id, code: 7)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
         let report = await recover(client: client, store: store)
 
         #expect(report.started == [id])
@@ -407,7 +478,7 @@ struct ContainerRestartRecoveryTests {
         await store.set(id: id, policy: RestartPolicy(Name: "on-failure", MaximumRetryCount: 3))
         try await store.recordStarted(id: id)
         if let exitCode { try await store.recordExit(id: id, code: exitCode) }
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -427,7 +498,7 @@ struct ContainerRestartRecoveryTests {
         await store.set(id: id, policy: RestartPolicy(Name: "on-failure", MaximumRetryCount: 3))
         try await store.recordStarted(id: id)
         try await store.recordExit(id: id, code: 0)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -450,7 +521,7 @@ struct ContainerRestartRecoveryTests {
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
         await store.set(id: id, policy: RestartPolicy(Name: "on-failure", MaximumRetryCount: 3))
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -469,11 +540,11 @@ struct ContainerRestartRecoveryTests {
         try await store.recordStarted(id: id)
         // All three restarts already spent in previous sessions; the exit that
         // followed the last one is the durable fact recovery reads.
-        try await store.recordRestarted(id: id, attempt: 1)
-        try await store.recordRestarted(id: id, attempt: 2)
-        try await store.recordRestarted(id: id, attempt: 3)
+        try await store.recordStarted(id: id, attempts: 1)
+        try await store.recordStarted(id: id, attempts: 2)
+        try await store.recordStarted(id: id, attempts: 3)
         try await store.recordExit(id: id, code: 7)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -490,7 +561,7 @@ struct ContainerRestartRecoveryTests {
         let store = RestartPolicyOverrideStore()
         try await store.recordStarted(id: id)
         try await store.recordExit(id: id, code: 7)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -515,7 +586,7 @@ struct ContainerRestartRecoveryTests {
         }
         try await previous.recordStarted(id: id)
         if policy == "on-failure" {
-            try await previous.recordRestarted(id: id, attempt: 2)
+            try await previous.recordStarted(id: id, attempts: 2)
         }
         try await previous.recordExit(id: id, code: expectedExitCode)
         if policy == "unless-stopped" {
@@ -524,7 +595,7 @@ struct ContainerRestartRecoveryTests {
         }
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -546,7 +617,7 @@ struct ContainerRestartRecoveryTests {
         let store = RestartPolicyOverrideStore()
         try await store.recordStarted(id: id)
         if let exitCode { try await store.recordExit(id: id, code: exitCode) }
-        let client = RecoveryClient(snapshot: snapshot)
+        let client = RecoveryClient(snapshot: snapshot, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -564,7 +635,7 @@ struct ContainerRestartRecoveryTests {
         let store = RestartPolicyOverrideStore()
         try await store.recordStarted(id: id)
         try await store.recordExit(id: id, code: 7)
-        let client = RecoveryClient(snapshot: snapshot, failStart: true)
+        let client = RecoveryClient(snapshot: snapshot, failStart: true, store: store)
 
         let report = await recover(client: client, store: store)
 
@@ -659,18 +730,38 @@ private actor RecoveryClient: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot
     private let listedSnapshot: ContainerSnapshot
     private let failStart: Bool
+    private let store: RestartPolicyOverrideStore?
+    private var stopsAfterGet: Bool
     private(set) var startCount = 0
 
-    init(snapshot: ContainerSnapshot, listedSnapshot: ContainerSnapshot? = nil, failStart: Bool = false) {
+    /// `store`: where a start records what `ClientContainerService` does. `stopsAfterGet`: the
+    /// container stops once looked up.
+    init(
+        snapshot: ContainerSnapshot, listedSnapshot: ContainerSnapshot? = nil, failStart: Bool = false,
+        store: RestartPolicyOverrideStore? = nil, stopsAfterGet: Bool = false
+    ) {
         self.snapshot = snapshot
         self.listedSnapshot = listedSnapshot ?? snapshot
         self.failStart = failStart
+        self.store = store
+        self.stopsAfterGet = stopsAfterGet
     }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [listedSnapshot] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
+    func getContainer(id: String) async throws -> ContainerSnapshot? {
+        defer {
+            if stopsAfterGet {
+                snapshot.status = .stopped
+                stopsAfterGet = false
+            }
+        }
+        return snapshot
+    }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func prepareForStart(container: ContainerSnapshot) async throws {}
+    func startRun(id: String, hexId: String, reason: ContainerStartReason) async throws -> ContainerStartOutcome {
+        try await launchingStart(id: id, hexId: hexId, reason: reason, store: store)
+    }
     func start(id: String, detachKeys: String?) async throws {
         startCount += 1
         if failStart { throw RecoveryTestError.startFailed }

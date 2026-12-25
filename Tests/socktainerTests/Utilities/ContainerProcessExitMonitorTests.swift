@@ -29,6 +29,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -50,7 +51,7 @@ struct ContainerProcessExitMonitorTests {
         let code = await ContainerProcessExitMonitor.run(
             wait: {
                 // A restart's start failed while this run's exit was being resolved.
-                let generation = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
+                let generation = await ContainerExitCodeStore.shared.beginLaunch(id: nativeId, hexId: hexId)
                 _ = await ContainerExitCodeStore.shared.recordFailedStart(id: nativeId, code: ContainerStartRoute.unknownExitCode, generation: generation)
                 return 0
             },
@@ -61,11 +62,41 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
 
         #expect(code == 0)
+        #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
+        #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("a run whose monitor begins after a later start failed keeps that start's code")
+    func lateMonitorKeepsFailedStartCode() async {
+        let hexId = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+        // Handed over with the process when the run started.
+        let codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: nativeId)
+        _ = await ContainerExitCodeStore.shared.recordFailedStart(
+            id: nativeId, code: ContainerStartRoute.unknownExitCode,
+            generation: await ContainerExitCodeStore.shared.beginLaunch(id: nativeId, hexId: hexId))
+
+        _ = await ContainerProcessExitMonitor.run(
+            wait: { 0 },
+            hexId: hexId,
+            nativeId: nativeId,
+            fallbackImage: "alpine:latest",
+            fallbackLabels: [:],
+            dnsServer: nil,
+            broadcaster: nil,
+            runEpoch: 0,
+            codeGeneration: codeGeneration,
+            outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0
+        )
+
         #expect(await ContainerExitCodeStore.shared.get(id: nativeId) == ContainerStartRoute.unknownExitCode)
         #expect(await ContainerExitCodeStore.shared.get(id: hexId) == nil)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
@@ -85,6 +116,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -113,6 +145,7 @@ struct ContainerProcessExitMonitorTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
             outputFlushGraceNs: 0,
             exitCodeRetryDelayNs: 0
         )
@@ -121,6 +154,90 @@ struct ContainerProcessExitMonitorTests {
 
         await ContainerExitCodeStore.shared.remove(id: nativeId)
         await ContainerExitCodeStore.shared.remove(id: hexId)
+    }
+
+    @Test("a --rm container a failed start has claimed is left to that start")
+    func autoRemoveClaimedByFailedStart() async throws {
+        let hexId = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "alpine:latest", labels: [:], ip: nil)
+        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: nativeId)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
+        // A failed start (`handleFailedStart`) claimed the recorded --rm before this exit.
+        #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) == .claimed)
+
+        _ = await ContainerProcessExitMonitor.run(
+            wait: { 0 },
+            hexId: hexId,
+            nativeId: nativeId,
+            fallbackImage: "alpine:latest",
+            fallbackLabels: [:],
+            dnsServer: nil,
+            broadcaster: nil,
+            runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
+            outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0
+        )
+
+        #expect(await ContainerInfoCache.shared.get(id: nativeId) != nil, "the failed start cleans up, not the observer")
+        #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) == .taken)
+
+        await ContainerInfoCache.shared.remove(id: nativeId)
+        try await PreStartInjectionStore.shared.clear(containerId: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: hexId)
+    }
+
+    @Test("an exit observer leaves a --rm container whose failed start claimed it and deleted it since")
+    func autoRemoveClaimedAndDeletedByFailedStart() async throws {
+        let hexId = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: nativeId)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
+        #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) == .claimed)
+        // The failed start's delete drops the recorded option before the observer claims.
+        try await PreStartInjectionStore.shared.clear(containerId: nativeId)
+
+        #expect(await !ContainerAutoRemoveCleanup.claimForExit(markId: hexId, nativeId: nativeId))
+    }
+
+    @Test("a late exit of a reaped --rm container leaves a same-name container's --rm record, claim and mark")
+    func lateExitLeavesSameNameContainer() async throws {
+        let oldHex = "hex-\(Int.random(in: 100000...999999))"
+        let newHex = "hex-\(Int.random(in: 100000...999999))"
+        let nativeId = "native-\(Int.random(in: 100000...999999))"
+        await ContainerInfoCache.shared.markAutoRemove(hexId: oldHex, nativeId: nativeId)
+        // Created again under the name while the reaped one's monitor was in its flush grace.
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
+        await ContainerInfoCache.shared.markAutoRemove(hexId: newHex, nativeId: nativeId)
+
+        _ = await ContainerProcessExitMonitor.run(
+            wait: { 0 },
+            hexId: oldHex,
+            nativeId: nativeId,
+            fallbackImage: "alpine:latest",
+            fallbackLabels: [:],
+            dnsServer: nil,
+            broadcaster: nil,
+            runEpoch: 0,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: nativeId),
+            outputFlushGraceNs: 0,
+            exitCodeRetryDelayNs: 0
+        )
+
+        #expect(await PreStartInjectionStore.shared.createOptions(containerId: nativeId).autoRemove)
+        #expect(
+            await ContainerAutoRemoveCleanup.claimForExit(markId: nativeId, nativeId: nativeId),
+            "the new container's exit observer still cleans it up")
+        #expect(await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: newHex) == .taken)
+
+        try await PreStartInjectionStore.shared.clear(containerId: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: oldHex)
     }
 }
 
