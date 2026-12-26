@@ -1,3 +1,4 @@
+import ContainerizationOCI
 import CryptoKit
 import Foundation
 import Logging
@@ -177,15 +178,15 @@ private struct DockerArchiveFixture {
         try Data(manifest.utf8).write(to: dockerFormatDir.appendingPathComponent("manifest.json"))
     }
 
-    func onlyManifest() throws -> OCILayoutManifest {
+    func onlyManifest() throws -> Manifest {
         try allManifests()[0]
     }
 
-    func allManifests() throws -> [OCILayoutManifest] {
-        let index = try JSONDecoder().decode(OCILayoutIndex.self, from: Data(contentsOf: ociLayoutDir.appendingPathComponent("index.json")))
+    func allManifests() throws -> [Manifest] {
+        let index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: ociLayoutDir.appendingPathComponent("index.json")))
         return try index.manifests.map {
             let manifestDigest = $0.digest.replacingOccurrences(of: "sha256:", with: "")
-            return try JSONDecoder().decode(OCILayoutManifest.self, from: Data(contentsOf: blobURL(manifestDigest)))
+            return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: blobURL(manifestDigest)))
         }
     }
 

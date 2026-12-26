@@ -9,20 +9,3 @@ struct TarManifest: Codable {
         case layers = "Layers"
     }
 }
-
-struct OCILayoutIndex: Codable {
-    let schemaVersion: Int
-    let manifests: [OCILayoutDescriptor]
-}
-
-struct OCILayoutDescriptor: Codable {
-    let mediaType: String
-    let digest: String
-    let size: Int
-}
-
-struct OCILayoutManifest: Codable {
-    let schemaVersion: Int
-    let config: OCILayoutDescriptor
-    let layers: [OCILayoutDescriptor]
-}
