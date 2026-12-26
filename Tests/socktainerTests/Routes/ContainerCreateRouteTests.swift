@@ -1016,6 +1016,28 @@ struct ContainerCreateAnonymousMountTests {
         #expect(v.options == ["ro"])
     }
 
+    @Test("NoCopy of a volume mount becomes the nocopy option", arguments: [true, false])
+    func volumeOptionsNoCopy(noCopy: Bool) throws {
+        let json = #"{"Type":"volume","Target":"/data","ReadOnly":true,"VolumeOptions":{"NoCopy":\#(noCopy)}}"#
+        let mount = try JSONDecoder().decode(Mount.self, from: Data(json.utf8))
+        let expected = noCopy ? ["ro", "nocopy"] : ["ro"]
+        #expect(ContainerCreateRoute.volumeOptions(for: mount) == expected)
+        #expect(try ContainerCreateRoute.anonymousVolume(for: mount).options == expected)
+
+        let hostPath = json.replacingOccurrences(of: #""Target""#, with: #""Source":"/src","Target""#)
+        #expect(try ContainerCreateRoute.volumeOptions(for: JSONDecoder().decode(Mount.self, from: Data(hostPath.utf8))) == ["ro"])
+    }
+
+    @Test("nocopy is refused on a host path, as in moby")
+    func noCopyBind() {
+        #expect(
+            ContainerCreateRoute.noCopyBindError("/src:/data:ro,nocopy")
+                == "invalid volume specification: '/src:/data:ro,nocopy': invalid mount config for type \"bind\": field VolumeOptions must not be specified")
+        for valid in ["/src:/data", "/src:/data:ro", "/nocopy:/nocopy", "data:/data:nocopy"] {
+            #expect(ContainerCreateRoute.noCopyBindError(valid) == nil)
+        }
+    }
+
     @Test("a relative anonymous mount target is rejected")
     func anonymousVolumeRelativeTarget() throws {
         #expect(throws: (any Error).self) {

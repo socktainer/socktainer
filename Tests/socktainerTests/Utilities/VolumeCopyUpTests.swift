@@ -178,6 +178,51 @@ final class VolumeCopyUpTests {
         #expect(try reader.readFile(at: FilePath("/second.txt")) == Data("shared\n".utf8))
     }
 
+    @Test("a nocopy volume loses /lost+found but gets nothing from the image", arguments: [true, false])
+    func noCopyVolumeStaysEmpty(copyData: Bool) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume(rootUid: 70)
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed.txt", "seed\n", mode: 0o644)
+        }
+        let created = try makeContainerSnapshot(nativeId: "created", networks: [], labels: [:])
+        try fixture.writeRuntimeConfiguration(containerId: created.id)
+
+        ContainerCreateRoute.populateEmptyVolumes(
+            [(source: fixture.volume.path, destination: "/data", copyData: copyData)], for: created, logger: logger,
+            appSupport: fixture.directory)
+
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        let entries = try reader.listDirectory(FilePath("/"))
+        #expect(entries.filter { $0 != "." && $0 != ".." } == (copyData ? ["seed.txt"] : []))
+        #expect(try reader.stat(FilePath("/")).inode.fullUid == (copyData ? 0 : 70))
+    }
+
+    @Test("a nocopy volume that is not new is left alone", arguments: [true, false])
+    func noCopyLeavesUsedVolume(recoveredFile: Bool) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let formatter = try EXT4.Formatter(FilePath(fixture.volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+        if recoveredFile {
+            try fixture.writeFile(formatter, "/lost+found/#12", "data\n", mode: 0o644)
+        } else {
+            try formatter.unlink(path: FilePath("/lost+found"))
+        }
+        try formatter.close()
+        try fixture.makeRootfs { _ in }
+        let created = try makeContainerSnapshot(nativeId: "created", networks: [], labels: [:])
+        try fixture.writeRuntimeConfiguration(containerId: created.id)
+        let image = try Data(contentsOf: fixture.volume)
+
+        ContainerCreateRoute.populateEmptyVolumes(
+            [(source: fixture.volume.path, destination: "/data", copyData: false)], for: created, logger: logger,
+            appSupport: fixture.directory)
+
+        #expect(try Data(contentsOf: fixture.volume) == image)
+    }
+
     @Test("an image with nothing at the mount path still yields a usable volume")
     func handlesMissingSourcePath() throws {
         let fixture = CopyUpFixture()
@@ -273,13 +318,24 @@ private struct CopyUpFixture {
     }
 
     /// A volume as Apple Container hands it over: empty apart from /lost+found.
-    func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil) throws {
-        try Self.formatEmptyVolume(at: volume, size: size, journal: journal)
+    func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
+        try Self.formatEmptyVolume(at: volume, size: size, journal: journal, rootUid: rootUid)
     }
 
-    private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil) throws {
+    private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
         let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size, journal: journal)
+        if rootUid != 0 {
+            try formatter.create(path: FilePath("/"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755), uid: rootUid)
+        }
         try formatter.close()
+    }
+
+    /// What Apple Container writes for a created container, naming its rootfs.
+    func writeRuntimeConfiguration(containerId: String) throws {
+        let container = directory.appendingPathComponent("containers/\(containerId)")
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["containerRootFilesystem": ["source": rootfs.path]])
+            .write(to: container.appendingPathComponent("runtime-configuration.json"))
     }
 
     func makeRootfs(_ build: (EXT4.Formatter) throws -> Void) throws {
