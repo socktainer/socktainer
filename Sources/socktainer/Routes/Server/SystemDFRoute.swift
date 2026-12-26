@@ -75,7 +75,8 @@ struct SystemDFRoute: RouteCollection {
 
         let imageSummaries: [RESTImageSummary]?
         if includeAll || requestedTypes.contains("image") {
-            imageSummaries = try await Self.buildImageSummaries(images: allImages, usageByImageReference: usageByImageReference)
+            imageSummaries = try await Self.buildImageSummaries(
+                images: allImages, imageClient: imageClient, usageByImageReference: usageByImageReference, logger: req.logger)
         } else {
             imageSummaries = nil
         }
@@ -99,8 +100,8 @@ struct SystemDFRoute: RouteCollection {
 
         let layersSize: Int64?
         if includeAll || requestedTypes.contains("image") {
-            let activeReferences = Set(allContainers.map(\.configuration.image.reference))
-            let usage = try await imageLayerDiskUsageProvider.calculateDiskUsage(activeReferences: activeReferences)
+            // The total doesn't depend on the active images, and Apple fails if the index of one is missing.
+            let usage = try await imageLayerDiskUsageProvider.calculateDiskUsage(activeReferences: [])
             layersSize = Int64(clamping: usage.totalSize)
         } else {
             layersSize = nil
@@ -157,12 +158,14 @@ struct SystemDFRoute: RouteCollection {
 extension SystemDFRoute {
     fileprivate static func buildImageSummaries(
         images: [ClientImage],
-        usageByImageReference: [String: Int]
+        imageClient: ClientImageProtocol,
+        usageByImageReference: [String: Int],
+        logger: Logger
     ) async throws -> [RESTImageSummary] {
-        try await withThrowingTaskGroup(of: RESTImageSummary.self) { group in
+        try await withThrowingTaskGroup(of: RESTImageSummary?.self) { group in
             for image in images {
                 group.addTask {
-                    let manifests = try await image.index().manifests
+                    guard let manifests = try await imageClient.indexUnlessDeleted(image, logger: logger)?.manifests else { return nil }
                     var created = 0
                     var totalSize: Int64 = 0
                     var labels: [String: String] = [:]
@@ -214,7 +217,7 @@ extension SystemDFRoute {
             }
 
             var summaries: [RESTImageSummary] = []
-            for try await summary in group {
+            for try await case let summary? in group {
                 summaries.append(summary)
             }
             return summaries
