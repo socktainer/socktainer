@@ -11,31 +11,37 @@ import VaporTesting
 
 @testable import socktainer
 
-/// `POST /build?platform=` used to be parsed with `try!`, so a value `Platform(from:)` rejects crashed the daemon. That
-/// included a lone OS or architecture (`linux`, `amd64`), which moby accepts because containerd's `platforms.Parse`
-/// fills in the other half. moby answers 400 only for what containerd cannot parse.
-@Suite("BuildRoute.requestedPlatform")
-struct BuildRequestedPlatformTests {
+/// moby accepts a lone OS or architecture (`linux`, `amd64`) because containerd's `platforms.Parse` fills in the other
+/// half, and answers 400 only for what containerd cannot parse.
+@Suite("requestedPlatformOrHost")
+struct RequestedPlatformOrHostTests {
 
     @Test("An empty platform is the host's Linux platform")
     func emptyIsHost() throws {
-        let platform = try BuildRoute.requestedPlatform("")
+        let platform = try requestedPlatformOrHost("")
         #expect(platform.os == "linux")
         #expect(platform.architecture == Platform.current.architecture)
+        // `docker import` records the variant, where `==` takes a missing arm64 one as `v8`.
+        #expect(platform.variant == Platform.current.variant)
     }
 
     @Test("A valid platform is parsed")
     func validPlatform() throws {
-        let platform = try BuildRoute.requestedPlatform("linux/amd64")
+        let platform = try requestedPlatformOrHost("linux/amd64")
         #expect(platform.os == "linux")
         #expect(platform.architecture == "amd64")
+    }
+
+    @Test("Case is ignored, as in containerd", arguments: ["Linux/amd64", "linux/AMD64"])
+    func caseIsIgnored(value: String) throws {
+        #expect(try requestedPlatformOrHost(value) == Platform(arch: "amd64", os: "linux"))
     }
 
     @Test(
         "A lone architecture is Linux on that architecture, as containerd parses it",
         arguments: [("amd64", "amd64"), ("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("arm64", "arm64")])
     func loneArchitecture(value: String, architecture: String) throws {
-        let platform = try BuildRoute.requestedPlatform(value)
+        let platform = try requestedPlatformOrHost(value)
         #expect(platform.os == "linux")
         #expect(platform.architecture == architecture)
     }
@@ -44,7 +50,7 @@ struct BuildRequestedPlatformTests {
         "Lone 32-bit ARM aliases get containerd's variants",
         arguments: [("armel", "v6"), ("armhf", "v7"), ("arm", "v7")])
     func loneArmVariant(value: String, variant: String) throws {
-        let platform = try BuildRoute.requestedPlatform(value)
+        let platform = try requestedPlatformOrHost(value)
         #expect(platform.os == "linux")
         #expect(platform.architecture == "arm")
         #expect(platform.variant == variant)
@@ -52,18 +58,19 @@ struct BuildRequestedPlatformTests {
 
     @Test("A lone OS is that OS on the host architecture, as containerd parses it")
     func loneOperatingSystem() throws {
-        let platform = try BuildRoute.requestedPlatform("linux")
+        let platform = try requestedPlatformOrHost("linux")
         #expect(platform.os == "linux")
         #expect(platform.architecture == Platform.current.architecture)
     }
 
     @Test("A platform that does not parse is a 400", arguments: ["bogus", "bogus/amd64", "linux/"])
     func malformedIsBadRequest(platform: String) {
-        let error = #expect(throws: Abort.self) { try BuildRoute.requestedPlatform(platform) }
+        let error = #expect(throws: Abort.self) { try requestedPlatformOrHost(platform) }
         #expect(error?.status == .badRequest)
     }
 }
 
+/// `POST /build?platform=` used to be parsed with `try!`, so a value `Platform(from:)` rejects crashed the daemon.
 @Suite("BuildRoute — platform query on POST /build")
 struct BuildRoutePlatformQueryTests {
 

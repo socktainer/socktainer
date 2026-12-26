@@ -31,20 +31,7 @@ extension ImageCreateRoute {
 
             let tag = query.tag ?? ""
             let decodedTag = tag.removingPercentEncoding ?? tag
-            let platformString = query.platform
-            let platform: Platform
-            if let platformString, !platformString.isEmpty {
-                do {
-                    platform = try platformOrThrow(platformString)
-                } catch {
-                    let response = Response(status: .internalServerError)
-                    response.headers.add(name: .contentType, value: "application/json")
-                    response.body = .init(string: "{\"message\": \"Failed to parse platform\"}\n")
-                    return response
-                }
-            } else {
-                platform = currentPlatform()
-            }
+            let platform = try requestedPlatformOrHost(query.platform)
 
             let response = Response()
             response.headers.add(name: .contentType, value: "application/json")
@@ -93,16 +80,7 @@ extension ImageCreateRoute {
         var config = SynthesizedImageConfig()
         try Self.applyChanges(query.changes ?? [], to: &config)
 
-        let platform: Platform
-        if let platformString = query.platform, !platformString.isEmpty {
-            do {
-                platform = try platformOrThrow(platformString)
-            } catch {
-                throw Abort(.badRequest, reason: "invalid platform: \(platformString)")
-            }
-        } else {
-            platform = currentPlatform()
-        }
+        let platform = try requestedPlatformOrHost(query.platform)
 
         guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
             throw Abort(.internalServerError, reason: "AppleContainerAppSupportUrl not configured")

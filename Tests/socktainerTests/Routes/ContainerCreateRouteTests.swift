@@ -316,6 +316,38 @@ struct StopSignalValidationTests {
     }
 }
 
+@Suite("ContainerCreateRoute — platform query")
+struct ContainerCreatePlatformQueryTests {
+
+    @Test("A malformed platform is a 400, not a 500")
+    func malformedPlatformReturns400() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=bogus",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"whatever:latest"}"#)
+            ) { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains("invalid platform"))
+            }
+        }
+    }
+
+    @Test("A lone architecture is accepted, failing later only at the image check")
+    func loneArchitectureIsAccepted() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=amd64",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"socktainer-nonexistent-test-image:missing"}"#)
+            ) { res async in
+                expectReachedImageStage(res)
+                #expect(!res.body.string.contains("unknown OS"))
+            }
+        }
+    }
+}
+
 @Suite("ContainerCreateRoute.shmSizeBytes")
 struct ShmSizeBytesTests {
 

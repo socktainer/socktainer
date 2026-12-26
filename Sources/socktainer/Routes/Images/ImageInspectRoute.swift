@@ -116,21 +116,13 @@ extension ImageInspectRoute {
         }.map(\.element)
     }
 
-    private static func inspectPlatformOrThrow(_ platformString: String?) throws -> Platform? {
-        guard let platformString, !platformString.isEmpty else {
-            return nil
-        }
-
-        return try platformOrThrow(platformString)
-    }
-
     static func handler(systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> RESTImageInspect {
         { req in
             guard let refOrId = req.parameters.get("name") else {
                 throw Abort(.badRequest, reason: "Missing image name parameter")
             }
             let query = try req.query.decode(RESTImageInspectQuery.self)
-            let requestedPlatform = try inspectPlatformOrThrow(query.platform)
+            let requestedPlatform = try socktainer.requestedPlatform(query.platform)
             let includeManifests = (query.manifests ?? false) && requestedPlatform == nil
             guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
                 throw Abort(.internalServerError, reason: "Apple Container application support URL is not configured")

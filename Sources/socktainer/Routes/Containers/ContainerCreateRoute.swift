@@ -81,9 +81,6 @@ extension ContainerCreateRoute {
 
             let containerName = query.name
 
-            // use platform "" if not provided
-            let containerPlatform = (query.platform?.isEmpty == false) ? query.platform! : "linux/\(Arch.hostArchitecture().rawValue)"
-
             // `collect()` with no max silently caps at Vapor's 1<<14 (16 KB)
             // default — `defaultMaxBodySize` is only consulted by Vapor's
             // registered-route collection, which the RegexRouter bypasses. A
@@ -172,8 +169,7 @@ extension ContainerCreateRoute {
                 throw Abort(.badRequest, reason: "invalid container name: \(id)")
             }
 
-            // Validate the requested platform only if provided
-            var requestedPlatform = try Platform(from: containerPlatform)
+            var requestedPlatform = try requestedPlatformOrHost(query.platform)
 
             let localImage: ClientImage
             do {
