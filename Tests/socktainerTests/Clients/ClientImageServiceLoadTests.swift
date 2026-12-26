@@ -188,6 +188,33 @@ struct ClientImageServiceLoadTests {
             ])
     }
 
+    /// busybox:1.33 has these media types.
+    @Test("save --platform of an image with Docker media types and one platform's blobs loads back")
+    func savesPlatformOfDockerMediaTypeImage() async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+        let (reference, manifest) = try await fixture.storePartialDockerImage()
+
+        let saved = try await fixture.saveTarball(references: [reference], platform: manifest.platform)
+
+        #expect(try await fixture.loadIntoEmptyStore(saved) == [reference])
+    }
+
+    @Test("save of a platform the image lacks, or whose blobs are missing, is a not-found error", arguments: ["s390x", "amd64"])
+    func saveOfAbsentPlatformFails(arch: String) async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+        let (reference, _) = try await fixture.storePartialDockerImage()
+
+        await #expect {
+            _ = try await fixture.saveTarball(references: [reference], platform: Platform(arch: arch, os: "linux"))
+        } throws: { error in
+            guard case ClientImageError.notFound = error else { return false }
+            return true
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.exportDir.path).isEmpty)
+    }
+
     @Test("concurrent loads into one store keep every tag (#518)")
     func concurrentLoadsKeepEveryTag() async throws {
         let fixture = try ImageTarballFixture()
@@ -253,17 +280,31 @@ private struct ImageTarballFixture {
         try? FileManager.default.removeItem(at: workDir)
     }
 
-    func writeImage() throws -> Descriptor {
+    /// Stores an image as a pull does: Docker media types, arm64 blobs only, amd64 just listed.
+    func storePartialDockerImage() async throws -> (reference: String, manifest: Descriptor) {
+        let manifest = try writeImage(docker: true)
+        let absent = manifestWithoutBlobs(arch: "amd64")
+        let index = try writeBlob(JSONEncoder().encode(Index(mediaType: MediaTypes.dockerManifestList, manifests: [manifest, absent])))
+        try writeTopIndex(manifests: [
+            tagged(Descriptor(mediaType: MediaTypes.dockerManifestList, digest: index.digest, size: index.size), as: "crafted-docker:latest")
+        ])
+        // Not through the service, whose pruner would drop amd64 from the index.
+        let images = try await SharedImageStore.store(path: storeDir).load(from: layoutDir)
+        return (images[0].reference, manifest)
+    }
+
+    func writeImage(docker: Bool = false) throws -> Descriptor {
         let layer = try writeLayerBlob()
         let config = try writeBlob(
             Data(#"{"architecture":"arm64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["\#(layer.digest)"]}}"#.utf8))
         let manifest = Manifest(
-            config: Descriptor(mediaType: MediaTypes.imageConfig, digest: config.digest, size: config.size),
-            layers: [Descriptor(mediaType: MediaTypes.imageLayer, digest: layer.digest, size: layer.size)]
+            mediaType: docker ? MediaTypes.dockerManifest : MediaTypes.imageManifest,
+            config: Descriptor(mediaType: docker ? MediaTypes.dockerImageConfig : MediaTypes.imageConfig, digest: config.digest, size: config.size),
+            layers: [Descriptor(mediaType: docker ? MediaTypes.dockerImageLayer : MediaTypes.imageLayer, digest: layer.digest, size: layer.size)]
         )
         let written = try writeBlob(JSONEncoder().encode(manifest))
         return Descriptor(
-            mediaType: MediaTypes.imageManifest,
+            mediaType: docker ? MediaTypes.dockerManifest : MediaTypes.imageManifest,
             digest: written.digest,
             size: written.size,
             platform: Platform(arch: "arm64", os: "linux")
@@ -332,12 +373,16 @@ private struct ImageTarballFixture {
         try await load(tarball, into: workDir.appendingPathComponent("store-\(UUID().uuidString)"))
     }
 
-    func saveTarball(references: [String]) async throws -> URL {
+    var exportDir: URL { workDir.appendingPathComponent("export") }
+
+    func saveTarball(references: [String], platform: Platform? = nil) async throws -> URL {
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
         let saved = try await service.exportTarball(
             resolvedReferences: references,
-            platform: nil,
+            platform: platform,
             appleContainerAppSupportUrl: storeDir,
-            logger: logger
+            logger: logger,
+            temporaryDirectory: exportDir
         )
         let kept = workDir.appendingPathComponent("saved-\(UUID().uuidString).tar")
         try FileManager.default.moveItem(at: saved, to: kept)

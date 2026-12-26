@@ -555,6 +555,7 @@ enum ContainerImageUtility {
         ociLayoutPath: URL,
         dockerFormatPath: URL,
         resolvedRefs: [String],
+        platform: Platform?,
         logger: Logger
     ) async throws -> [[String: Any]] {
         let indexData = try Data(contentsOf: ociLayoutPath.appendingPathComponent("index.json"))
@@ -567,33 +568,43 @@ enum ContainerImageUtility {
             let blobPath = ociLayoutPath.appendingPathComponent("blobs/sha256/\(descriptorDigest)")
             let blobData = try Data(contentsOf: blobPath)
 
-            if descriptor.mediaType == "application/vnd.oci.image.index.v1+json" {
-                logger.debug("Found nested OCI index, processing manifests inside")
+            let repoTag = idx < resolvedRefs.count ? resolvedRefs[idx] : "unknown:latest"
+            let saved = dockerManifests.count
+
+            // Registry images may use Docker's media types instead of OCI's.
+            if OCILayoutPruner.isIndex(descriptor.mediaType) {
+                logger.debug("Found nested image index, processing manifests inside")
                 let nestedIndex = try JSONDecoder().decode(OCILayoutIndex.self, from: blobData)
 
                 for nestedDescriptor in nestedIndex.manifests {
-                    if nestedDescriptor.mediaType == "application/vnd.oci.image.manifest.v1+json" {
+                    if OCILayoutPruner.isManifest(nestedDescriptor.mediaType) {
                         let manifest = try processOCIManifest(
                             descriptor: nestedDescriptor,
                             ociLayoutPath: ociLayoutPath,
                             dockerFormatPath: dockerFormatPath,
-                            repoTag: idx < resolvedRefs.count ? resolvedRefs[idx] : "unknown:latest",
+                            repoTag: repoTag,
                             logger: logger
                         )
                         dockerManifests.append(manifest)
                     }
                 }
-            } else if descriptor.mediaType == "application/vnd.oci.image.manifest.v1+json" {
+            } else if OCILayoutPruner.isManifest(descriptor.mediaType) {
                 let manifest = try processOCIManifest(
                     descriptor: descriptor,
                     ociLayoutPath: ociLayoutPath,
                     dockerFormatPath: dockerFormatPath,
-                    repoTag: idx < resolvedRefs.count ? resolvedRefs[idx] : "unknown:latest",
+                    repoTag: repoTag,
                     logger: logger
                 )
                 dockerManifests.append(manifest)
             } else {
                 logger.warning("Skipping descriptor with unknown mediaType: \(descriptor.mediaType)")
+            }
+
+            // moby's errPlatformNotFound, never a tar without the image.
+            guard dockerManifests.count > saved else {
+                let wanted = platform.map { "the specified platform (\($0.description))" } ?? "any platform"
+                throw ClientImageError.notFound(id: "image with reference \(repoTag) was found but does not provide \(wanted)")
             }
         }
 

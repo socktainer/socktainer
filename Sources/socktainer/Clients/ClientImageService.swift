@@ -697,10 +697,16 @@ struct ClientImageService: ClientImageProtocol {
         return try await exportTarball(resolvedReferences: resolvedRefs, platform: platform, appleContainerAppSupportUrl: appleContainerAppSupportUrl, logger: logger)
     }
 
-    func exportTarball(resolvedReferences: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL {
+    /// The caller removes the returned tarball's directory; a failed export removes it itself.
+    func exportTarball(
+        resolvedReferences: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) async throws -> URL {
         let imageStore = try SharedImageStore.store(path: appleContainerAppSupportUrl)
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tempDir = temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var exported = false
+        defer { if !exported { try? FileManager.default.removeItem(at: tempDir) } }
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let exportPath = tempDir.appendingPathComponent("oci-layout")
@@ -732,6 +738,7 @@ struct ClientImageService: ClientImageProtocol {
             ociLayoutPath: exportPath,
             dockerFormatPath: dockerFormatPath,
             resolvedRefs: resolvedReferences,
+            platform: platform,
             logger: logger
         )
 
@@ -744,6 +751,7 @@ struct ClientImageService: ClientImageProtocol {
 
         logger.info("Successfully exported \(resolvedReferences.count) image(s) to tarball in Docker format")
 
+        exported = true
         return tarballPath
     }
 
