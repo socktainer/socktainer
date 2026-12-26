@@ -1,6 +1,7 @@
 import ContainerAPIClient
 import ContainerBuild
 import ContainerResource
+import ContainerizationError
 import Foundation
 import Logging
 import Testing
@@ -59,7 +60,9 @@ private struct FixedImageLayerDiskUsageProvider: ImageLayerDiskUsageProviding {
     func calculateDiskUsage(activeReferences: Set<String>) async throws -> (
         totalCount: Int, activeCount: Int, totalSize: UInt64, reclaimableSize: UInt64
     ) {
-        (0, 0, 0, 0)
+        // As Apple does when an active image has no index.
+        if !activeReferences.isEmpty { throw ContainerizationError(.notFound, message: "content with digest") }
+        return (0, 0, 0, 0)
     }
 }
 
