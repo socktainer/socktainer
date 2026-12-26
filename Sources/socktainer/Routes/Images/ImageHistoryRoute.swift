@@ -126,12 +126,7 @@ extension ImageHistoryRoute {
             }
 
             let query = try req.query.decode(RESTImageHistoryQuery.self)
-            let preferredPlatform: Platform?
-            if let platformString = query.platform, !platformString.isEmpty {
-                preferredPlatform = try platformOrThrow(platformString)
-            } else {
-                preferredPlatform = nil
-            }
+            let preferredPlatform = try requestedPlatform(query.platform)
 
             let resolved: ImageIDResolver.Resolved
             do {
