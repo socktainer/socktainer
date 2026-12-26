@@ -187,7 +187,7 @@ final class VolumeCopyUpTests {
 
         await confirmation("copy-up ran on its own queue") { ranOnCopyUpQueue in
             await ContainerCreateRoute.populateEmptyVolumes(
-                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data", copyData: true)],
                 for: container, appSupportPath: fixture.directory, logger: logger,
                 copyUp: { _, _, _ in
                     let queueLabel = String(cString: __dispatch_queue_get_label(nil))
@@ -204,7 +204,7 @@ final class VolumeCopyUpTests {
 
         await confirmation("copy-up finished before the create went on") { copyUpFinished in
             await ContainerCreateRoute.populateEmptyVolumes(
-                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data", copyData: true)],
                 for: container, appSupportPath: fixture.directory, logger: logger,
                 copyUp: { _, _, _ in
                     Thread.sleep(forTimeInterval: 0.2)
@@ -227,7 +227,7 @@ final class VolumeCopyUpTests {
                 for (started, otherStarted) in [(firstStarted, secondStarted), (secondStarted, firstStarted)] {
                     creates.addTask {
                         await ContainerCreateRoute.populateEmptyVolumes(
-                            [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                            [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data", copyData: true)],
                             for: container, appSupportPath: fixture.directory, logger: logger,
                             copyUp: { _, _, _ in
                                 started.signal()
@@ -277,7 +277,7 @@ final class VolumeCopyUpTests {
 
         try await confirmation("copy-up ran", expectedCount: change.expectedCopyUps) { copyUpRan in
             async let create: Void = ContainerCreateRoute.populateEmptyVolumes(
-                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data", copyData: true)],
                 for: container, appSupportPath: fixture.directory, logger: logger, queue: queue,
                 copyUp: { _, _, _ in copyUpRan() })
             defer { queue.isSuspended = false }
@@ -314,7 +314,7 @@ final class VolumeCopyUpTests {
 
         await confirmation("copy-up skipped", expectedCount: 0) { copyUpRan in
             await ContainerCreateRoute.populateEmptyVolumes(
-                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data", copyData: true)],
                 for: container, appSupportPath: fixture.directory, logger: logger,
                 copyUp: { _, _, _ in copyUpRan() })
         }
@@ -329,7 +329,7 @@ final class VolumeCopyUpTests {
         let before = try Data(contentsOf: fixture.volume)
 
         ContainerCreateRoute.copyUpBlocking(
-            [(source: fixture.volume.path, destination: "/data")],
+            [(source: fixture.volume.path, destination: "/data", copyData: true)],
             fromRootfs: fixture.rootfs, logger: logger)
 
         #expect(try Data(contentsOf: fixture.volume) == before)
@@ -346,14 +346,52 @@ final class VolumeCopyUpTests {
 
         ContainerCreateRoute.copyUpBlocking(
             [
-                (source: unwritableVolume.path, destination: "/data"),
-                (source: fixture.volume.path, destination: "/data"),
+                (source: unwritableVolume.path, destination: "/data", copyData: true),
+                (source: fixture.volume.path, destination: "/data", copyData: true),
             ],
             fromRootfs: fixture.rootfs, logger: logger)
 
         #expect(VolumeCopyUp.isEmpty(volumeImagePath: unwritableVolume.path))
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
         #expect(try reader.readFile(at: FilePath("/PG_VERSION")) == Data("17\n".utf8))
+    }
+
+    @Test("a nocopy volume loses /lost+found but gets nothing from the image", arguments: [true, false])
+    func noCopyVolumeStaysEmpty(copyData: Bool) async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume(rootUid: 70)
+        let container = try fixture.makeContainerWithRootfs()
+
+        await ContainerCreateRoute.populateEmptyVolumes(
+            [(source: fixture.volume.path, destination: "/data", copyData: copyData)],
+            for: container, appSupportPath: fixture.directory, logger: logger)
+
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        let entries = try reader.listDirectory(FilePath("/"))
+        #expect(entries.filter { $0 != "." && $0 != ".." } == (copyData ? ["PG_VERSION"] : []))
+        #expect(try reader.stat(FilePath("/")).inode.fullUid == (copyData ? 0 : 70))
+    }
+
+    @Test("a nocopy volume that is not new is left alone", arguments: [true, false])
+    func noCopyLeavesUsedVolume(recoveredFile: Bool) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let formatter = try EXT4.Formatter(FilePath(fixture.volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+        if recoveredFile {
+            try fixture.writeFile(formatter, "/lost+found/#12", "data\n", mode: 0o644)
+        } else {
+            try formatter.unlink(path: FilePath("/lost+found"))
+        }
+        try formatter.close()
+        try fixture.makeRootfs { _ in }
+        let image = try Data(contentsOf: fixture.volume)
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data", copyData: false)],
+            fromRootfs: fixture.rootfs, logger: logger)
+
+        #expect(try Data(contentsOf: fixture.volume) == image)
     }
 
     @Test("an image with nothing at the mount path still yields a usable volume")
@@ -451,12 +489,15 @@ private struct CopyUpFixture {
     }
 
     /// A volume as Apple Container hands it over: empty apart from /lost+found.
-    func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil) throws {
-        try Self.formatEmptyVolume(at: volume, size: size, journal: journal)
+    func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
+        try Self.formatEmptyVolume(at: volume, size: size, journal: journal, rootUid: rootUid)
     }
 
-    private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil) throws {
+    private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
         let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size, journal: journal)
+        if rootUid != 0 {
+            try formatter.create(path: FilePath("/"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755), uid: rootUid)
+        }
         try formatter.close()
     }
 
