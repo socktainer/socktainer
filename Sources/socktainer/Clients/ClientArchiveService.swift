@@ -75,6 +75,16 @@ enum ClientArchiveError: Error, LocalizedError {
     }
 }
 
+extension ClientArchiveError {
+    /// The HTTP error for a failed `exportRootfs` (export and commit).
+    func exportAbort(action: String, container: String) -> Abort {
+        switch self {
+        case .rootfsNotFound: Abort(.notFound, reason: localizedDescription)
+        default: Abort(.internalServerError, reason: "Error \(action) container \(container): \(localizedDescription)")
+        }
+    }
+}
+
 /// POSIX `st_mode` in Go's `os.FileMode` encoding, which is what the Docker API
 /// carries: permission bits are shared, but Go keeps the file type in the high
 /// bits rather than in `S_IFMT`.
@@ -148,8 +158,10 @@ protocol ClientArchiveProtocol: Sendable {
     func putArchive(container: ContainerSnapshot, path: String, tarPath: URL, noOverwriteDirNonDir: Bool) async throws
 
     /// Export the container's entire root filesystem as an uncompressed tar
-    /// (docker export). The caller owns the returned file and deletes it when done.
-    func exportRootfs(containerId: String) async throws -> URL
+    /// (docker export), with the files copied in before its first start. The caller
+    /// owns the returned file and deletes it when done. A running guest's page cache
+    /// is flushed first.
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL
 }
 
 /// Service for performing archive operations on container filesystems
@@ -159,6 +171,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushDeadline: @Sendable (Duration) async throws -> Void
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
+    private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -178,18 +191,23 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     this service share it; the server creates one service for its lifetime
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
+    ///   - stagedFiles: files copied into a container before its first start, by container id.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
         flushDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         flushGuest: @escaping @Sendable (ContainerSnapshot) async throws -> Void = ClientArchiveService.syncGuest,
-        flushBreaker: GuestFlushBreaker = GuestFlushBreaker()
+        flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
+        stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
+            try await PreStartInjectionStore.shared.pending(containerId: $0)
+        }
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
         self.flushDeadline = flushDeadline
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
+        self.stagedFiles = stagedFiles
     }
 
     /// Get the path to a container's rootfs.ext4 file
@@ -514,22 +532,50 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// snapshot — the same guarantee moby gives when exporting a running
     /// container's mounted layer. The export runs detached because it is
     /// synchronous I/O that can take minutes for large filesystems.
-    func exportRootfs(containerId: String) async throws -> URL {
-        let rootfsPath = getRootfsPath(containerId: containerId)
-        guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
-            throw ClientArchiveError.rootfsNotFound(id: containerId)
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL {
+        let containerId = container.id
+        // A never-started container has no rootfs.ext4 yet; it reads the image snapshot.
+        let rootfsPath = try resolveRootfsPath(container: container)
+        // Copies staged before first start stay mounts after it, outside the rootfs.
+        // A copy at or under a mount the client asked for is left out, as moby leaves out volumes.
+        // The merge checks again once the rootfs's symlinks are known.
+        let staged: [PreStartInjectionStore.StagedFile]
+        let clientMounts: [String]
+        do {
+            let all = try await stagedFiles(containerId)
+            let mounts = container.configuration.mounts
+            let visible = Set(
+                ClientContainerService.exportedPreStartInjections(mounts, staged: all.map(\.mount)).map(\.destination))
+            staged = all.filter { visible.contains($0.mount.destination) }
+            clientMounts = ClientContainerService.clientMountDestinations(mounts, staged: all.map(\.mount))
+        } catch {
+            throw ClientArchiveError.operationFailed(message: "\(error)")
         }
+        await flushIfRunning(container)
         let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).tar")
         let blockDevicePath = rootfsPath.path
         let archivePath = tarPath.path
+        let rootfsTar = staged.isEmpty ? tarPath : tarPath.appendingPathExtension("rootfs")
+        let rootfsTarPath = rootfsTar.path
+        defer { if rootfsTar != tarPath { try? FileManager.default.removeItem(at: rootfsTar) } }
         do {
             try await Task.detached(priority: .utility) {
                 let reader = try EXT4.EXT4Reader(blockDevice: FilePath(blockDevicePath))
-                try reader.export(archive: FilePath(archivePath))
+                try reader.export(archive: FilePath(rootfsTarPath))
             }.value
         } catch {
             try? FileManager.default.removeItem(at: tarPath)
             throw ClientArchiveError.operationFailed(message: "failed to read rootfs of \(containerId): \(error)")
+        }
+        guard !staged.isEmpty else { return tarPath }
+        do {
+            try await Task.detached(priority: .utility) {
+                try StagedCopyArchive.merge(
+                    rootfsTar: rootfsTar, staged: staged, excluding: clientMounts, into: URL(fileURLWithPath: archivePath))
+            }.value
+        } catch {
+            try? FileManager.default.removeItem(at: tarPath)
+            throw ClientArchiveError.operationFailed(message: "failed to add files copied into \(containerId): \(error)")
         }
         return tarPath
     }

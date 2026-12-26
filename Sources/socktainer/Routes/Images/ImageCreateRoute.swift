@@ -22,7 +22,7 @@ struct RESTImageCreateQuery: Content {
 extension ImageCreateRoute {
     static func handler(client: ClientImageProtocol) -> @Sendable (Request) async throws -> Response {
         { req in
-            let query = try req.query.decode(RESTImageCreateQuery.self)
+            let query = try req.query.decode(RESTImageCreateQuery.self, using: Self.queryDecoder)
             let image = query.fromImage ?? ""
 
             guard !image.isEmpty else {
@@ -89,14 +89,9 @@ extension ImageCreateRoute {
         // Matches moby: repo/tag is validated before the layer reader is even set
         // up, so any malformed reference — not just a digest — is rejected
         // without reading the request body.
-        switch ClientImageService.validateImportReference(repo: repo, tag: tag) {
-        case .valid:
-            break
-        case .digestNotAllowed:
-            throw Abort(.badRequest, reason: "cannot reference \(repo) by digest")
-        case .malformed(let reason):
-            throw Abort(.badRequest, reason: "invalid reference format: \(reason)")
-        }
+        try Self.validateReference(repo: repo, tag: tag)
+        var config = SynthesizedImageConfig()
+        try Self.applyChanges(query.changes ?? [], to: &config)
 
         let platform: Platform
         if let platformString = query.platform, !platformString.isEmpty {
@@ -125,21 +120,23 @@ extension ImageCreateRoute {
 
         // moby defaults an empty message to "Imported from <src>".
         let message = (query.message?.isEmpty ?? true) ? "Imported from \(fromSrc)" : query.message!
-        let changes = query.changes ?? []
 
         let app = req.application
         let response = Response()
         response.headers.add(name: .contentType, value: "application/json")
-        response.body = .init(stream: { writer in
+        response.body = .init(stream: { [config] writer in
             Task {
                 defer { try? FileManager.default.removeItem(at: tempDir) }
                 do {
-                    let (_, digest) = try await client.importImage(
+                    let (reference, digest) = try await client.importImage(
                         tarPath: tarPath,
                         repo: repo.isEmpty ? nil : repo,
                         tag: tag.isEmpty ? nil : tag,
                         message: message,
-                        changes: changes,
+                        author: nil,
+                        createdBy: nil,
+                        config: config,
+                        trustedLayer: false,
                         platform: platform,
                         appleContainerAppSupportUrl: appleContainerAppSupportUrl,
                         logger: req.logger
@@ -151,6 +148,9 @@ extension ImageCreateRoute {
                     // moby's import event uses the image digest as both Actor.ID and
                     // the `name` attribute — unlike pull/tag, the human-readable
                     // reference never appears in this event.
+                    if let reference {
+                        await broadcaster.broadcastCreatedTag(reference: reference, digest: digest)
+                    }
                     await broadcaster.broadcast(
                         DockerEvent.make(type: "image", action: "import", actorID: digest, attributes: ["name": digest]))
                 } catch {
@@ -161,6 +161,31 @@ extension ImageCreateRoute {
             }
         })
         return response
+    }
+
+    /// Vapor splits array values on "," and "|" by default, which breaks a `changes`
+    /// instruction such as `CMD ["sh","-c","x"]`; Docker repeats the key instead.
+    static let queryDecoder = URLEncodedFormDecoder(configuration: .init(arraySeparators: []))
+
+    /// Rejects a repo/tag that `docker import` and `docker commit` cannot create.
+    static func validateReference(repo: String, tag: String) throws {
+        guard !repo.isEmpty else { return }
+        do {
+            _ = try ClientImageService.importReference(repo: repo, tag: tag)
+        } catch ClientImageError.digestReferenceNotAllowed(let reference) {
+            throw Abort(.badRequest, reason: "cannot reference \(reference) by digest")
+        } catch {
+            throw Abort(.badRequest, reason: "invalid reference format: \(error)")
+        }
+    }
+
+    /// Applies `--change` instructions; an invalid one is a 400.
+    static func applyChanges(_ changes: [String], to config: inout SynthesizedImageConfig) throws {
+        do {
+            try DockerfileChangeApplier.apply(changes, to: &config)
+        } catch let error as DockerfileChangeError {
+            throw Abort(.badRequest, reason: error.localizedDescription)
+        }
     }
 
     /// Import bodies are single-layer tarballs and can legitimately be several

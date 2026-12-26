@@ -13,6 +13,19 @@ import Testing
 @Suite("ClientImageService import")
 struct ClientImageServiceImportTests {
 
+    @Test("tag replaces a tag already in repo, like moby's RepoTagReference")
+    func tagReplacesRepoTag() throws {
+        #expect(try ClientImageService.importReference(repo: "example/web:v1", tag: "v2") == "example/web:v2")
+        #expect(try ClientImageService.importReference(repo: "localhost:5000/web:v1", tag: "v2") == "localhost:5000/web:v2")
+        #expect(try ClientImageService.importReference(repo: "example/web:v1", tag: "") == "example/web:v1")
+        let digested = "example/web@sha256:\(String(repeating: "a", count: 64))"
+        #expect(throws: ClientImageError.self) { try ClientImageService.importReference(repo: digested, tag: "v2") }
+        #expect(throws: (any Error).self) { try ClientImageService.importReference(repo: "example/web", tag: "v1:v2") }
+        #expect(throws: ClientImageError.self) {
+            try ClientImageService.importReference(repo: "example/web", tag: "v2@sha256:\(String(repeating: "a", count: 64))")
+        }
+    }
+
     @Test("importing a tar with a repo:tag registers a queryable image with the right diff_id")
     func importRegistersTaggedImage() async throws {
         let fixture = try ImportFixture()
@@ -26,7 +39,10 @@ struct ClientImageServiceImportTests {
             repo: "crafted-import",
             tag: "latest",
             message: nil,
-            changes: [],
+            author: nil,
+            createdBy: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -52,7 +68,10 @@ struct ClientImageServiceImportTests {
             repo: nil,
             tag: nil,
             message: nil,
-            changes: [],
+            author: nil,
+            createdBy: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -77,7 +96,10 @@ struct ClientImageServiceImportTests {
             repo: "crafted-default-tag",
             tag: nil,
             message: nil,
-            changes: [],
+            author: nil,
+            createdBy: nil,
+            config: SynthesizedImageConfig(),
+            trustedLayer: false,
             platform: Platform(arch: "arm64", os: "linux"),
             appleContainerAppSupportUrl: fixture.storeDir,
             logger: fixture.logger
@@ -100,7 +122,10 @@ struct ClientImageServiceImportTests {
                 repo: digestRepo,
                 tag: nil,
                 message: nil,
-                changes: [],
+                author: nil,
+                createdBy: nil,
+                config: SynthesizedImageConfig(),
+                trustedLayer: false,
                 platform: Platform(arch: "arm64", os: "linux"),
                 appleContainerAppSupportUrl: fixture.storeDir,
                 logger: fixture.logger

@@ -30,12 +30,18 @@ protocol ClientImageProtocol: Sendable {
     func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64)
     func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String]
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL
+    /// Stores `tarPath` as a single-layer image with `config`; `message`, `author` and `createdBy`
+    /// go into its history entry. A `trustedLayer` (socktainer's own export)
+    /// skips the checks and size cap applied to uploaded tars.
     func importImage(
         tarPath: URL,
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        createdBy: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
@@ -757,15 +763,15 @@ struct ClientImageService: ClientImageProtocol {
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        createdBy: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         let reference = try resolveImportReference(repo: repo, tag: tag)
-
-        var config = SynthesizedImageConfig()
-        try DockerfileChangeApplier.apply(changes, to: &config)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -780,8 +786,11 @@ struct ClientImageService: ClientImageProtocol {
             platform: platform,
             config: config,
             message: message,
+            author: author,
+            createdBy: createdBy,
             reference: reference,
-            logger: logger
+            logger: logger,
+            trustedLayer: trustedLayer
         )
 
         let imageStore = try SharedImageStore.store(path: appleContainerAppSupportUrl)
@@ -800,35 +809,20 @@ struct ClientImageService: ClientImageProtocol {
     /// `docker import` produces a new image, it cannot target an existing digest.
     private func resolveImportReference(repo: String?, tag: String?) throws -> String? {
         guard let repo, !repo.isEmpty else { return nil }
-        if case .digestNotAllowed = Self.validateImportReference(repo: repo, tag: tag ?? "") {
-            throw ClientImageError.digestReferenceNotAllowed(repo: repo)
-        }
-        let raw = (tag?.isEmpty == false) ? "\(repo):\(tag!)" : repo
+        let raw = try Self.importReference(repo: repo, tag: tag ?? "")
         return try ClientImage.normalizeReference(raw, containerSystemConfig: containerSystemConfig)
     }
 
-    enum ImportReferenceValidation: Equatable {
-        case valid
-        case digestNotAllowed
-        case malformed(reason: String)
-    }
-
-    /// Mirrors moby's early `httputils.RepoTagReference` validation
-    /// (api/server/router/image/image_routes.go's `postImagesCreate` validates
-    /// before the layer reader is even constructed): parses `repo`/`tag`
-    /// through the same reference grammar `normalizeReference` uses, so any
-    /// malformed reference — not just a digest — is rejected before the
-    /// request body is read, and both callers of this check (the route's
-    /// fail-fast and this file's own `resolveImportReference`) agree.
-    static func validateImportReference(repo: String, tag: String) -> ImportReferenceValidation {
-        guard !repo.isEmpty else { return .valid }
-        let raw = tag.isEmpty ? repo : "\(repo):\(tag)"
-        do {
-            let parsed = try Reference.parse(raw)
-            return parsed.digest != nil ? .digestNotAllowed : .valid
-        } catch {
-            return .malformed(reason: String(describing: error))
-        }
+    /// moby's `httputils.RepoTagReference`: `tag` replaces a tag already in `repo`; a digest is
+    /// refused. The import route validates with it before reading the body.
+    static func importReference(repo: String, tag: String) throws -> String {
+        let parsed = try Reference.parse(repo)
+        guard parsed.digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: repo) }
+        guard !tag.isEmpty else { return repo }
+        let raw = "\(parsed.name):\(tag)"
+        // A tag of `v2@sha256:…` parses as a digest.
+        guard try Reference.parse(raw).digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: raw) }
+        return raw
     }
 
     /// docker-java's `PullImageResultCallback.checkDockerClientPullSuccessful` only accepts
