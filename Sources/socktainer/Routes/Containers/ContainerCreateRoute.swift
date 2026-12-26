@@ -7,6 +7,7 @@ import ContainerizationError
 import ContainerizationExtras
 import Foundation
 import Logging
+import SystemPackage
 import Vapor
 
 struct ContainerCreateRoute: RouteCollection {
@@ -584,7 +585,7 @@ extension ContainerCreateRoute {
             var resolvedMounts: [Filesystem] = []
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
-            var copyUpCandidates: [(source: String, destination: String)] = []
+            var copyUpCandidates: [(source: String, destination: String, copyData: Bool)] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -599,6 +600,9 @@ extension ContainerCreateRoute {
             var filteredBinds: [String] = []
             var socketBinds: [VolumeOrFilesystem] = []
             for bind in hostBinds ?? [] {
+                if let invalid = ContainerCreateRoute.noCopyBindError(bind) {
+                    throw Abort(.badRequest, reason: invalid)
+                }
                 let source = bind.split(separator: ":", omittingEmptySubsequences: false).first.map(String.init) ?? ""
                 switch ContainerCreateRoute.bindSource(for: source) {
                 case .socket(let resolvedPath):
@@ -640,11 +644,9 @@ extension ContainerCreateRoute {
                 let namedVolumeMounts = volumeMounts.filter { !$0.Source.isEmpty }
                 if !namedVolumeMounts.isEmpty {
                     let volumeStrings = namedVolumeMounts.map { mount in
-                        var volumeString = "\(mount.Source):\(mount.Target)"
-                        if mount.ReadOnly == true {
-                            volumeString += ":ro"
-                        }
-                        return volumeString
+                        let options = ContainerCreateRoute.volumeOptions(for: mount)
+                        let volumeString = "\(mount.Source):\(mount.Target)"
+                        return options.isEmpty ? volumeString : volumeString + ":" + options.joined(separator: ",")
                     }
                     let volumeMountsOrFs = try Parser.volumes(volumeStrings)
                     mountsOrFs.append(contentsOf: volumeMountsOrFs)
@@ -752,16 +754,18 @@ extension ContainerCreateRoute {
                             .flatMap { Filesystem.SyncMode(rawString: $0) }
                             ?? req.application.storage[VolumeSyncModeKey.self]
                             ?? .nosync
+                        let copyData = !parsed.options.contains(noCopyOption)
                         let volumeMount = Filesystem.volume(
                             name: parsed.name,
                             format: volume.format,
                             source: volume.source,
                             destination: parsed.destination,
-                            options: parsed.options,
+                            // Not a mount option: the guest would refuse to mount the volume.
+                            options: parsed.options.filter { $0 != noCopyOption },
                             sync: syncMode
                         )
                         if volume.format == "ext4" {
-                            copyUpCandidates.append((source: volume.source, destination: parsed.destination))
+                            copyUpCandidates.append((source: volume.source, destination: parsed.destination, copyData: copyData))
                         }
                         resolvedMounts.append(volumeMount)
                     }
@@ -1151,29 +1155,37 @@ extension ContainerCreateRoute {
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
     static func populateEmptyVolumes(
-        _ candidates: [(source: String, destination: String)],
+        _ candidates: [(source: String, destination: String, copyData: Bool)],
         for container: ContainerSnapshot,
-        logger: Logger
+        logger: Logger,
+        appSupport: URL = AppleContainerTimestampResolver.appSupportURL
     ) {
         guard !candidates.isEmpty else { return }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
         guard
             let rootfs = VolumeCopyUp.imageFilesystem(
                 containerId: container.id, appSupportPath: appSupport)
         else { return }
 
-        for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
+        for candidate in candidates where needsRebuild(candidate.source, copyData: candidate.copyData) {
             do {
                 try VolumeCopyUp.populate(
                     volumeImagePath: candidate.source,
-                    fromRootfs: rootfs.path,
-                    sourcePath: candidate.destination,
+                    // Without copy-up, the volume's own empty root, to keep its ownership.
+                    fromRootfs: candidate.copyData ? rootfs.path : candidate.source,
+                    sourcePath: candidate.copyData ? candidate.destination : "/",
                     logger: logger
                 )
             } catch {
                 logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
             }
         }
+    }
+
+    /// Without copy-up, a rebuild only drops the empty `/lost+found` of a new volume.
+    private static func needsRebuild(_ image: String, copyData: Bool) -> Bool {
+        copyData
+            ? VolumeCopyUp.isEmpty(volumeImagePath: image)
+            : (try? VolumeImageCleaner.isFreshlyFormatted(FilePath(image))) == true
     }
 
     static func makeCreateEvent(for container: ContainerSnapshot) -> DockerEvent {
@@ -1222,7 +1234,23 @@ extension ContainerCreateRoute {
         }
         return ParsedVolume(
             name: VolumeStorage.generateAnonymousVolumeName(), destination: mount.Target,
-            options: mount.ReadOnly == true ? ["ro"] : [], isAnonymous: true)
+            options: volumeOptions(for: mount), isAnonymous: true)
+    }
+
+    /// Volume option of `-v name:/path:nocopy` that turns copy-up off.
+    static let noCopyOption = "nocopy"
+
+    static func volumeOptions(for mount: Mount) -> [String] {
+        // A host path as the source is bound, with nothing to copy.
+        let noCopy = mount.VolumeOptions?.NoCopy == true && !mount.Source.contains("/")
+        return (mount.ReadOnly == true ? ["ro"] : []) + (noCopy ? [noCopyOption] : [])
+    }
+
+    /// moby's error for `nocopy` on a `HostConfig.Binds` entry with a host path, or nil if there is none.
+    static func noCopyBindError(_ bind: String) -> String? {
+        let parts = bind.split(separator: ":", omittingEmptySubsequences: false)
+        guard bind.hasPrefix("/"), parts.count == 3, parts[2].split(separator: ",").contains(Substring(noCopyOption)) else { return nil }
+        return "invalid volume specification: '\(bind)': invalid mount config for type \"bind\": field VolumeOptions must not be specified"
     }
 
     enum BindSource: Equatable {
