@@ -733,19 +733,6 @@ extension ContainerCreateRoute {
                             createdAnonymousVolumes.append(volume.name)
                         }
 
-                        // Strip /lost+found when PGDATA is set (any value) — that
-                        // reliably signals a Postgres container, and named volumes are
-                        // always mounted at their root so /lost+found is always reachable.
-                        // An empty volume is rebuilt by the copy-up below, which drops
-                        // /lost+found as part of it; reformatting here would be undone.
-                        if VolumeImageCleaner.isPostgresDataVolume(mergedEnv: mergedEnv),
-                            volume.format == "ext4",
-                            VolumeImageCleaner.isEnabled(labels: volume.labels),
-                            !VolumeCopyUp.isEmpty(volumeImagePath: volume.source)
-                        {
-                            VolumeImageCleaner.removeLostFound(imagePath: volume.source, logger: req.logger)
-                        }
-
                         // Per-volume sync label wins; fall back to global --volume-sync (default: nosync).
                         let syncMode =
                             volume.labels[Filesystem.SyncMode.socktainerLabel]
@@ -852,7 +839,7 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
-                    ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
+                    await ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
                     // Docker Engine answers a duplicate name with 409 Conflict. Clients such as Testcontainers
@@ -1150,28 +1137,34 @@ extension ContainerCreateRoute {
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
+    /// One that another container may have attached is not touched.
     static func populateEmptyVolumes(
         _ candidates: [(source: String, destination: String)],
         for container: ContainerSnapshot,
-        logger: Logger
-    ) {
+        logger: Logger,
+        appSupport: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
+        listContainers: @Sendable () async throws -> [ContainerSnapshot] = { try await ContainerClient().list() }
+    ) async {
         guard !candidates.isEmpty else { return }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
         guard
             let rootfs = VolumeCopyUp.imageFilesystem(
                 containerId: container.id, appSupportPath: appSupport)
         else { return }
 
         for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
-            do {
-                try VolumeCopyUp.populate(
-                    volumeImagePath: candidate.source,
-                    fromRootfs: rootfs.path,
-                    sourcePath: candidate.destination,
-                    logger: logger
-                )
-            } catch {
-                logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
+            await VolumeImageGate.shared.rebuild(candidate.source, logger: logger, listContainers: listContainers) {
+                // It may have been filled since, by a container or by another create.
+                guard VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) else { return }
+                do {
+                    try VolumeCopyUp.populate(
+                        volumeImagePath: candidate.source,
+                        fromRootfs: rootfs.path,
+                        sourcePath: candidate.destination,
+                        logger: logger
+                    )
+                } catch {
+                    logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
+                }
             }
         }
     }

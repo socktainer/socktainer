@@ -1,3 +1,4 @@
+import ContainerResource
 import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
@@ -251,6 +252,34 @@ final class VolumeCopyUpTests {
         }
     }
 
+    @Test("create fills an empty volume only if no container may have it attached", arguments: [RuntimeStatus.running, .stopped])
+    func createLeavesAttachedVolume(status: RuntimeStatus) async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume()
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed.txt", "seed\n", mode: 0o644)
+        }
+        let created = try makeContainerSnapshot(nativeId: "created", networks: [], labels: [:])
+        try fixture.writeRuntimeConfiguration(containerId: created.id)
+        var user = try makeContainerSnapshot(nativeId: "user", networks: [], labels: [:], status: status)
+        user.configuration.mounts = [
+            .volume(name: "data", format: "ext4", source: fixture.volume.path, destination: "/mnt", options: [])
+        ]
+        let containers = [created, user]
+        // A VM keeps the file it opened, so a replaced image loses its writes.
+        let attached = try FileManager.default.attributesOfItem(atPath: fixture.volume.path)[.systemFileNumber] as? UInt64
+
+        await ContainerCreateRoute.populateEmptyVolumes(
+            [(source: fixture.volume.path, destination: "/data")], for: created, logger: logger,
+            appSupport: fixture.directory, listContainers: { containers })
+
+        let current = try FileManager.default.attributesOfItem(atPath: fixture.volume.path)[.systemFileNumber] as? UInt64
+        #expect((current == attached) == (status == .running))
+        #expect(VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path) == (status == .running))
+    }
+
 }
 
 // MARK: - Fixture
@@ -280,6 +309,14 @@ private struct CopyUpFixture {
     private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil) throws {
         let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size, journal: journal)
         try formatter.close()
+    }
+
+    /// What Apple Container writes for a created container, naming its rootfs.
+    func writeRuntimeConfiguration(containerId: String) throws {
+        let container = directory.appendingPathComponent("containers/\(containerId)")
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["containerRootFilesystem": ["source": rootfs.path]])
+            .write(to: container.appendingPathComponent("runtime-configuration.json"))
     }
 
     func makeRootfs(_ build: (EXT4.Formatter) throws -> Void) throws {

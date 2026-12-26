@@ -468,6 +468,12 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     private func startInternal(container: ContainerSnapshot) async throws {
+        try await VolumeImageGate.shared.whileStarting(container) {
+            try await self.boot(container: container)
+        }
+    }
+
+    private func boot(container: ContainerSnapshot) async throws {
         // A client that attached before this start (`docker run`, `docker start -a`, attached
         // `docker compose up`) parked its pipes; boot with them so its stream gets the output.
         // Claimed before anything can fail, so every failure below reaches the waiting attach.
@@ -509,7 +515,9 @@ struct ClientContainerService: ClientContainerProtocol {
             // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
             await ContainerExitCodeStore.shared.remove(id: hexContainerId)
             codeGeneration = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+            await VolumeImageGate.shared.bootedWithoutProcess(container)
             try await ExtraHostsFile.refresh(containerId: container.id)
+            await VolumeImageGate.shared.launching(container)
             try await process.start()
             try? await RestartPolicyOverrideStore.shared.recordStarted(id: hexContainerId)
             // An automatic restart (the restart-policy observer marks the instance
