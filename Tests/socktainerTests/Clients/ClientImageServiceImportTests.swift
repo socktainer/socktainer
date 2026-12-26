@@ -137,6 +137,43 @@ struct ClientImageServiceImportTests {
             Issue.record("expected ClientImageError.digestReferenceNotAllowed, got \(error)")
         }
     }
+
+    @Test("a committed image saves and loads back", arguments: ["crafted-commit", nil])
+    func committedImageSavesAndLoads(repo: String?) async throws {
+        let fixture = try ImportFixture()
+        defer { fixture.cleanUp() }
+        let tarPath = try fixture.makeTar(contents: "committed content\n")
+        let diffID = try "sha256:\(Data(contentsOf: tarPath).sha256Hex())"
+        let platform = Platform(arch: "arm64", os: "linux")
+        var config = SynthesizedImageConfig()
+        config.cmd = ["/bin/true"]
+
+        _ = try await fixture.service.importImage(
+            tarPath: tarPath,
+            repo: repo,
+            tag: nil,
+            message: nil,
+            author: nil,
+            createdBy: nil,
+            config: config,
+            trustedLayer: true,
+            platform: platform,
+            appleContainerAppSupportUrl: fixture.storeDir,
+            logger: fixture.logger
+        )
+        let reference = try #require(try await ImageStore(path: fixture.storeDir).list().first).reference
+        let saved = try await fixture.service.exportTarball(
+            resolvedReferences: [reference], platform: platform, appleContainerAppSupportUrl: fixture.storeDir,
+            logger: fixture.logger, temporaryDirectory: fixture.workDir)
+        let emptyStore = fixture.workDir.appendingPathComponent("empty-store")
+        let loaded = try await fixture.service.load(
+            tarballPath: saved, platform: platform, appleContainerAppSupportUrl: emptyStore, logger: fixture.logger)
+
+        if repo != nil { #expect(loaded == [reference]) }
+        let stored = try await ImageStore(path: emptyStore).get(reference: #require(loaded.first)).config(for: platform)
+        #expect(stored.rootfs.diffIDs == [diffID])
+        #expect(stored.config?.cmd == ["/bin/true"])
+    }
 }
 
 private struct ImportFixture {
