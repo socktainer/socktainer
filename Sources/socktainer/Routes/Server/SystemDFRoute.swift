@@ -75,7 +75,7 @@ struct SystemDFRoute: RouteCollection {
 
         let imageSummaries: [RESTImageSummary]?
         if includeAll || requestedTypes.contains("image") {
-            imageSummaries = try await Self.buildImageSummaries(images: allImages, usageByImageReference: usageByImageReference)
+            imageSummaries = try await Self.buildImageSummaries(images: allImages, imageClient: imageClient, usageByImageReference: usageByImageReference)
         } else {
             imageSummaries = nil
         }
@@ -157,12 +157,13 @@ struct SystemDFRoute: RouteCollection {
 extension SystemDFRoute {
     fileprivate static func buildImageSummaries(
         images: [ClientImage],
+        imageClient: ClientImageProtocol,
         usageByImageReference: [String: Int]
     ) async throws -> [RESTImageSummary] {
-        try await withThrowingTaskGroup(of: RESTImageSummary.self) { group in
+        try await withThrowingTaskGroup(of: RESTImageSummary?.self) { group in
             for image in images {
                 group.addTask {
-                    let manifests = try await image.index().manifests
+                    guard let manifests = try await imageClient.indexUnlessDeleted(image)?.manifests else { return nil }
                     var created = 0
                     var totalSize: Int64 = 0
                     var labels: [String: String] = [:]
@@ -214,7 +215,7 @@ extension SystemDFRoute {
             }
 
             var summaries: [RESTImageSummary] = []
-            for try await summary in group {
+            for try await case let summary? in group {
                 summaries.append(summary)
             }
             return summaries

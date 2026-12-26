@@ -82,7 +82,7 @@ extension ImageListRoute {
             var configLabelsByDigest: [String: [[String: String]]] = [:]
 
             for image in images {
-                let imageIndex = try await image.index()
+                guard let imageIndex = try await client.indexUnlessDeleted(image) else { continue }
                 let manifests = imageIndex.manifests
                 var manifestSummaries: [ImageManifestSummary] = []
                 var created = 0
