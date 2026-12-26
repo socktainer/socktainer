@@ -142,7 +142,6 @@ enum CommitImageConfig {
     private static let userOptInLabels: Set<String> = [
         ContainerCreateRoute.rewriteLoopbackLabel,
         ContainerCreateRoute.rewritePeerHostnamesLabel,
-        VolumeImageCleaner.optOutLabel,
     ]
 
     /// Root is the default user, so it is left unset.

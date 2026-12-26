@@ -19,6 +19,22 @@ struct PendingCopyUpsTests {
         #expect(isHeldBack)
     }
 
+    @Test("a start does not wait again once it holds its volumes, which a new container of the same name may wait for")
+    func rebuildDuringStartDoesNotWait() async throws {
+        let container = try makeUniqueContainer()
+        let stagedFile = Filesystem.virtiofs(source: "/staging/server.crt", destination: "/etc/ssl/server.crt", options: ["ro"])
+
+        let isHeldBack = try await isHeldBack(containerId: container.id, by: .shared) {
+            // Cancelled, so that it ends before it looks the container up.
+            await Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try? await ClientContainerService().rebuild(container: container, staged: [stagedFile], awaitingCopyUp: false)
+            }.value
+        }
+
+        #expect(!isHeldBack)
+    }
+
     @Test("an attach is not held back, so its streams are ready before the start boots the container")
     func attachPreparationDoesNotWait() async throws {
         let container = try makeUniqueContainer()

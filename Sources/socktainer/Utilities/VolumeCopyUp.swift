@@ -45,14 +45,29 @@ enum VolumeCopyUp {
 
     /// True when the volume holds nothing but what a freshly formatted EXT4 image
     /// always carries. Copy-up applies to empty volumes only: Docker leaves a
-    /// volume that already has contents alone.
+    /// volume that already has contents alone. Files `e2fsck` recovered into
+    /// `/lost+found` are contents too.
     static func isEmpty(volumeImagePath: String) -> Bool {
         guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
             let entries = try? reader.listDirectory(FilePath("/"))
         else {
             return false
         }
-        return entries.allSatisfy { $0 == "." || $0 == ".." || $0 == "lost+found" }
+        return entries.isEmpty || isFreshlyFormatted(reader, entries: entries)
+    }
+
+    /// True when the volume holds only the empty `/lost+found` it was created with.
+    static func isFreshlyFormatted(volumeImagePath: String) -> Bool {
+        guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
+            let entries = try? reader.listDirectory(FilePath("/"))
+        else {
+            return false
+        }
+        return isFreshlyFormatted(reader, entries: entries)
+    }
+
+    private static func isFreshlyFormatted(_ reader: EXT4.EXT4Reader, entries: [String]) -> Bool {
+        entries == ["lost+found"] && (try? reader.listDirectory(FilePath("/lost+found")))?.isEmpty == true
     }
 
     /// Where the image's filesystem lives for a container that has been created

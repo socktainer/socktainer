@@ -8,7 +8,6 @@ import ContainerizationError
 import ContainerizationExtras
 import Foundation
 import Logging
-import SystemPackage
 import Vapor
 
 import struct ContainerizationOCI.Image
@@ -718,19 +717,6 @@ extension ContainerCreateRoute {
                             createdAnonymousVolumes.append(volume.name)
                         }
 
-                        // Strip /lost+found when PGDATA is set (any value) — that
-                        // reliably signals a Postgres container, and named volumes are
-                        // always mounted at their root so /lost+found is always reachable.
-                        // An empty volume is rebuilt by the copy-up below, which drops
-                        // /lost+found as part of it; reformatting here would be undone.
-                        if VolumeImageCleaner.isPostgresDataVolume(mergedEnv: mergedEnv),
-                            volume.format == "ext4",
-                            VolumeImageCleaner.isEnabled(labels: volume.labels),
-                            !VolumeCopyUp.isEmpty(volumeImagePath: volume.source)
-                        {
-                            VolumeImageCleaner.removeLostFound(imagePath: volume.source, logger: req.logger)
-                        }
-
                         // Per-volume sync label wins; fall back to global --volume-sync (default: nosync).
                         let syncMode =
                             volume.labels[Filesystem.SyncMode.socktainerLabel]
@@ -1181,25 +1167,34 @@ extension ContainerCreateRoute {
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
+    /// A volume that another container may have attached is skipped.
     static func populateEmptyVolumes(
         _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
         appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
         logger: Logger,
         queue: OperationQueue = VolumeCopyUp.copyUpQueue,
+        listContainers: @Sendable () async throws -> [ContainerSnapshot] = { try await ContainerClient().list() },
         copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
     ) async {
         let currentRootfs: @Sendable () -> URL? = {
             VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
         }
         guard !candidates.isEmpty, let rootfs = currentRootfs() else { return }
-        await VolumeCopyUp.run(on: queue) {
-            let wasDeletedOrReplaced = currentRootfs() != rootfs
-            guard !wasDeletedOrReplaced else { return }
-            copyUp(candidates, rootfs, logger)
+        for candidate in candidates {
+            // A volume with contents needs neither the wait nor the container list.
+            guard await VolumeCopyUp.run(on: queue, { needsRebuild(candidate.source, copyData: candidate.copyData) }) else { continue }
+            await VolumeImageGate.shared.rebuild(candidate.source, logger: logger, listContainers: listContainers) {
+                await VolumeCopyUp.run(on: queue) {
+                    let wasDeletedOrReplaced = currentRootfs() != rootfs
+                    guard !wasDeletedOrReplaced else { return }
+                    copyUp([candidate], rootfs, logger)
+                }
+            }
         }
     }
 
+    /// Fills the volumes that are still empty: one may have been filled while its copy-up was waiting.
     static func copyUpBlocking(
         _ candidates: [CopyUpCandidate],
         fromRootfs rootfs: URL,
@@ -1216,7 +1211,7 @@ extension ContainerCreateRoute {
                         logger: logger,
                         readers: readers
                     )
-                } else if isNew(candidate.source) {
+                } else if VolumeCopyUp.isFreshlyFormatted(volumeImagePath: candidate.source) {
                     try VolumeCopyUp.dropLostAndFound(volumeImagePath: candidate.source, logger: logger)
                 }
             } catch {
@@ -1225,8 +1220,11 @@ extension ContainerCreateRoute {
         }
     }
 
-    private static func isNew(_ volumeImage: String) -> Bool {
-        (try? VolumeImageCleaner.isFreshlyFormatted(FilePath(volumeImage))) == true
+    /// Without copy-up, a rebuild only drops the empty `/lost+found` of a new volume.
+    private static func needsRebuild(_ image: String, copyData: Bool) -> Bool {
+        copyData
+            ? VolumeCopyUp.isEmpty(volumeImagePath: image)
+            : VolumeCopyUp.isFreshlyFormatted(volumeImagePath: image)
     }
 
     static func makeCreateEvent(for container: ContainerSnapshot) -> DockerEvent {

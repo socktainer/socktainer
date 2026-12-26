@@ -506,7 +506,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 try await self.getContainer(hexId: hexId, nativeId: id)
             },
             prepare: { container in
-                try await self.prepareForStart(container: container)
+                try await self.prepareForStart(container: container, hexId: hexId, awaitingCopyUp: false)
                 try DockerEnvFile.restore(for: container.configuration.mounts)
             },
             bootstrap: { stdio in
@@ -523,6 +523,21 @@ struct ClientContainerService: ClientContainerProtocol {
         await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
     }
 
+    /// Runs `body`, which starts `container`, in a VM slot. Copy-ups are waited for before
+    /// taking the slot, so that a long one holds back only the containers on its volume.
+    static func withStartSlot<T: Sendable>(
+        _ container: ContainerSnapshot,
+        gate: VolumeImageGate = .shared,
+        admission: VMLifecycleAdmission = .shared,
+        _ body: @Sendable () async throws -> T
+    ) async throws -> T {
+        // Before the gate, which knows of a copy-up only once it has begun.
+        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
+        return try await gate.whileStarting(container) {
+            try await admission.withSlot(body)
+        }
+    }
+
     /// Rebuild a container so it carries the files copied into it before it was
     /// ever started.
     ///
@@ -530,24 +545,46 @@ struct ClientContainerService: ClientContainerProtocol {
     /// only way to put the files where the guest will see them is to create it
     /// again with the mounts included. The name is kept, and the creation
     /// timestamp travels in a label, so the id the client holds does not change.
-    private static let preStartInjectionAdmission = VMLifecycleAdmission(limit: 1)
+    static let preStartInjectionAdmission = VMLifecycleAdmission(limit: 1)
 
     func prepareForStart(container: ContainerSnapshot) async throws {
-        let staged = try await PreStartInjectionStore.shared.mounts(containerId: container.id)
-        guard !staged.isEmpty else { return }
-        try await rebuild(container: container, staged: staged)
+        try await prepareForStart(container: container, hexId: nil, awaitingCopyUp: true)
     }
 
-    func rebuild(container: ContainerSnapshot, staged: [Filesystem]) async throws {
-        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
-        try await Self.preStartInjectionAdmission.withSlot {
+    private func prepareForStart(container: ContainerSnapshot, hexId: String?, awaitingCopyUp: Bool) async throws {
+        let staged = try await PreStartInjectionStore.shared.mounts(containerId: container.id)
+        guard !staged.isEmpty else { return }
+        try await rebuild(container: container, staged: staged, hexId: hexId, awaitingCopyUp: awaitingCopyUp)
+    }
+
+    /// A start passes false for `awaitingCopyUp`: it has waited already, and now holds the
+    /// `VolumeImageGate` that the copy-up of a new container with the same name may be waiting for.
+    /// Its `hexId` keeps it from recreating a container that took the name since.
+    func rebuild(container: ContainerSnapshot, staged: [Filesystem], hexId: String? = nil, awaitingCopyUp: Bool = true) async throws {
+        if awaitingCopyUp {
+            await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
+        }
+        try await Self.withStoppedContainer(id: container.id, hexId: hexId) {
+            try await self.getContainerWithoutPreparationWait(id: container.id)
+        } _: {
+            try await self.applyPreStartInjections(container: $0, staged: staged)
+        }
+    }
+
+    /// Runs `body`, which recreates the container, one at a time, unless it is not stopped.
+    static func withStoppedContainer(
+        id: String, hexId: String?, admission: VMLifecycleAdmission = preStartInjectionAdmission,
+        lookup: @escaping @Sendable () async throws -> ContainerSnapshot?,
+        _ body: @escaping @Sendable (ContainerSnapshot) async throws -> Void
+    ) async throws {
+        try await admission.withSlot {
             // Docker can issue /start while attach is preparing the same container.
             // Refresh under the gate so a stale snapshot cannot recreate it twice.
-            guard let current = try await self.getContainerWithoutPreparationWait(id: container.id) else {
-                throw ClientContainerError.notFound(id: container.id)
+            guard let current = try await lookup(), hexId == nil || DockerContainerID.hexId(for: current) == hexId else {
+                throw ClientContainerError.notFound(id: id)
             }
             guard current.status == .stopped else { return }
-            try await self.applyPreStartInjections(container: current, staged: staged)
+            try await body(current)
         }
     }
 
@@ -676,9 +713,10 @@ struct ClientContainerService: ClientContainerProtocol {
         id: String, hexId: String, reason: ContainerStartReason, steps: ContainerStartSteps
     ) async throws -> ContainerStartOutcome? {
         await awaitLastExit(id: id)
-        await PendingCopyUps.shared.waitUntilFinished(containerId: id)
         await ContainerLifecycleGate.shared.stopsFinished(id: id)
-        return try await steps.admission.withSlot {
+        // For its volumes, which a container keeps for good.
+        let found = try await steps.lookupForStart(id: id)
+        return try await withStartSlot(found, admission: steps.admission) {
             // It may have been removed, started, or its name reused, during these waits.
             let container = try await steps.lookupForStart(id: id)
             guard !container.status.isActive else { return nil }
@@ -697,12 +735,12 @@ struct ClientContainerService: ClientContainerProtocol {
         id: String, hexId: String, steps: ContainerStartSteps, stop: @escaping @Sendable (ContainerSnapshot) async throws -> Void
     ) async throws -> Int {
         try await ContainerLifecycleGate.shared.serialized(id: id) {
-            await PendingCopyUps.shared.waitUntilFinished(containerId: id)
             // Before taking a slot: a stop in progress may be waiting for one.
             await ContainerLifecycleGate.shared.stopsFinished(id: id)
+            let found = try await steps.lookupForStart(id: id)
             // Hold a single slot across stop+start: acquiring separately would let other queued
             // work run in between, leaving the container stopped longer than necessary.
-            return try await steps.admission.withSlot {
+            return try await withStartSlot(found, admission: steps.admission) {
                 // It may have been removed, or its name reused, during these waits.
                 let container = try await steps.lookupForStart(id: id)
                 let wasRunning = container.status.isActive
@@ -721,7 +759,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 let awaitedRestart = await ContainerRestartState.shared.isPendingRestart(id: id)
                 // Also forgets an explicit stop that came meanwhile, as moby does.
                 await ContainerRestartState.shared.reset(id: id)
-                return try await launch(container, hexId: hexId, attempts: 0, stoppedRun: wasRunning || awaitedRestart, steps: steps)
+                return try await launch(container, hexId: hexId, attempts: 0, stoppedRun: wasRunning || awaitedRestart, looksUpAgain: true, steps: steps)
             }
         }
     }
@@ -788,9 +826,11 @@ struct ClientContainerService: ClientContainerProtocol {
     /// start it (`docker run`, `docker start -a`, attached `docker compose up`) gets the run's
     /// stdio and records its exit; otherwise a background waiter does. `attempts`: what the run
     /// counts against the restart policy's retry budget. `stoppedRun`: a restart stopped it, or
-    /// replaces one the restart policy owes it.
+    /// replaces one the restart policy owes it. `looksUpAgain`: the caller has waited since it
+    /// looked the container up, so it may have been removed or its name reused.
     private static func launch(
-        _ container: ContainerSnapshot, hexId: String, attempts: Int, stoppedRun: Bool = false, steps: ContainerStartSteps
+        _ container: ContainerSnapshot, hexId: String, attempts: Int, stoppedRun: Bool = false, looksUpAgain: Bool = false,
+        steps: ContainerStartSteps
     ) async throws -> Int {
         let containerId = container.id
         let codeGeneration = await ContainerExitCodeStore.shared.beginLaunch(id: containerId, hexId: hexId)
@@ -800,6 +840,7 @@ struct ClientContainerService: ClientContainerProtocol {
         var booted: (any ClientProcess)?
         var handedOver = false
         do {
+            let container = looksUpAgain ? try await steps.lookupForStart(id: containerId) : container
             try await steps.prepare(container)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexId)
             // `bootstrap` closes the ends it is given before anything can fail in it; closing
@@ -807,7 +848,9 @@ struct ClientContainerService: ClientContainerProtocol {
             handedOver = true
             let process = try await steps.bootstrap(attached?.stdioArray ?? [nil, nil, nil])
             booted = process
+            await VolumeImageGate.shared.bootedWithoutProcess(hexId: hexId)
             try await steps.beforeStart(containerId)
+            await VolumeImageGate.shared.launching(hexId: hexId)
             try await process.start()
         } catch {
             // Only what runs now counts, e.g. when Apple's reply was lost, or `container start` won.

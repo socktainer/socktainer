@@ -332,11 +332,8 @@ service's environment or run `socktainer` manually.
 
 Apple Container's EXT4 volumes always contain `/lost+found`, which causes
 `initdb` to fail with "directory exists but is not empty". Socktainer
-automatically removes it when a Postgres container is created, before
-`initdb` runs.
-
-**Opt out** — set `SOCKTAINER_CLEAN_VOLUMES=false` globally, or label a
-specific volume with `socktainer.clean-volumes=false`.
+automatically removes it from an empty volume when a container is created on
+it, before `initdb` runs, unless a running container uses the volume.
 
 ### Loopback URLs in environment variables
 
