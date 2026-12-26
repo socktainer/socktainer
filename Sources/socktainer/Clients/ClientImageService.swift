@@ -1,6 +1,7 @@
 import ContainerAPIClient
 import ContainerPersistence
 import Containerization
+import ContainerizationError
 import ContainerizationOCI
 import Foundation
 import Logging
@@ -45,6 +46,23 @@ protocol ClientImageProtocol: Sendable {
 extension ClientImageProtocol {
     func list() async throws -> [ClientImage] {
         try await list(includeSystemImages: false)
+    }
+
+    /// The index of a listed image, or nil if the image was deleted since the listing.
+    func indexUnlessDeleted(
+        _ image: ClientImage,
+        readIndex: (ClientImage) async throws -> Index = { try await $0.index() }
+    ) async throws -> Index? {
+        do {
+            return try await readIndex(image)
+        } catch let error as ContainerizationError where error.code == .notFound {
+            // An index that exists but can't be opened is also `.notFound`.
+            let isListed = try await list(includeSystemImages: true).contains {
+                $0.reference == image.reference && $0.digest == image.digest
+            }
+            guard !isListed else { throw error }
+            return nil
+        }
     }
 
     /// Store-reference → digest map used to shape save/load events like moby's, whose
