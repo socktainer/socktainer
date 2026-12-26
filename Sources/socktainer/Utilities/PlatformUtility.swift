@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import Containerization
+import ContainerizationError
 import ContainerizationOCI
 import Foundation
 import Vapor
@@ -23,6 +24,7 @@ public func dockerInfoArchitecture(_ ociArchitecture: String) -> String {
     }
 }
 
+/// Parses `os/arch[/variant]` or a JSON OCI platform. A value that does not parse is a 400, as in moby.
 public func platformOrThrow(_ platformString: String) throws -> Platform {
     let trimmed = platformString.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -38,8 +40,57 @@ public func platformOrThrow(_ platformString: String) throws -> Platform {
         }
     }
 
-    return try Platform(from: trimmed)
+    do {
+        return try Platform(from: trimmed)
+    } catch let error as ContainerizationError {
+        throw Abort(.badRequest, reason: "invalid platform \"\(platformString)\": \(error)")
+    }
 }
+
+/// The `platform` query value, or nil when it is missing or empty.
+public func requestedPlatform(_ platform: String?) throws -> Platform? {
+    guard let platform, !platform.isEmpty else {
+        return nil
+    }
+    return try platformOrThrow(platform)
+}
+
+/// The `platform` query value, or the host's Linux platform when it is missing or empty. For the routes where moby
+/// parses it with containerd's `platforms.Parse`: create, build, pull and import.
+public func requestedPlatformOrHost(_ platform: String?) throws -> Platform {
+    guard let platform, !platform.isEmpty else {
+        return currentPlatform()
+    }
+    return try platformOrThrow(normalizedPlatformString(platform))
+}
+
+/// Trims and lowercases the value and expands a lone OS or architecture, as containerd's `platforms.Parse` does: `amd64` is
+/// `linux/amd64`, `linux` is Linux on the host architecture. JSON is returned unchanged.
+private func normalizedPlatformString(_ platform: String) -> String {
+    let value = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !value.hasPrefix("{") else { return platform }
+    if loneOperatingSystems.contains(value) {
+        return "\(value)/\(currentPlatform().architecture)"
+    }
+    // containerd's `normalizeArch` makes `armel` arm/v6, where `Platform(from:)` would make it arm/v7.
+    if value == "armel" {
+        return "linux/arm/v6"
+    }
+    if loneArchitectures.contains(value) {
+        return "linux/\(value)"
+    }
+    return value
+}
+
+/// The operating systems `Platform(from:)` accepts.
+private let loneOperatingSystems: Set<String> = ["linux", "windows", "darwin"]
+
+/// containerd's known architectures (`isKnownArch`) and the aliases its `normalizeArch` maps onto them, except `armel`.
+private let loneArchitectures: Set<String> = [
+    "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "ppc64", "ppc64le", "loong64", "mips", "mipsle",
+    "mips64", "mips64le", "mips64p32", "mips64p32le", "ppc", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64",
+    "wasm", "i386", "x86_64", "x86-64", "aarch64", "armhf",
+]
 
 public func requestedOrDefaultPlatform(_ requestedPlatform: Platform?) -> Platform {
     requestedPlatform ?? Platform.current
