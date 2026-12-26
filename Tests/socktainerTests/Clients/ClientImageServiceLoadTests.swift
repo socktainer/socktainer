@@ -189,22 +189,51 @@ struct ClientImageServiceLoadTests {
     }
 
     /// busybox:1.33 has these media types.
-    @Test("save --platform of an image with Docker media types and one platform's blobs loads back")
-    func savesPlatformOfDockerMediaTypeImage() async throws {
+    @Test(
+        "save of a pulled image with Docker media types loads back, with or without a platform",
+        arguments: [true, false])
+    func savesPulledDockerMediaTypeImage(withPlatform: Bool) async throws {
         let fixture = try ImageTarballFixture()
         defer { fixture.cleanUp() }
-        let (reference, manifest) = try await fixture.storePartialDockerImage()
+        let reference = try await fixture.storePartialDockerImage()
 
-        let saved = try await fixture.saveTarball(references: [reference], platform: manifest.platform)
+        let saved = try await fixture.saveTarball(references: [reference], platform: withPlatform ? Platform(arch: "arm64", os: "linux") : nil)
 
         #expect(try await fixture.loadIntoEmptyStore(saved) == [reference])
+    }
+
+    @Test("save of several stored platforms puts the host's last, which a load keeps", arguments: [true, false])
+    func savesHostPlatformLast(listed: Bool) async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+        let host = Platform.current.architecture
+        var manifests = try [host, "s390x"].map { try fixture.writeImage(arch: $0) }
+        if !listed { manifests[0].platform = nil }
+        let reference = try await fixture.storeImage(index: fixture.nestedIndex(of: manifests))
+
+        let saved = try await fixture.saveTarball(references: [reference])
+
+        #expect(try fixture.savedArchitectures(in: saved) == ["s390x", host])
+    }
+
+    @Test("save --platform checks the config of a manifest without a platform", arguments: ["arm64", "s390x"])
+    func savePlatformChecksConfig(arch: String) async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+        var manifest = try fixture.writeImage()
+        manifest.platform = nil
+        let reference = try await fixture.storeImage(index: fixture.nestedIndex(of: [manifest]))
+
+        let saved = try? await fixture.saveTarball(references: [reference], platform: Platform(arch: arch, os: "linux"))
+
+        #expect((saved != nil) == (arch == "arm64"))
     }
 
     @Test("save of a platform the image lacks, or whose blobs are missing, is a not-found error", arguments: ["s390x", "amd64"])
     func saveOfAbsentPlatformFails(arch: String) async throws {
         let fixture = try ImageTarballFixture()
         defer { fixture.cleanUp() }
-        let (reference, _) = try await fixture.storePartialDockerImage()
+        let reference = try await fixture.storePartialDockerImage()
 
         await #expect {
             _ = try await fixture.saveTarball(references: [reference], platform: Platform(arch: arch, os: "linux"))
@@ -281,22 +310,35 @@ private struct ImageTarballFixture {
     }
 
     /// Stores an image as a pull does: Docker media types, arm64 blobs only, amd64 just listed.
-    func storePartialDockerImage() async throws -> (reference: String, manifest: Descriptor) {
+    func storePartialDockerImage() async throws -> String {
         let manifest = try writeImage(docker: true)
         let absent = manifestWithoutBlobs(arch: "amd64")
         let index = try writeBlob(JSONEncoder().encode(Index(mediaType: MediaTypes.dockerManifestList, manifests: [manifest, absent])))
-        try writeTopIndex(manifests: [
-            tagged(Descriptor(mediaType: MediaTypes.dockerManifestList, digest: index.digest, size: index.size), as: "crafted-docker:latest")
-        ])
-        // Not through the service, whose pruner would drop amd64 from the index.
-        let images = try await SharedImageStore.store(path: storeDir).load(from: layoutDir)
-        return (images[0].reference, manifest)
+        return try await storeImage(index: Descriptor(mediaType: MediaTypes.dockerManifestList, digest: index.digest, size: index.size))
     }
 
-    func writeImage(docker: Bool = false) throws -> Descriptor {
+    /// Not through the service, whose pruner drops manifests without blobs from the index.
+    func storeImage(index: Descriptor) async throws -> String {
+        try writeTopIndex(manifests: [tagged(index, as: "crafted-stored:latest")])
+        return try await SharedImageStore.store(path: storeDir).load(from: layoutDir)[0].reference
+    }
+
+    /// The architecture of each `manifest.json` entry, in order.
+    func savedArchitectures(in tarball: URL) throws -> [String] {
+        let extracted = workDir.appendingPathComponent("extracted-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+        try ArchiveUtility.extract(tarPath: tarball, to: extracted)
+        let entries = try JSONDecoder().decode([TarManifest].self, from: Data(contentsOf: extracted.appendingPathComponent("manifest.json")))
+        return try entries.map { entry in
+            let config = try Data(contentsOf: extracted.appendingPathComponent(#require(entry.config)))
+            return try JSONDecoder().decode(Platform.self, from: config).architecture
+        }
+    }
+
+    func writeImage(arch: String = "arm64", docker: Bool = false) throws -> Descriptor {
         let layer = try writeLayerBlob()
         let config = try writeBlob(
-            Data(#"{"architecture":"arm64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["\#(layer.digest)"]}}"#.utf8))
+            Data(#"{"architecture":"\#(arch)","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["\#(layer.digest)"]}}"#.utf8))
         let manifest = Manifest(
             mediaType: docker ? MediaTypes.dockerManifest : MediaTypes.imageManifest,
             config: Descriptor(mediaType: docker ? MediaTypes.dockerImageConfig : MediaTypes.imageConfig, digest: config.digest, size: config.size),
@@ -307,7 +349,7 @@ private struct ImageTarballFixture {
             mediaType: docker ? MediaTypes.dockerManifest : MediaTypes.imageManifest,
             digest: written.digest,
             size: written.size,
-            platform: Platform(arch: "arm64", os: "linux")
+            platform: Platform(arch: arch, os: "linux")
         )
     }
 
