@@ -36,6 +36,10 @@ struct ImagesGetRoute: RouteCollection {
     }
 
     private static func saveImages(references: [String], req: Request, client: ClientImageProtocol) async throws -> Response {
+        // Vapor would take the last one.
+        guard (req.url.query ?? "").split(separator: "&").count(where: { $0.hasPrefix("platform=") }) <= 1 else {
+            throw Abort(.badRequest, reason: "multiple platform parameters not supported")
+        }
         let platformString = try? req.query.get(String.self, at: "platform")
         let platform = try platformString.map(platformOrThrow)
 
