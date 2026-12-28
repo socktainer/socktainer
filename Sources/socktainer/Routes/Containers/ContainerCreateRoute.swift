@@ -1189,24 +1189,22 @@ extension ContainerCreateRoute {
     static func populateEmptyVolumes(
         _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
+        appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
         logger: Logger,
-        copyUp: @escaping @Sendable ([CopyUpCandidate], ContainerSnapshot, Logger) -> Void = { copyUpBlocking($0, for: $1, logger: $2) }
+        queue: OperationQueue = VolumeCopyUp.copyUpQueue,
+        copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
     ) async {
-        guard !candidates.isEmpty else { return }
-        await VolumeCopyUp.runOnCopyUpQueue { copyUp(candidates, container, logger) }
+        guard !candidates.isEmpty,
+            let rootfs = VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
+        else { return }
+        await VolumeCopyUp.run(on: queue) { copyUp(candidates, rootfs, logger) }
     }
 
     static func copyUpBlocking(
         _ candidates: [CopyUpCandidate],
-        for container: ContainerSnapshot,
-        appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
+        fromRootfs rootfs: URL,
         logger: Logger
     ) {
-        guard
-            let rootfs = VolumeCopyUp.imageFilesystem(
-                containerId: container.id, appSupportPath: appSupportPath)
-        else { return }
-
         for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
             do {
                 try VolumeCopyUp.populate(

@@ -22,11 +22,20 @@ enum VolumeCopyUp {
 
     static let copyUpQueueLabel = "socktainer.volume-copyup"
 
-    private static let copyUpQueue = DispatchQueue(label: copyUpQueueLabel, attributes: .concurrent)
+    static let maxConcurrentCopyUps = max(2, ProcessInfo.processInfo.activeProcessorCount)
 
-    static func runOnCopyUpQueue<Result: Sendable>(_ work: @escaping @Sendable () -> Result) async -> Result {
+    static let copyUpQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.underlyingQueue = DispatchQueue(label: copyUpQueueLabel, attributes: .concurrent)
+        queue.maxConcurrentOperationCount = maxConcurrentCopyUps
+        return queue
+    }()
+
+    static func run<Result: Sendable>(
+        on queue: OperationQueue = copyUpQueue, _ work: @escaping @Sendable () -> Result
+    ) async -> Result {
         await withCheckedContinuation { continuation in
-            copyUpQueue.async { continuation.resume(returning: work()) }
+            queue.addOperation { continuation.resume(returning: work()) }
         }
     }
 
