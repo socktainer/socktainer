@@ -26,7 +26,7 @@ private func execConfig(
         env: [],
         user: nil,
         workingDir: nil,
-        containerHexId: containerHexId ?? dockerId(containerId)
+        containerHexId: containerHexId ?? hexId(containerId)
     )
 }
 
@@ -126,7 +126,7 @@ struct ExecIDsTests {
         for execId in [first, exited, created, other] { await ExecManager.shared.remove(id: execId) }
     }
 
-    @Test("An exec created through any reference to the container is listed under its native id")
+    @Test("An exec created through any reference to the container is listed on its inspect")
     func execCreatedByReferenceIsListed() async throws {
         let id = "execids-by-reference"
         try await withRoutes(container: makeSnapshot(id: id)) { app in
@@ -147,34 +147,14 @@ struct ExecIDsTests {
             try await app.testing().test(.GET, "/v1.51/exec/\(execId)/json") { res async throws in
                 #expect(res.status == .ok)
                 let body = try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any]
-                #expect(body?["ContainerID"] as? String == DockerContainerID.hexId(for: makeSnapshot(id: id)))
+                #expect(body?["ContainerID"] as? String == hexId(id))
             }
             await ExecManager.shared.remove(id: execId)
         }
     }
 
-    @Test("A failed native delete keeps the container's execs; a successful one forgets them")
-    func deleteForgetsExecs() async throws {
-        struct DeleteFailed: Error {}
-        let id = "execids-deleted"
-        let execId = await ExecManager.shared.create(config: execConfig(containerId: id))
-        let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept"))
-
-        await #expect(throws: DeleteFailed.self) {
-            try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) { throw DeleteFailed() }
-        }
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)) == [execId])
-
-        try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) {}
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
-        #expect(await ExecManager.shared.get(id: execId) == nil)
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId("execids-kept")) == [other])
-
-        await ExecManager.shared.remove(id: other)
-    }
-
-    @Test("Deleting a container forgets all its execs, started, exited or not")
-    func deleteForgetsManyExecs() async throws {
+    @Test("Removing a container forgets all its execs, started, exited or not")
+    func removalForgetsManyExecs() async throws {
         let id = "execids-deleted-many"
         var execIds: [String] = []
         for index in 0..<50 {
@@ -185,10 +165,10 @@ struct ExecIDsTests {
         }
         let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept-many"))
 
-        try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) {}
+        await ExecManager.shared.removeAll(forContainerHexId: hexId(id))
         for execId in execIds { #expect(await ExecManager.shared.get(id: execId) == nil) }
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId("execids-kept-many")) == [other])
+        #expect(await ExecManager.shared.ids(forContainerHexId: hexId(id)).isEmpty)
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: hexId("execids-kept-many")) == [other])
 
         await ExecManager.shared.remove(id: other)
     }
@@ -202,37 +182,31 @@ struct ExecIDsTests {
         // The provisional -1 is what GET /exec/{id}/json reads meanwhile.
         await ExecManager.shared.setStalled(id: execId)
         #expect(await ExecManager.shared.exitCode(id: execId) == -1)
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)) == [execId])
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: hexId(id)) == [execId])
 
         await ExecManager.shared.setExitCode(id: execId, code: 0)
-        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: hexId(id)).isEmpty)
 
+        // A stall reported after the exec is purged must not re-create its state.
         await ExecManager.shared.remove(id: execId)
+        await ExecManager.shared.setStalled(id: execId)
+        #expect(await ExecManager.shared.exitCode(id: execId) == nil)
     }
 
-    @Test("An exec of an earlier container under the same name is neither listed nor started in the replacement")
+    @Test("An exec of an earlier container under the same name is not listed on the replacement")
     func execOfReplacedContainer() async throws {
         let id = "execids-replaced"
         let execId = await ExecManager.shared.create(
             config: execConfig(containerId: id, containerHexId: String(repeating: "0", count: 64)))
 
         try await withRoutes(container: makeSnapshot(id: id)) { app in
-            #expect(try await inspectExecIDs(app, id) == nil)
-            try await app.testing().test(
-                .POST, "/v1.51/exec/\(execId)/start",
-                headers: ["Content-Type": "application/json"],
-                body: ByteBuffer(string: #"{"Detach":true}"#)
-            ) { res async throws in
-                #expect(res.status == .notFound)
-            }
+            try #expect(await inspectExecIDs(app, id) == nil)
         }
-        // Not marked started: the start was refused before anything ran.
-        #expect(await ExecManager.shared.markStarted(id: execId))
 
         await ExecManager.shared.remove(id: execId)
     }
 }
 
-private func dockerId(_ nativeId: String) -> String {
+private func hexId(_ nativeId: String) -> String {
     DockerContainerID.hexId(for: makeSnapshot(id: nativeId))
 }

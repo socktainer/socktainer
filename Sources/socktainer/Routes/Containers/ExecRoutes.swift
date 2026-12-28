@@ -42,16 +42,6 @@ actor ExecManager {
         return id
     }
 
-    // The container's exec instances that have not exited — created or running —
-    // oldest first: what Docker reports as a container's `ExecIDs` on inspect,
-    // moby dropping an exec from its container's list as soon as it exits (the
-    // exec itself stays inspectable through GET /exec/{id}/json). Listed by Docker
-    // id, so a replacement container under the same name lists none of the old
-    // one's execs.
-    func unexitedIds(forContainerHexId hexId: String) -> [String] {
-        ids(forContainerHexId: hexId).filter { exitCodes[$0] == nil || stalledIds.contains($0) }
-    }
-
     func get(id: String) -> ExecConfig? {
         storage[id]
     }
@@ -64,9 +54,17 @@ actor ExecManager {
         stalledIds.remove(id)
     }
 
-    // The execs recorded for one container instance, exited or not, oldest first.
+    // The execs recorded for one container instance, oldest first.
     func ids(forContainerHexId hexId: String) -> [String] {
         order.filter { storage[$0]?.containerHexId == hexId }
+    }
+
+    // The instance's execs that have not exited — created or running — oldest
+    // first: what Docker reports as a container's `ExecIDs` on inspect, moby
+    // dropping an exec from its container's list as soon as it exits (the exec
+    // itself stays inspectable through GET /exec/{id}/json).
+    func unexitedIds(forContainerHexId hexId: String) -> [String] {
+        ids(forContainerHexId: hexId).filter { exitCodes[$0] == nil || stalledIds.contains($0) }
     }
 
     // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
@@ -107,7 +105,8 @@ actor ExecManager {
 
     // The process's exit has not been observed in time: GET /exec/{id}/json
     // reads a provisional -1, but the exec stays in its container's `ExecIDs`
-    // until `setExitCode` records the real exit. Dropped for a purged exec, as there.
+    // until `setExitCode` records the real exit. Ignored once purged, like
+    // `setExitCode`.
     func setStalled(id: String) {
         guard storage[id] != nil else { return }
         exitCodes[id] = -1
