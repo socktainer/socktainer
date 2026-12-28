@@ -3,21 +3,21 @@ import ContainerResource
 
 @testable import socktainer
 
-/// A `ClientContainerProtocol` mock that always returns the same fixed snapshot for
-/// `list`/`getContainer` and no-ops every mutating call except:
+/// A `ClientContainerProtocol` mock that always returns the same fixed snapshot (nil: no such
+/// container) for `list`/`getContainer` and no-ops every mutating call except:
 /// - `start`, which throws `startError`, or clears any stale exit code so a test's own
 ///   `ContainerExitCodeStore.shared.set(...)` starts fresh;
 /// - `restart`, which throws `restartError`;
 /// - `delete`, which throws `deleteError` or records the id.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
-    private let snapshot: ContainerSnapshot
+    private let snapshot: ContainerSnapshot?
     private let startError: (any Error)?
     private let restartError: (any Error)?
     private let deleteError: (any Error)?
     private(set) var deleted: [String] = []
 
     init(
-        snapshot: ContainerSnapshot, startError: (any Error)? = nil, restartError: (any Error)? = nil,
+        snapshot: ContainerSnapshot?, startError: (any Error)? = nil, restartError: (any Error)? = nil,
         deleteError: (any Error)? = nil
     ) {
         self.snapshot = snapshot
@@ -26,7 +26,7 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         self.deleteError = deleteError
     }
 
-    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { snapshot.map { [$0] } ?? [] }
     func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {

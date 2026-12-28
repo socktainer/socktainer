@@ -161,7 +161,7 @@ private struct FakeArchiveClient: ClientArchiveProtocol {
         if let putError { throw putError }
     }
 
-    func exportRootfs(containerId: String) async throws -> URL {
+    func exportRootfs(container: ContainerSnapshot) async throws -> URL {
         throw ClientArchiveError.operationFailed(message: "not under test")
     }
 }

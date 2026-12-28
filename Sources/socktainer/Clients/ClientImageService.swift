@@ -30,12 +30,18 @@ protocol ClientImageProtocol: Sendable {
     func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64)
     func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String]
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL
+    /// Stores `tarPath` as a single-layer image with `config`; `message`, `author` and `createdBy`
+    /// go into its history entry. A `trustedLayer` (socktainer's own export)
+    /// skips the checks and size cap applied to uploaded tars.
     func importImage(
         tarPath: URL,
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        createdBy: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
@@ -237,7 +243,31 @@ struct ClientImageService: ClientImageProtocol {
         if byID, try await imageStore.refsForDigest(digest).count > 1 {
             throw ClientImageError.conflict(id: id)
         }
-        try await imageStore.delete(reference: normalizedRef)
+        return try await removeReference(normalizedRef, digest: digest, imageStore: imageStore, assumeLastRefOnListError: true)
+    }
+
+    /// Deletes the exact store key `prune` evaluated, verifying it still points to `expectedDigest`
+    /// without going through `ImageIDResolver`. Apple's `imageDelete` has no compare-and-delete,
+    /// so the pre-check narrows the window without eliminating a concurrent replace between list and delete.
+    static func deleteExact(
+        reference: String,
+        expectedDigest: String,
+        imageStore: ImageDeletionStore = LiveImageDeletionStore()
+    ) async throws -> ImageDeletionResult {
+        let currentRefs = try await imageStore.refsForDigest(expectedDigest)
+        guard currentRefs.contains(reference) else {
+            throw ClientImageError.notFound(id: reference)
+        }
+        return try await removeReference(reference, digest: expectedDigest, imageStore: imageStore, assumeLastRefOnListError: false)
+    }
+
+    private static func removeReference(
+        _ reference: String,
+        digest: String,
+        imageStore: ImageDeletionStore,
+        assumeLastRefOnListError: Bool
+    ) async throws -> ImageDeletionResult {
+        try await imageStore.delete(reference: reference)
 
         // Free orphaned blobs — mirrors Apple Container's own `container image rm`.
         // Use try? so a GC failure does not fail the delete: the tag is already gone
@@ -247,12 +277,11 @@ struct ClientImageService: ClientImageProtocol {
         // Check remaining refs AFTER deletion to avoid a TOCTOU race: two concurrent
         // deletes checking before either delete would both see isLastRef=false and
         // neither would GC. Checking post-delete gives the accurate remaining count.
-        // Use try? — if the list call fails the tag is still gone; assume last-ref=false.
-        let remainingRefs = (try? await imageStore.refsForDigest(digest)) ?? []
-        let wasLastRef = remainingRefs.isEmpty
+        let remainingRefs = try? await imageStore.refsForDigest(digest)
+        let wasLastRef = remainingRefs?.isEmpty ?? assumeLastRefOnListError
 
         return ImageDeletionResult(
-            untagged: normalizedRef,
+            untagged: reference,
             digest: digest,
             deletedDigest: wasLastRef ? digest : nil
         )
@@ -354,6 +383,16 @@ struct ClientImageService: ClientImageProtocol {
         }
     }
 
+    /// Apple's `ClientImage.push` requires a registry domain and pushes the image's own store key.
+    /// Match only the exact normalized live store key (never legacy short keys or stale annotations)
+    /// so missing canonical entries return 404 before streaming begins.
+    static func pushImage(for normalizedReference: String, in images: [ClientImage]) throws -> ClientImage {
+        guard let image = images.first(where: { $0.reference == normalizedReference }) else {
+            throw ClientImageError.notFound(id: normalizedReference)
+        }
+        return image
+    }
+
     func push(reference: String, platform: Platform?, logger: Logger) async throws -> AsyncThrowingStream<
         String, Error
     > {
@@ -363,7 +402,7 @@ struct ClientImageService: ClientImageProtocol {
 
         let image: ClientImage
         do {
-            image = try await ClientImage.get(reference: normalizedReference, containerSystemConfig: containerSystemConfig)
+            image = try Self.pushImage(for: normalizedReference, in: try await ClientImage.list())
         } catch {
             logger.error("Image not found: \(normalizedReference)")
             throw ClientImageError.notFound(id: normalizedReference)
@@ -434,17 +473,32 @@ struct ClientImageService: ClientImageProtocol {
 
     func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64) {
         let allImages = try await list()
-        var imagesToDelete: [ClientImage] = []
-
         let allContainers = try await ContainerClient().list()
         let imagesInUse = Set(allContainers.map { $0.configuration.image.reference })
+        return try await Self.prune(
+            images: allImages,
+            imagesInUse: imagesInUse,
+            filters: filters,
+            logger: logger
+        )
+    }
+
+    static func prune(
+        images allImages: [ClientImage],
+        imagesInUse: Set<String>,
+        filters: [String: [String]],
+        logger: Logger,
+        imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        readIndex: @Sendable (ClientImage) async throws -> Index = { try await $0.index() }
+    ) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64) {
+        var imagesToDelete: [ClientImage] = []
 
         for image in allImages {
             var shouldDelete = false
             let reference = image.reference
 
             do {
-                _ = try await image.index()
+                _ = try await readIndex(image)
 
                 if imagesInUse.contains(reference) {
                     continue
@@ -468,7 +522,7 @@ struct ClientImageService: ClientImageProtocol {
                 var imageConfig: ContainerizationOCI.Image?
                 if shouldDelete && (filters["label"] != nil || filters["until"] != nil) {
                     // Get the config for the first available platform
-                    let manifests = try await image.index().manifests
+                    let manifests = try await readIndex(image).manifests
 
                     for descriptor in manifests {
                         guard let platform = descriptor.platform else { continue }
@@ -570,7 +624,7 @@ struct ClientImageService: ClientImageProtocol {
                 // Calculate candidate size before deletion (manifest data unavailable after).
                 // Only credited to spaceReclaimed when delete confirms the layers were freed.
                 var candidateSize: Int64 = 0
-                let manifests = try await image.index().manifests
+                let manifests = try await readIndex(image).manifests
                 for descriptor in manifests {
                     if let referenceType = descriptor.annotations?["vnd.docker.reference.type"],
                         referenceType == "attestation-manifest"
@@ -587,7 +641,7 @@ struct ClientImageService: ClientImageProtocol {
                 // Capture the per-image untag/delete result so the route can emit moby-faithful
                 // per-image events. moby's image prune emits an `untag` per removed reference and
                 // a `delete` per freed digest — never an aggregate "prune" event.
-                let result = try await delete(id: reference)
+                let result = try await Self.deleteExact(reference: reference, expectedDigest: image.digest, imageStore: imageStore)
                 results.append(result)
                 // Only count reclaimed bytes when layers were actually garbage-collected
                 // (deletedDigest non-nil). An untag-only result frees no disk space.
@@ -658,7 +712,7 @@ struct ClientImageService: ClientImageProtocol {
 
         var images: [Containerization.Image] = []
         for descriptor in descriptors {
-            index.manifests = [descriptor]
+            index.manifests = [Self.canonicallyNamed(descriptor, containerSystemConfig: containerSystemConfig)]
             try JSONEncoder().encode(index).write(to: indexURL)
             images +=
                 try await imageStore.load(
@@ -680,12 +734,37 @@ struct ClientImageService: ClientImageProtocol {
         return loadedImages
     }
 
+    /// `descriptor` with its `com.apple.containerization.image.name` set to the canonical form of the name
+    /// Apple's `ImageStore.load` would key it under (Apple name, then containerd name, then OCI ref name),
+    /// so the store key is canonical from the start. Docker qualifies `io.containerd.image.name` but not the
+    /// `RepoTags` a legacy archive carries, and the builder shim writes the tag it was given verbatim.
+    /// An OCI ref name holding only a tag (`latest`, `1.0`: no `:`, `/` or `@`) is not a name and is left
+    /// alone, as is a name that does not parse.
+    static func canonicallyNamed(_ descriptor: Descriptor, containerSystemConfig: ContainerSystemConfig) -> Descriptor {
+        guard var annotations = descriptor.annotations else { return descriptor }
+        let raw: String
+        if let name = annotations[AnnotationKeys.containerizationImageName] ?? annotations[AnnotationKeys.containerdImageName] {
+            raw = name
+        } else if let name = annotations[AnnotationKeys.openContainersImageName], name.contains(where: { ":/@".contains($0) }) {
+            raw = name
+        } else {
+            return descriptor
+        }
+        guard let canonical = try? ImageReferenceCanonicalizer.canonical(raw, containerSystemConfig: containerSystemConfig) else {
+            return descriptor
+        }
+        annotations[AnnotationKeys.containerizationImageName] = canonical
+        var stamped = descriptor
+        stamped.annotations = annotations
+        return stamped
+    }
+
     func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL {
         var resolvedRefs: [String] = []
 
         for reference in references {
             do {
-                let image = try await ClientImage.get(reference: reference, containerSystemConfig: containerSystemConfig)
+                let image = try await ImageIDResolver.get(reference, containerSystemConfig: containerSystemConfig)
                 logger.debug("Image exists: \(image.reference)")
                 resolvedRefs.append(image.reference)
             } catch {
@@ -757,15 +836,15 @@ struct ClientImageService: ClientImageProtocol {
         repo: String?,
         tag: String?,
         message: String?,
-        changes: [String],
+        author: String?,
+        createdBy: String?,
+        config: SynthesizedImageConfig,
+        trustedLayer: Bool,
         platform: Platform,
         appleContainerAppSupportUrl: URL,
         logger: Logger
     ) async throws -> (reference: String?, digest: String) {
         let reference = try resolveImportReference(repo: repo, tag: tag)
-
-        var config = SynthesizedImageConfig()
-        try DockerfileChangeApplier.apply(changes, to: &config)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -780,8 +859,11 @@ struct ClientImageService: ClientImageProtocol {
             platform: platform,
             config: config,
             message: message,
+            author: author,
+            createdBy: createdBy,
             reference: reference,
-            logger: logger
+            logger: logger,
+            trustedLayer: trustedLayer
         )
 
         let imageStore = try SharedImageStore.store(path: appleContainerAppSupportUrl)
@@ -800,35 +882,20 @@ struct ClientImageService: ClientImageProtocol {
     /// `docker import` produces a new image, it cannot target an existing digest.
     private func resolveImportReference(repo: String?, tag: String?) throws -> String? {
         guard let repo, !repo.isEmpty else { return nil }
-        if case .digestNotAllowed = Self.validateImportReference(repo: repo, tag: tag ?? "") {
-            throw ClientImageError.digestReferenceNotAllowed(repo: repo)
-        }
-        let raw = (tag?.isEmpty == false) ? "\(repo):\(tag!)" : repo
+        let raw = try Self.importReference(repo: repo, tag: tag ?? "")
         return try ClientImage.normalizeReference(raw, containerSystemConfig: containerSystemConfig)
     }
 
-    enum ImportReferenceValidation: Equatable {
-        case valid
-        case digestNotAllowed
-        case malformed(reason: String)
-    }
-
-    /// Mirrors moby's early `httputils.RepoTagReference` validation
-    /// (api/server/router/image/image_routes.go's `postImagesCreate` validates
-    /// before the layer reader is even constructed): parses `repo`/`tag`
-    /// through the same reference grammar `normalizeReference` uses, so any
-    /// malformed reference — not just a digest — is rejected before the
-    /// request body is read, and both callers of this check (the route's
-    /// fail-fast and this file's own `resolveImportReference`) agree.
-    static func validateImportReference(repo: String, tag: String) -> ImportReferenceValidation {
-        guard !repo.isEmpty else { return .valid }
-        let raw = tag.isEmpty ? repo : "\(repo):\(tag)"
-        do {
-            let parsed = try Reference.parse(raw)
-            return parsed.digest != nil ? .digestNotAllowed : .valid
-        } catch {
-            return .malformed(reason: String(describing: error))
-        }
+    /// moby's `httputils.RepoTagReference`: `tag` replaces a tag already in `repo`; a digest is
+    /// refused. The import route validates with it before reading the body.
+    static func importReference(repo: String, tag: String) throws -> String {
+        let parsed = try Reference.parse(repo)
+        guard parsed.digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: repo) }
+        guard !tag.isEmpty else { return repo }
+        let raw = "\(parsed.name):\(tag)"
+        // A tag of `v2@sha256:…` parses as a digest.
+        guard try Reference.parse(raw).digest == nil else { throw ClientImageError.digestReferenceNotAllowed(repo: raw) }
+        return raw
     }
 
     /// docker-java's `PullImageResultCallback.checkDockerClientPullSuccessful` only accepts
