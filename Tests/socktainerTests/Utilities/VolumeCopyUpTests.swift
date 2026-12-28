@@ -243,6 +243,61 @@ final class VolumeCopyUpTests {
         }
     }
 
+    @Test("a volume that already holds data is left untouched")
+    func leavesPopulatedVolumeUntouched() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+        try fixture.makePostgresRootfs()
+        try fixture.registerRootfs(forContainer: container.id)
+        try fixture.makeVolume(holding: "existing database\n", at: "/PG_VERSION")
+        let before = try Data(contentsOf: fixture.volume)
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data")],
+            for: container, appSupportPath: fixture.directory, logger: logger)
+
+        #expect(try Data(contentsOf: fixture.volume) == before)
+    }
+
+    @Test("a volume that cannot be prepared does not keep the next one from being filled")
+    func fillsRemainingVolumesAfterFailure() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+        try fixture.makePostgresRootfs()
+        try fixture.registerRootfs(forContainer: container.id)
+        try fixture.makeVolume()
+        let unwritableVolume = try fixture.makeVolumeInReadOnlyDirectory()
+        defer { fixture.restoreWriteAccess(around: unwritableVolume) }
+
+        ContainerCreateRoute.copyUpBlocking(
+            [
+                (source: unwritableVolume.path, destination: "/data"),
+                (source: fixture.volume.path, destination: "/data"),
+            ],
+            for: container, appSupportPath: fixture.directory, logger: logger)
+
+        #expect(VolumeCopyUp.isEmpty(volumeImagePath: unwritableVolume.path))
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        #expect(try reader.readFile(at: FilePath("/PG_VERSION")) == Data("17\n".utf8))
+    }
+
+    @Test("a volume stays as it was when the image filesystem cannot be found")
+    func leavesVolumeUntouchedWithoutImageFilesystem() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+        try fixture.makeVolume()
+        let before = try Data(contentsOf: fixture.volume)
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data")],
+            for: container, appSupportPath: fixture.directory, logger: logger)
+
+        #expect(try Data(contentsOf: fixture.volume) == before)
+    }
+
     @Test("an image with nothing at the mount path still yields a usable volume")
     func handlesMissingSourcePath() throws {
         let fixture = CopyUpFixture()
@@ -345,6 +400,42 @@ private struct CopyUpFixture {
     private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil) throws {
         let formatter = try EXT4.Formatter(FilePath(url.path), blockSize: 4096, minDiskSize: size, journal: journal)
         try formatter.close()
+    }
+
+    func makeVolume(holding contents: String, at path: String) throws {
+        let formatter = try EXT4.Formatter(FilePath(volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+        try writeFile(formatter, path, contents, mode: 0o600)
+        try formatter.close()
+    }
+
+    func makeVolumeInReadOnlyDirectory() throws -> URL {
+        let readOnlyDirectory = directory.appendingPathComponent("read-only")
+        try FileManager.default.createDirectory(at: readOnlyDirectory, withIntermediateDirectories: true)
+        let volume = readOnlyDirectory.appendingPathComponent("volume.img")
+        try Self.formatEmptyVolume(at: volume, size: 8 * 1024 * 1024)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDirectory.path)
+        return volume
+    }
+
+    func restoreWriteAccess(around volume: URL) {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: volume.deletingLastPathComponent().path)
+    }
+
+    func makePostgresRootfs() throws {
+        try makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o700))
+            try writeFile(formatter, "/data/PG_VERSION", "17\n", mode: 0o600)
+        }
+    }
+
+    /// Mirrors the file Apple Container writes at create time to say where the image's filesystem is.
+    func registerRootfs(forContainer containerId: String) throws {
+        let containerDirectory = directory.appendingPathComponent("containers/\(containerId)")
+        try FileManager.default.createDirectory(at: containerDirectory, withIntermediateDirectories: true)
+        let configuration = ["containerRootFilesystem": ["source": rootfs.path]]
+        try JSONEncoder().encode(configuration)
+            .write(to: containerDirectory.appendingPathComponent("runtime-configuration.json"))
     }
 
     func makeRootfs(_ build: (EXT4.Formatter) throws -> Void) throws {

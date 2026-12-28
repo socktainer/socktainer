@@ -1164,7 +1164,7 @@ extension ContainerCreateRoute {
         _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
         logger: Logger,
-        copyUp: @escaping @Sendable ([CopyUpCandidate], ContainerSnapshot, Logger) -> Void = copyUpBlocking
+        copyUp: @escaping @Sendable ([CopyUpCandidate], ContainerSnapshot, Logger) -> Void = { copyUpBlocking($0, for: $1, logger: $2) }
     ) async {
         guard !candidates.isEmpty else { return }
         await VolumeCopyUp.runOnCopyUpQueue { copyUp(candidates, container, logger) }
@@ -1173,12 +1173,12 @@ extension ContainerCreateRoute {
     static func copyUpBlocking(
         _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
+        appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
         logger: Logger
     ) {
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
         guard
             let rootfs = VolumeCopyUp.imageFilesystem(
-                containerId: container.id, appSupportPath: appSupport)
+                containerId: container.id, appSupportPath: appSupportPath)
         else { return }
 
         for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
