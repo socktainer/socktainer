@@ -154,6 +154,17 @@ protocol ClientArchiveProtocol: Sendable {
 
 /// Service for performing archive operations on container filesystems
 struct ClientArchiveService: ClientArchiveProtocol {
+    /// Base configuration for the short-lived helper processes (sync, shell writes,
+    /// preparation, guest commands). It inherits the container's init process, minus
+    /// its rlimits: those are the user's limits for the workload (for example a low
+    /// `RLIMIT_NOFILE` or `RLIMIT_NPROC`) and can make a helper fail to start or run.
+    /// The container's own configuration keeps them.
+    static func helperProcessConfiguration(from container: ContainerSnapshot) -> ProcessConfiguration {
+        var processConfig = container.configuration.initProcess
+        processConfig.rlimits = []
+        return processConfig
+    }
+
     private let appSupportPath: URL
     private let flushTimeout: Duration
     private let flushDeadline: @Sendable (Duration) async throws -> Void
@@ -345,7 +356,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// may not exist). Throws if the exec cannot be created or started (for example
     /// an image without `/bin/sync`) or exits non-zero.
     static func syncGuest(container: ContainerSnapshot) async throws {
-        var processConfig = container.configuration.initProcess
+        var processConfig = Self.helperProcessConfiguration(from: container)
         processConfig.executable = "/bin/sync"
         processConfig.arguments = []
         processConfig.workingDirectory = "/"
@@ -732,7 +743,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         source: URL
     ) async throws {
         let guestPath = file.guestPath
-        var processConfig = container.configuration.initProcess
+        var processConfig = Self.helperProcessConfiguration(from: container)
         processConfig.executable = "/bin/sh"
         processConfig.arguments = ["-c", fileWriteCommand(for: file)]
         processConfig.terminal = false
@@ -928,7 +939,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
 
-        var processConfig = container.configuration.initProcess
+        var processConfig = Self.helperProcessConfiguration(from: container)
         processConfig.executable = "/bin/sh"
         processConfig.arguments = ["-s", destinationPath]
         processConfig.terminal = false
@@ -1290,7 +1301,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         container: ContainerSnapshot,
         shellCommand: String
     ) async throws -> (exitCode: Int32, stdout: Data, stderr: String) {
-        var processConfig = container.configuration.initProcess
+        var processConfig = Self.helperProcessConfiguration(from: container)
         processConfig.executable = "/bin/sh"
         processConfig.arguments = ["-c", shellCommand]
         processConfig.terminal = false
