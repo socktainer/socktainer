@@ -181,7 +181,7 @@ extension RESTNetworkSummary {
         // The backend mode controls isolation, not the public network driver.
         let driver = "nat"
         let options: [String: String] = [:]  // Not provided by Apple container
-        let labels = LabelNormalization.restore(networkResource.configuration.labels.dictionary)
+        let labels = LabelNormalization.restore(networkResource.configuration.labels.dictionary, hidingCreateRecord: false)
         let subnet =
             networkResource.configuration.ipv4Subnet.map { String(describing: $0) }
             ?? String(describing: networkResource.status.ipv4Subnet)

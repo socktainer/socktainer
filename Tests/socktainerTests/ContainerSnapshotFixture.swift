@@ -54,3 +54,22 @@ func makeContainerSnapshot(
 ) throws -> ContainerSnapshot {
     try makeContainerSnapshot(nativeId: nativeId, networks: [(network: network, ip: ip)], labels: labels, status: status)
 }
+
+/// Snapshot with a given init process, for tests that care about the command line or user.
+func makeProcessSnapshot(
+    nativeId: String = "web",
+    executable: String,
+    arguments: [String],
+    user: ProcessConfiguration.User = .id(uid: 0, gid: 0),
+    status: RuntimeStatus = .stopped
+) -> ContainerSnapshot {
+    let process = ProcessConfiguration(
+        executable: executable, arguments: arguments, environment: [],
+        workingDirectory: "/", terminal: false, user: user
+    )
+    let image = ImageDescription(
+        reference: "docker.io/library/alpine:latest",
+        descriptor: Descriptor(mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:abc", size: 0)
+    )
+    return ContainerSnapshot(configuration: ContainerConfiguration(id: nativeId, image: image, process: process), status: status, networks: [])
+}

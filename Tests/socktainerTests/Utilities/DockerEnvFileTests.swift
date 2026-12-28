@@ -168,6 +168,51 @@ struct DockerEnvFileTests {
         #expect(DockerEnvFile.isMarker(mounts[0]))
     }
 
+    @Test("The staged files a guest sees exclude those under a client mount, before and after the rebuild")
+    func exportedStagedFiles() {
+        let client = Filesystem.virtiofs(source: "/tmp/my-conf", destination: "/etc/app.conf/", options: [])
+        let covered = Filesystem.virtiofs(source: "/tmp/staged/etc/app.conf", destination: "/etc/app.conf", options: [])
+        let marker = Filesystem.virtiofs(source: "/tmp/staged/.dockerenv", destination: "/.dockerenv", options: [])
+        let other = Filesystem.virtiofs(source: "/tmp/staged/opt/run.sh", destination: "/opt/run.sh", options: [])
+        let staged = [covered, marker, other]
+
+        let unstarted = [client, markerAtDefaultRoot]
+        let rebuilt = ClientContainerService.mountsWithPreStartInjections(unstarted, staged: staged) ?? []
+        for mounts in [unstarted, rebuilt] {
+            let visible = ClientContainerService.exportedPreStartInjections(mounts, staged: staged)
+            #expect(visible.map(\.destination) == ["/.dockerenv", "/opt/run.sh"])
+        }
+    }
+
+    @Test("Exports leave out staged files under a client mount's directory, on component boundaries")
+    func stagedFilesUnderClientMount() {
+        let volume = Filesystem.virtiofs(source: "/tmp/volumes/data", destination: "/data/", options: [])
+        let under = Filesystem.virtiofs(source: "/tmp/staged/data/x", destination: "/data/x", options: [])
+        let beside = Filesystem.virtiofs(source: "/tmp/staged/database/y", destination: "/database/y", options: [])
+        let staged = [under, beside]
+
+        let rebuilt = ClientContainerService.mountsWithPreStartInjections([volume], staged: staged) ?? []
+        // At runtime the staged file is still mounted over the volume.
+        #expect(rebuilt.map(\.destination) == ["/data/", "/data/x", "/database/y"])
+        for mounts in [[volume], rebuilt] {
+            let exported = ClientContainerService.exportedPreStartInjections(mounts, staged: staged)
+            #expect(exported.map(\.destination) == ["/database/y"])
+        }
+    }
+
+    @Test("Exports keep staged files under a tmpfs mount, as moby copies them into the layer")
+    func stagedFilesUnderTmpfs() {
+        let tmpfs = Filesystem.tmpfs(destination: "/scratch", options: [])
+        let under = Filesystem.virtiofs(source: "/tmp/staged/scratch/x", destination: "/scratch/x", options: [])
+
+        #expect(ClientContainerService.clientMountDestinations([tmpfs], staged: [under]).isEmpty)
+        let rebuilt = ClientContainerService.mountsWithPreStartInjections([tmpfs], staged: [under]) ?? []
+        for mounts in [[tmpfs], rebuilt] {
+            let exported = ClientContainerService.exportedPreStartInjections(mounts, staged: [under])
+            #expect(exported.map(\.destination) == ["/scratch/x"])
+        }
+    }
+
     @Test("A client mount at /.dockerenv still wins over a staged file")
     func clientMountBeatsStagedFile() {
         let own = Filesystem.virtiofs(source: "/tmp/my-dockerenv", destination: "/.dockerenv", options: [])

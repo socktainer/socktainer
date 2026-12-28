@@ -155,12 +155,18 @@ enum ContainerImageUtility {
         platform: Platform,
         config: SynthesizedImageConfig,
         message: String?,
+        author: String? = nil,
+        createdBy: String? = nil,
         reference: String?,
         logger: Logger,
-        maxExpandedLayerSize: Int = ContainerImageUtility.maxExpandedLayerSize
+        maxExpandedLayerSize: Int = ContainerImageUtility.maxExpandedLayerSize,
+        trustedLayer: Bool = false
     ) throws -> String {
-        try rejectForeignFormat(at: tarPath)
-        try validateTar(at: tarPath, maxExpandedLayerSize: maxExpandedLayerSize)
+        // A tar socktainer exported itself needs neither the checks nor the size cap meant for uploads.
+        if !trustedLayer {
+            try rejectForeignFormat(at: tarPath)
+            try validateTar(at: tarPath, maxExpandedLayerSize: maxExpandedLayerSize)
+        }
 
         let blobsDir = ociLayoutPath.appendingPathComponent("blobs/sha256")
         try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
@@ -168,7 +174,11 @@ enum ContainerImageUtility {
         let ociLayout = "{\"imageLayoutVersion\": \"1.0.0\"}"
         try ociLayout.write(to: ociLayoutPath.appendingPathComponent("oci-layout"), atomically: true, encoding: .utf8)
 
-        let layer = try writeImportedLayerBlob(tarPath: tarPath, into: blobsDir, maxExpandedLayerSize: maxExpandedLayerSize)
+        // socktainer's own export is a plain tar; its file data must not be sniffed for a format.
+        let layer =
+            trustedLayer
+            ? try gzipCompressAndStore(plainTarPath: tarPath, into: blobsDir)
+            : try writeImportedLayerBlob(tarPath: tarPath, into: blobsDir, maxExpandedLayerSize: maxExpandedLayerSize)
 
         let createdAt = ISO8601DateFormatter().string(from: Date())
         var imageConfigDict: [String: Any] = [
@@ -180,16 +190,19 @@ enum ContainerImageUtility {
                 "type": "layers",
                 "diff_ids": ["sha256:\(layer.diffID)"],
             ],
-            "history": [
-                [
-                    "created": createdAt,
-                    "comment": message ?? "",
-                ]
-            ],
         ]
         if let variant = platform.variant {
             imageConfigDict["variant"] = variant
         }
+        var history: [String: Any] = ["created": createdAt, "comment": message ?? ""]
+        if let author, !author.isEmpty {
+            imageConfigDict["author"] = author
+            history["author"] = author
+        }
+        if let createdBy, !createdBy.isEmpty {
+            history["created_by"] = createdBy
+        }
+        imageConfigDict["history"] = [history]
 
         let configData = try JSONSerialization.data(withJSONObject: imageConfigDict, options: [])
         let configDigest = configData.sha256Hex()

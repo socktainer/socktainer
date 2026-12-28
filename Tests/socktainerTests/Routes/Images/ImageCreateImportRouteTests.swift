@@ -15,7 +15,7 @@ struct ImageCreateImportRouteTests {
 
     @Test("a digest reference in repo is rejected without the body ever being read")
     func digestReferenceRejectedBeforeBodyIsRead() async throws {
-        let client = SpyImageClient()
+        let client = RecordingImageClient(digest: "sha256:" + String(repeating: "b", count: 64))
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -34,12 +34,36 @@ struct ImageCreateImportRouteTests {
             }
         }
 
-        #expect(!(await client.importImageWasCalled), "importImage must not run when repo is a digest reference")
+        #expect(await client.lastCall == nil, "importImage must not run when repo is a digest reference")
+    }
+
+    @Test("a digest in tag is rejected without the body ever being read")
+    func digestTagRejectedBeforeBodyIsRead() async throws {
+        let client = RecordingImageClient(digest: "sha256:" + String(repeating: "b", count: 64))
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[AppleContainerAppSupportUrlKey.self] = FileManager.default.temporaryDirectory
+            try app.register(collection: ImageCreateRoute(client: client))
+
+            let hugeGarbageBody = ByteBuffer(repeating: 0xFF, count: 10_000_000)
+            try await app.testing().test(
+                .POST, "/v1.51/images/create?fromSrc=-&repo=foo&tag=v2@sha256:\(String(repeating: "a", count: 64))",
+                body: hugeGarbageBody
+            ) { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains("cannot reference"))
+            }
+        }
+
+        #expect(await client.lastCall == nil, "importImage must not run when tag carries a digest")
     }
 
     @Test("a malformed (non-digest) reference in repo is also rejected without the body ever being read")
     func malformedReferenceRejectedBeforeBodyIsRead() async throws {
-        let client = SpyImageClient()
+        let client = RecordingImageClient(digest: "sha256:" + String(repeating: "b", count: 64))
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -61,35 +85,69 @@ struct ImageCreateImportRouteTests {
             }
         }
 
-        #expect(!(await client.importImageWasCalled), "importImage must not run when repo is malformed")
+        #expect(await client.lastCall == nil, "importImage must not run when repo is malformed")
     }
-}
 
-private actor SpyImageClient: ClientImageProtocol {
-    private(set) var importImageWasCalled = false
+    @Test("an unsupported change is rejected without the body ever being read")
+    func invalidChangeRejectedBeforeBodyIsRead() async throws {
+        let client = RecordingImageClient(digest: "sha256:" + String(repeating: "b", count: 64))
 
-    func list(includeSystemImages: Bool) async throws -> [ClientImage] { [] }
-    func delete(id: String) async throws -> ImageDeletionResult {
-        ImageDeletionResult(untagged: id, digest: "sha256:abc", deletedDigest: nil)
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[AppleContainerAppSupportUrlKey.self] = FileManager.default.temporaryDirectory
+            try app.register(collection: ImageCreateRoute(client: client))
+
+            try await app.testing().test(
+                .POST, "/v1.51/images/create?fromSrc=-&repo=foo&changes=HEALTHCHECK%20NONE",
+                body: ByteBuffer(repeating: 0xFF, count: 10_000_000)
+            ) { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains("HEALTHCHECK"))
+            }
+        }
+
+        #expect(await client.lastCall == nil, "importImage must not run when a change is invalid")
     }
-    func pull(image: String, tag: String?, platform: Platform, logger: Logger) async throws -> AsyncThrowingStream<PullProgress, Error> {
-        AsyncThrowingStream { $0.finish() }
-    }
-    func push(reference: String, platform: Platform?, logger: Logger) async throws -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { $0.finish() }
-    }
-    func prune(filters: [String: [String]], logger: Logger) async throws -> (results: [ImageDeletionResult], spaceReclaimed: Int64) {
-        ([], 0)
-    }
-    func load(tarballPath: URL, platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> [String] { [] }
-    func save(references: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL {
-        FileManager.default.temporaryDirectory
-    }
-    func importImage(
-        tarPath: URL, repo: String?, tag: String?, message: String?, changes: [String],
-        platform: Platform, appleContainerAppSupportUrl: URL, logger: Logger
-    ) async throws -> (reference: String?, digest: String) {
-        importImageWasCalled = true
-        return (repo, "sha256:" + String(repeating: "b", count: 64))
+
+    @Test("an import with a repo emits image tag then import, and marks the reference as not pulled")
+    func importWithRepoEmitsTagThenImport() async throws {
+        let digest = "sha256:" + String(repeating: "b", count: 64)
+        let client = RecordingImageClient(digest: digest)
+        let broadcaster = EventBroadcaster()
+        let stream = await broadcaster.stream()
+        let captureTask = Task<[DockerEvent], Never> {
+            var events: [DockerEvent] = []
+            for await event in stream {
+                events.append(event)
+                if events.count == 2 { break }
+            }
+            return events
+        }
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[AppleContainerAppSupportUrlKey.self] = FileManager.default.temporaryDirectory
+            app.storage[EventBroadcasterKey.self] = broadcaster
+            try app.register(collection: ImageCreateRoute(client: client))
+
+            try await app.testing().test(.POST, "/v1.51/images/create?fromSrc=-&repo=example/x&tag=1", body: ByteBuffer(string: "tar")) { res async in
+                #expect(res.status == .ok)
+            }
+        }
+
+        let timeout = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            captureTask.cancel()
+        }
+        let events = await captureTask.value
+        timeout.cancel()
+
+        #expect(events.map(\.Action) == ["tag", "import"])
+        #expect(events.first?.Actor.Attributes["name"] == "docker.io/example/x:1")
+        #expect(await broadcaster.emittedRecently(id: "docker.io/example/x:1", action: "pull", within: 60))
     }
 }
