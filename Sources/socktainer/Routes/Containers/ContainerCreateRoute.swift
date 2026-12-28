@@ -592,7 +592,7 @@ extension ContainerCreateRoute {
             var resolvedMounts: [Filesystem] = []
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
-            var copyUpCandidates: [(source: String, destination: String)] = []
+            var copyUpCandidates: [CopyUpCandidate] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -860,11 +860,7 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
-                    let candidates = copyUpCandidates
-                    let logger = req.logger
-                    await VolumeCopyUp.runOnCopyUpQueue {
-                        ContainerCreateRoute.populateEmptyVolumes(candidates, for: container, logger: logger)
-                    }
+                    await ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
                     // Docker Engine answers a duplicate name with 409 Conflict. Clients such as Testcontainers
@@ -1157,17 +1153,28 @@ extension ContainerCreateRoute {
         }
     }
 
+    typealias CopyUpCandidate = (source: String, destination: String)
+
     /// Docker's copy-up: an empty named volume mounted over a path the image
     /// populates takes that path's contents, ownership and permissions. Runs once
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
     static func populateEmptyVolumes(
-        _ candidates: [(source: String, destination: String)],
+        _ candidates: [CopyUpCandidate],
+        for container: ContainerSnapshot,
+        logger: Logger,
+        copyUp: @escaping @Sendable ([CopyUpCandidate], ContainerSnapshot, Logger) -> Void = copyUpBlocking
+    ) async {
+        guard !candidates.isEmpty else { return }
+        await VolumeCopyUp.runOnCopyUpQueue { copyUp(candidates, container, logger) }
+    }
+
+    static func copyUpBlocking(
+        _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
         logger: Logger
     ) {
-        guard !candidates.isEmpty else { return }
         let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
         guard
             let rootfs = VolumeCopyUp.imageFilesystem(

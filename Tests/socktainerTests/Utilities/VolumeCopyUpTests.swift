@@ -179,12 +179,29 @@ final class VolumeCopyUpTests {
     }
 
     @Test("copy-up work runs on its own dispatch queue, off the cooperative thread pool")
-    func runsOnCopyUpQueue() async {
-        let queueLabel = await VolumeCopyUp.runOnCopyUpQueue {
-            String(cString: __dispatch_queue_get_label(nil))
-        }
+    func populatesVolumesOnCopyUpQueue() async throws {
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
 
-        #expect(queueLabel == VolumeCopyUp.copyUpQueueLabel)
+        await confirmation("copy-up ran on its own queue") { ranOnCopyUpQueue in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, logger: logger,
+                copyUp: { _, _, _ in
+                    let queueLabel = String(cString: __dispatch_queue_get_label(nil))
+                    if queueLabel == VolumeCopyUp.copyUpQueueLabel { ranOnCopyUpQueue() }
+                })
+        }
+    }
+
+    @Test("a create without copy-up candidates never schedules copy-up work")
+    func skipsCopyUpWithoutCandidates() async throws {
+        let container = try makeContainerSnapshot(nativeId: "alpine", networks: [], labels: [:])
+
+        await confirmation("copy-up skipped", expectedCount: 0) { copyUpRan in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [], for: container, logger: logger,
+                copyUp: { _, _, _ in copyUpRan() })
+        }
     }
 
     @Test("an image with nothing at the mount path still yields a usable volume")
