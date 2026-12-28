@@ -193,6 +193,45 @@ final class VolumeCopyUpTests {
         }
     }
 
+    @Test("a create waits for its copy-up to finish")
+    func waitsForCopyUpToFinish() async throws {
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+
+        await confirmation("copy-up finished before the create went on") { copyUpFinished in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, logger: logger,
+                copyUp: { _, _, _ in
+                    Thread.sleep(forTimeInterval: 0.2)
+                    copyUpFinished()
+                })
+        }
+    }
+
+    @Test("copy-ups of concurrent creates run in parallel")
+    func runsConcurrentCopyUpsInParallel() async throws {
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+        let logger = logger
+        let firstStarted = DispatchSemaphore(value: 0)
+        let secondStarted = DispatchSemaphore(value: 0)
+
+        await confirmation("each copy-up saw the other one running", expectedCount: 2) { sawOtherRunning in
+            await withTaskGroup(of: Void.self) { creates in
+                for (started, otherStarted) in [(firstStarted, secondStarted), (secondStarted, firstStarted)] {
+                    creates.addTask {
+                        await ContainerCreateRoute.populateEmptyVolumes(
+                            [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                            for: container, logger: logger,
+                            copyUp: { _, _, _ in
+                                started.signal()
+                                if otherStarted.wait(timeout: .now() + 10) == .success { sawOtherRunning() }
+                            })
+                    }
+                }
+            }
+        }
+    }
+
     @Test("a create without copy-up candidates never schedules copy-up work")
     func skipsCopyUpWithoutCandidates() async throws {
         let container = try makeContainerSnapshot(nativeId: "alpine", networks: [], labels: [:])
