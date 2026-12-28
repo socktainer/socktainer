@@ -67,7 +67,8 @@ struct ContainerStartFailureAutoRemoveTests {
     @Test("a --rm container recorded only in the persisted create options is removed")
     func removesRecordedAutoRemoveContainer() async throws {
         let container = try snapshot("rm-recorded-start-fails")
-        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: container.id, autoRemove: true)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: container.id, autoRemove: true)
+        await PreStartInjectionStore.shared.confirm(claim)
 
         let (mock, broadcaster) = try await startFailing(container)
 

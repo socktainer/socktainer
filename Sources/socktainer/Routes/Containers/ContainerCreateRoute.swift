@@ -510,13 +510,22 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels["socktainer.dns.names"] = dnsNames.joined(separator: ",")
             }
+            // The same aliases keyed by network, so start registers each only where it was given (#579).
+            if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
+                containerLabels[NetworkScopedDNSNames.label] = networkNames
+            }
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
             // `docker run --network <name>` (HostConfig.NetworkMode) — both need
             // DNS forwarder configured as the container's nameserver so container names
             // resolve inside the VM via SocktainerDNSServer.
-            let endpointsKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            // Prefer the network that carries the Compose service name, so the sidecar sits on
+            // the project's own network rather than one shared with other projects (#579).
+            let endpointsKeys = NetworkScopedDNSNames.sidecarCandidates(
+                endpointsConfig: body.NetworkingConfig?.EndpointsConfig,
+                serviceName: body.Labels?["com.docker.compose.service"]
+            )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: body.HostConfig?.NetworkMode
@@ -550,6 +559,8 @@ extension ContainerCreateRoute {
             ),
                 let dnsManager = req.application.storage[NetworkDNSManagerKey.self]
             {
+                // Recorded so a later start ensures this same network's sidecar.
+                containerLabels[NetworkScopedDNSNames.sidecarNetworkLabel] = sidecarNetwork
                 do {
                     let dnsIP = try await dnsManager.ensureDNSContainer(networkId: sidecarNetwork)
                     let existing = containerConfiguration.dns
@@ -816,7 +827,7 @@ extension ContainerCreateRoute {
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
-                    try await PreStartInjectionStore.shared.rememberCreateOptions(
+                    let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
                         containerId: containerConfiguration.id, autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
@@ -829,10 +840,13 @@ extension ContainerCreateRoute {
                         }
                         try await containerClient.create(configuration: containerConfiguration, options: options, kernel: kernel)
                     } catch {
-                        try? await PreStartInjectionStore.shared.clear(containerId: containerConfiguration.id)
+                        // Withdrawn, not cleared: on a name already in use, the options and
+                        // staged files under that name are the existing container's.
+                        await PreStartInjectionStore.shared.withdraw(claim)
                         ExtraHostsFile.remove(labels: containerConfiguration.labels)
                         throw error
                     }
+                    await PreStartInjectionStore.shared.confirm(claim)
                     // A container reusing a deleted one's name gets its native id, so drop
                     // that run's exit code before /wait or inspect can report it.
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)

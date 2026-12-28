@@ -51,6 +51,11 @@ enum ContainerAliasCleanup {
         if let namesLabel = labels["socktainer.dns.names"] {
             names += namesLabel.split(separator: ",").map(String.init).filter { !$0.isEmpty }
         }
+        // Start registers the per-network aliases verbatim; the comma-joined label above
+        // can't carry an alias that itself contains a comma.
+        if let perNetwork = NetworkScopedDNSNames.decode(labels[NetworkScopedDNSNames.label]) {
+            names += perNetwork.keys.sorted().flatMap { perNetwork[$0] ?? [] }.filter { !$0.isEmpty }
+        }
         if let serviceName = labels["com.docker.compose.service"], !serviceName.isEmpty {
             names.append(serviceName)
             if let projectName = labels["com.docker.compose.project"], !projectName.isEmpty {

@@ -376,6 +376,98 @@ struct ContainerRestartPolicyPostStartTests {
         await ContainerRestartState.shared.reset(id: nativeId)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }
+
+    // MARK: - DNS when a restart is abandoned (#579)
+
+    /// Starts `nativeId` through the HTTP route with an always policy and DNS registered.
+    private func startWithDNS(_ mock: RestartMock, nativeId: String, dnsServer: SocktainerDNSServer) async throws {
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[SocktainerDNSServerKey.self] = dnsServer
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerStartRoute(client: mock))
+            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/start") { res async in
+                #expect(res.status == .noContent)
+            }
+        }
+    }
+
+    @Test("A restart whose start fails unregisters the container's DNS names")
+    func failedRestartUnregistersDNS() async throws {
+        let nativeId = "restart-fails-dns-ctr"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.90", network: "myapp_default", restartPolicyName: "always"))
+        let dnsServer = SocktainerDNSServer()
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: dnsServer)
+        #expect(dnsServer.listEntries()[nativeId] == "192.168.65.90")
+
+        await mock.setFailStarts(true)
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+
+        let cleaned = try await pollUntil(timeoutSeconds: 5) { dnsServer.listEntries()[nativeId] == nil }
+        #expect(cleaned, "a container left down by a failed restart must not keep resolving")
+        #expect(await mock.startCallCount() == 2, "the restart was attempted")
+
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("A restart cancelled during backoff unregisters the container's DNS names")
+    func restartCancelledDuringBackoffUnregistersDNS() async throws {
+        let nativeId = "restart-cancelled-dns-ctr"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.91", network: "myapp_default", restartPolicyName: "always"))
+        let dnsServer = SocktainerDNSServer()
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: dnsServer)
+        #expect(dnsServer.listEntries()[nativeId] == "192.168.65.91")
+
+        // Widen the backoff the observer will sleep for from the base 100ms to 1.6s (the
+        // crash-loop doubling), so the stop below lands inside it even on a loaded runner.
+        for _ in 0..<4 {
+            _ = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(id: nativeId, ranAtLeast10Seconds: false)
+        }
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        // The observer marks the restart pending just before its backoff sleep; a stop then
+        // cancels it when the sleep ends.
+        let pending = try await pollUntil(timeoutSeconds: 3) { await ContainerRestartState.shared.isPendingRestart(id: nativeId) }
+        try #require(pending)
+        await ContainerRestartState.shared.markExplicitlyStopped(id: nativeId)
+
+        let cleaned = try await pollUntil(timeoutSeconds: 5) { dnsServer.listEntries()[nativeId] == nil }
+        #expect(cleaned, "a container whose restart was cancelled must not keep resolving")
+        #expect(await mock.startCallCount() == 1, "the cancelled restart must not start the container")
+
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("An automatic restart with a new IP replaces network-connect aliases' old address")
+    func automaticRestartReplacesConnectedAliasAddress() async throws {
+        let nativeId = "restart-connected-alias-ctr"
+        let network = "myapp_default"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.92", network: network, restartPolicyName: "always"))
+        _ = ConnectedNetworkAliases.shared.set(nativeId: nativeId, network: network, aliases: ["connected-api"])
+        let dnsServer = SocktainerDNSServer()
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: dnsServer)
+        #expect(dnsServer.listEntries()["connected-api"] == "192.168.65.92")
+
+        await mock.setSnapshot(try makeSnapshot(nativeId: nativeId, ip: "192.168.65.93", network: network, restartPolicyName: "always"))
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        // The connected aliases are replayed after the container name, so wait for the alias itself.
+        let refreshed = try await pollUntil(timeoutSeconds: 5) { dnsServer.listEntries()["connected-api"] == "192.168.65.93" }
+        try #require(refreshed, "the connected alias must be re-registered with the new address")
+
+        // Removing the restarted run's address must leave nothing: the old address was replaced.
+        dnsServer.unregisterIfOwned(hostname: "connected-api", expectedIP: "192.168.65.93")
+        #expect(dnsServer.listEntries()["connected-api"] == nil, "the pre-restart address must not linger")
+
+        ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
 }
 
 private actor EventCollector {
@@ -394,9 +486,12 @@ private func makeSnapshot(nativeId: String, ip: String, network: String, restart
     )
 }
 
+private struct MockStartFailure: Error {}
+
 private actor RestartMock: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot
     private var startCalls = 0
+    private var failStarts = false
 
     init(snapshot: ContainerSnapshot) {
         self.snapshot = snapshot
@@ -408,11 +503,14 @@ private actor RestartMock: ClientContainerProtocol {
 
     func startCallCount() -> Int { startCalls }
 
+    func setFailStarts(_ fail: Bool) { failStarts = fail }
+
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
     func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {
         startCalls += 1
+        if failStarts { throw MockStartFailure() }
         // Mirrors ClientContainerService.startInternal, which clears any exit code recorded by
         // the previous run so the newly-armed observer awaits the *next* exit, not a stale one.
         await ContainerExitCodeStore.shared.remove(id: id)

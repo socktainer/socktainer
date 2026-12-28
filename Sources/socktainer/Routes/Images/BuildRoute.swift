@@ -308,6 +308,50 @@ extension BuildRoute {
         return "\(error)"
     }
 
+    /// The build's target platform: the `platform` query value, or the host's Linux platform when it is empty.
+    /// A value that does not parse is the client's error, so it is a 400, matching moby.
+    static func requestedPlatform(_ platform: String) throws -> Platform {
+        guard !platform.isEmpty else {
+            return try Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")
+        }
+        do {
+            return try platformOrThrow(expandingLoneComponent(platform))
+        } catch let abort as Abort {
+            throw abort
+        } catch {
+            throw Abort(.badRequest, reason: "invalid platform \"\(platform)\": \(errorMessage(for: error))")
+        }
+    }
+
+    /// moby parses the build platform with containerd's `platforms.Parse`, which accepts a lone OS or architecture and
+    /// fills in the other half from the daemon: `amd64` is `linux/amd64`, `linux` is Linux on the host architecture.
+    /// `Platform(from:)` needs both halves, so expand a lone component first; anything else is left for it to reject.
+    static func expandingLoneComponent(_ platform: String) -> String {
+        let value = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.contains("/"), !value.hasPrefix("{") else { return platform }
+        if loneOperatingSystems.contains(value) {
+            return "\(value)/\(Arch.hostArchitecture().rawValue)"
+        }
+        // containerd's `normalizeArch` makes `armel` arm/v6, where `Platform(from:)` would make it arm/v7.
+        if value == "armel" {
+            return "linux/arm/v6"
+        }
+        if loneArchitectures.contains(value) {
+            return "linux/\(value)"
+        }
+        return platform
+    }
+
+    /// The operating systems `Platform(from:)` accepts.
+    private static let loneOperatingSystems: Set<String> = ["linux", "windows", "darwin"]
+
+    /// containerd's known architectures (`isKnownArch`) and the aliases its `normalizeArch` maps onto them.
+    private static let loneArchitectures: Set<String> = [
+        "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "ppc64", "ppc64le", "loong64", "mips", "mipsle",
+        "mips64", "mips64le", "mips64p32", "mips64p32le", "ppc", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64",
+        "wasm", "i386", "x86_64", "x86-64", "aarch64", "armhf", "armel",
+    ]
+
     static func handler(client: ClientContainerProtocol, builderClient: ClientBuilderProtocol, systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> Response
     {
         { req in
@@ -332,7 +376,7 @@ extension BuildRoute {
             let noCache = query.nocache!
             let pull = query.pull.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
             let target = query.target!
-            let platform = query.platform!
+            let platform = try BuildRoute.requestedPlatform(query.platform!)
             let memory = query.memory ?? 2_048_000_000  // 2GB default
 
             do {
@@ -438,7 +482,7 @@ extension BuildRoute {
         noCache: Bool,
         pull: Bool,
         target: String,
-        platform: String,
+        platform: Platform,
         memory: Int,
         quiet: Bool,
         builderClient: ClientBuilderProtocol,
@@ -538,14 +582,6 @@ extension BuildRoute {
             return exp
         }
 
-        // Parse platforms
-        let platforms: Set<Platform> = {
-            guard platform.isEmpty else {
-                return [try! Platform(from: platform)]
-            }
-            return [try! Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")]
-        }()
-
         let config = buildConfig(
             buildID: buildID,
             buildArgs: buildArgs,
@@ -553,7 +589,7 @@ extension BuildRoute {
             dockerfile: dockerfileData,
             labels: labels,
             noCache: noCache,
-            platforms: [Platform](platforms),
+            platforms: [platform],
             tag: buildName,
             target: target,
             exports: exports,
@@ -605,7 +641,7 @@ extension BuildRoute {
         // The image ID is the built platform's config digest, the same `Id` image inspect reports.
         let builtImage = loadedImages.first { $0.reference == imageName } ?? loadedImages.first
         var imageID: String?
-        if let builtImage, let platform = platforms.first {
+        if let builtImage {
             imageID = try? await builtImage.manifest(for: platform).config.digest
         }
         if imageID == nil {

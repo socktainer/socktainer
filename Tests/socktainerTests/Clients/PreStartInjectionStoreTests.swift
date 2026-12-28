@@ -95,7 +95,7 @@ struct PreStartInjectionStoreTests {
         let store = PreStartInjectionStore()
         await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
         try await store.stage(containerId: "tmp_web-1", guestPath: "/etc/k", source: source, mode: 0o600)
-        try await store.rememberCreateOptions(containerId: "tmp_web-1", autoRemove: true)
+        await store.confirm(try await store.claimCreateOptions(containerId: "tmp_web-1", autoRemove: true))
 
         try await store.move(from: "tmp_web-1", to: "web-1")
 
@@ -106,5 +106,124 @@ struct PreStartInjectionStoreTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: staged[0].hostPath)) == Data("key".utf8))
         #expect(await store.createOptions(containerId: "web-1").autoRemove)
         #expect(await !store.createOptions(containerId: "tmp_web-1").autoRemove)
+    }
+
+    @Test("a create that fails on a taken name leaves the existing container's options and files")
+    func failedCreateKeepsExistingOptions() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        await store.confirm(try await store.claimCreateOptions(containerId: "foo", autoRemove: true))
+        try await store.stage(containerId: "foo", guestPath: "/etc/k", source: source, mode: 0o600)
+
+        let duplicate = try await store.claimCreateOptions(containerId: "foo", autoRemove: false)
+        #expect(await store.createOptions(containerId: "foo").autoRemove)
+        await store.withdraw(duplicate)
+
+        #expect(await store.createOptions(containerId: "foo").autoRemove)
+        #expect(try await store.pending(containerId: "foo").count == 1)
+        let reloaded = PreStartInjectionStore()
+        await reloaded.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        #expect(await reloaded.createOptions(containerId: "foo").autoRemove)
+    }
+
+    @Test(
+        "of two creates racing for one name, the one that made the container keeps its options",
+        arguments: [true, false])
+    func racingCreatesKeepTheWinner(firstWins: Bool) async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+
+        let first = try await store.claimCreateOptions(containerId: "foo", autoRemove: true)
+        let second = try await store.claimCreateOptions(containerId: "foo", autoRemove: false)
+        if firstWins {
+            await store.confirm(first)
+            await store.withdraw(second)
+        } else {
+            await store.confirm(second)
+            await store.withdraw(first)
+        }
+
+        #expect(await store.createOptions(containerId: "foo").autoRemove == firstWins)
+        let reloaded = PreStartInjectionStore()
+        await reloaded.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        #expect(await reloaded.createOptions(containerId: "foo").autoRemove == firstWins)
+    }
+
+    @Test("a create in flight is on disk, so the container it makes keeps its options across a restart")
+    func claimIsPersistedBeforeConfirmation() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+
+        _ = try await store.claimCreateOptions(containerId: "foo", autoRemove: true)
+
+        let reloaded = PreStartInjectionStore()
+        await reloaded.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        #expect(await reloaded.createOptions(containerId: "foo").autoRemove)
+    }
+
+    @Test("a move that fails leaves staged files and create options under the old name")
+    func failedMoveLeavesEverythingInPlace() async throws {
+        let storage = temporaryStorage()
+        let stagingRoot = storage.appendingPathComponent("socktainer-prestart")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagingRoot.path)
+            try? FileManager.default.removeItem(at: storage)
+        }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "tmp_web-1", guestPath: "/etc/k", source: source, mode: 0o600)
+        await store.confirm(try await store.claimCreateOptions(containerId: "tmp_web-1", autoRemove: true))
+        // No entry can be renamed inside a directory that cannot be written.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: stagingRoot.path)
+
+        await #expect(throws: (any Error).self) {
+            try await store.move(from: "tmp_web-1", to: "web-1")
+        }
+
+        #expect(await store.createOptions(containerId: "tmp_web-1").autoRemove)
+        #expect(await !store.createOptions(containerId: "web-1").autoRemove)
+        #expect(try await store.pending(containerId: "tmp_web-1").count == 1)
+        #expect(try await store.pending(containerId: "web-1").isEmpty)
+        let reloaded = PreStartInjectionStore()
+        await reloaded.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        #expect(await reloaded.createOptions(containerId: "tmp_web-1").autoRemove)
+        #expect(await !reloaded.createOptions(containerId: "web-1").autoRemove)
+    }
+
+    @Test("moving back undoes a move, even over a record left by a container gone since")
+    func movingBackUndoesAMove() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "tmp_web-1", guestPath: "/etc/k", source: source, mode: 0o600)
+        await store.confirm(try await store.claimCreateOptions(containerId: "web-1", autoRemove: true))
+
+        try await store.move(from: "tmp_web-1", to: "web-1")
+        #expect(await !store.createOptions(containerId: "web-1").autoRemove)
+        try await store.move(from: "web-1", to: "tmp_web-1")
+
+        #expect(await !store.createOptions(containerId: "tmp_web-1").autoRemove)
+        #expect(await !store.createOptions(containerId: "web-1").autoRemove)
+        #expect(try await store.pending(containerId: "web-1").isEmpty)
+        let staged = try await store.pending(containerId: "tmp_web-1")
+        #expect(staged.count == 1)
+        #expect(staged[0].hostPath.contains("/tmp_web-1/"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: staged[0].hostPath)) == Data("key".utf8))
     }
 }
