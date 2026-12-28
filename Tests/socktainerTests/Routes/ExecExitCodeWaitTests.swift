@@ -6,7 +6,7 @@ import Testing
 @Suite("ExecManager.waitForExitCode")
 struct ExecExitCodeWaitTests {
 
-    private func makeStartedExec() async -> String {
+    private func makeStartedExec(containerHexId: String? = nil) async -> String {
         let execId = await ExecManager.shared.create(
             config: ExecManager.ExecConfig(
                 containerId: "devcontainer-lifecycle",
@@ -18,7 +18,8 @@ struct ExecExitCodeWaitTests {
                 detach: false,
                 env: [],
                 user: nil,
-                workingDir: nil
+                workingDir: nil,
+                containerHexId: containerHexId
             )
         )
         _ = await ExecManager.shared.markStarted(id: execId)
@@ -51,6 +52,34 @@ struct ExecExitCodeWaitTests {
 
         #expect(code == 42)
         await ExecManager.shared.remove(id: execId)
+    }
+
+    enum PurgeTiming: CaseIterable { case beforeWait, afterExit, duringWait }
+
+    @Test("a purged exec returns nil without waiting for the deadline", arguments: PurgeTiming.allCases)
+    func purgedExec(timing: PurgeTiming) async {
+        let instance = UUID().uuidString
+        let execId = await makeStartedExec(containerHexId: instance)
+        if timing == .duringWait {
+            Task {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                await ExecManager.shared.removeAll(forContainerHexId: instance)
+            }
+        } else {
+            if timing == .afterExit {
+                await ExecManager.shared.setExitCode(id: execId, code: 42)
+            }
+            await ExecManager.shared.removeAll(forContainerHexId: instance)
+        }
+
+        // Both a purge and a timeout return nil. Compare against the full deadline, not a scheduling budget.
+        let timeout: UInt64 = 5_000_000_000
+        let start = DispatchTime.now().uptimeNanoseconds
+        let code = await ExecManager.shared.waitForExitCode(id: execId, timeoutNanoseconds: timeout)
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        #expect(code == nil)
+        #expect(elapsed < timeout)
+        #expect(await ExecManager.shared.get(id: execId) == nil)
     }
 
     @Test("gives up after the timeout when no exit code is ever recorded")

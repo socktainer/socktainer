@@ -10,6 +10,7 @@ actor ExecManager {
     static let shared = ExecManager()
 
     struct ExecConfig {
+        /// The container's native ID, resolved at create time whatever reference the client used.
         let containerId: String
         let cmd: [String]
         let attachStdin: Bool
@@ -20,6 +21,9 @@ actor ExecManager {
         let env: [String]
         let user: String?
         let workingDir: String?
+        /// The Docker ID of the container instance, which changes when a new container reuses the name, so a removed
+        /// container's cleanup can't reach its replacement's execs.
+        var containerHexId: String? = nil
     }
 
     private var storage: [String: ExecConfig] = [:]
@@ -42,6 +46,18 @@ actor ExecManager {
         startedIds.remove(id)
     }
 
+    // The execs recorded for one container instance.
+    func ids(forContainerHexId hexId: String) -> [String] {
+        storage.compactMap { $0.value.containerHexId == hexId ? $0.key : nil }
+    }
+
+    // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
+    func removeAll(forContainerHexId hexId: String) {
+        for id in ids(forContainerHexId: hexId) {
+            remove(id: id)
+        }
+    }
+
     // Marks an exec as started. Returns false if it doesn't exist or was already
     // started — Docker rejects starting an exec instance more than once.
     func markStarted(id: String) -> Bool {
@@ -58,7 +74,9 @@ actor ExecManager {
 
     // The Docker client calls `GET /exec/{id}/json` after the start stream
     // closes to read the exit code, so the exec entry must outlive the stream.
+    // A purged exec's observer can still report its exit; dropping that write keeps it from re-creating state.
     func setExitCode(id: String, code: Int32) {
+        guard storage[id] != nil else { return }
         exitCodes[id] = code
     }
 
@@ -67,12 +85,11 @@ actor ExecManager {
     }
 
     // The Docker client reads the exit code with a single GET /exec/{id}/json
-    // right after the start stream closes, so the stream must not close before
-    // the exit code is recorded. Exit-code recording is bounded by the wait
-    // tasks' XPC-stall fallback, so this poll always resolves.
+    // right after the start stream closes. Wait for a code or the deadline while
+    // the exec exists. After a purge, setExitCode ignores all late writes.
     func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000, pollNanoseconds: UInt64 = 25_000_000) async -> Int32? {
         let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
-        while exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
+        while storage[id] != nil && exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
             try? await Task.sleep(nanoseconds: pollNanoseconds)
         }
         return exitCodes[id]
@@ -162,7 +179,7 @@ struct ExecRoute: RouteCollection {
                 OpenStderr: config.attachStderr,
                 OpenStdout: config.attachStdout,
                 CanRemove: true,
-                ContainerID: config.containerId,
+                ContainerID: config.containerHexId ?? config.containerId,
                 DetachKeys: "",
                 Pid: nil
             )
@@ -210,11 +227,7 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "No such container: \(containerId)")
             }
 
-            do {
-                try client.enforceContainerRunning(container: container)
-            } catch {
-                throw Abort(.conflict, reason: "Container is not running")
-            }
+            try ExecRoute.requireRunning(container, client: client)
 
             // there is an error if we provides attachStderr with terminal true
             var attachStderr = body.AttachStderr ?? true
@@ -222,8 +235,9 @@ struct ExecRoute: RouteCollection {
                 attachStderr = false
             }
 
+            let containerHexId = DockerContainerID.hexId(for: container)
             let config = ExecManager.ExecConfig(
-                containerId: containerId,
+                containerId: container.id,
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,
@@ -232,16 +246,30 @@ struct ExecRoute: RouteCollection {
                 detach: false,
                 env: body.Env ?? [],
                 user: body.User,
-                workingDir: body.WorkingDir
+                workingDir: body.WorkingDir,
+                containerHexId: containerHexId
             )
 
             let id = await ExecManager.shared.create(config: config)
+            // Removal may have already purged this instance between lookup and registration. Recheck the stored
+            // name before announcing the exec. An exited `--rm` container can still be visible as stopped.
+            do {
+                guard let current = try await client.getContainer(id: container.id),
+                    DockerContainerID.hexId(for: current) == containerHexId
+                else {
+                    throw Abort(.notFound, reason: "No such container: \(containerId)")
+                }
+                try ExecRoute.requireRunning(current, client: client)
+            } catch {
+                await ExecManager.shared.remove(id: id)
+                throw error
+            }
             if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
                 var attrs = LabelNormalization.restore(container.configuration.labels)
                 attrs["execID"] = id
                 // Docker formats the action as "exec_create: <command>" (action + ": " + cmd).
                 let event = DockerEvent.simpleEvent(
-                    id: DockerContainerID.hexId(for: container),
+                    id: containerHexId,
                     type: "container",
                     status: "exec_create: \(config.cmd.joined(separator: " "))",
                     image: container.configuration.image.reference,
@@ -251,6 +279,15 @@ struct ExecRoute: RouteCollection {
                 await broadcaster.broadcast(event)
             }
             return Response(status: .created, body: .init(data: try JSONEncoder().encode(CreateExecResponse(Id: id))))
+        }
+    }
+
+    /// Docker's 409 for creating an exec on a container that is not running.
+    private static func requireRunning(_ container: ContainerSnapshot, client: ClientContainerProtocol) throws {
+        do {
+            try client.enforceContainerRunning(container: container)
+        } catch {
+            throw Abort(.conflict, reason: "Container is not running")
         }
     }
 
@@ -284,6 +321,13 @@ struct ExecRoute: RouteCollection {
                 // Docker phrasing ("No such container: <id>") is load-bearing — see the
                 // matching comment in ContainerInspectRoute.
                 throw Abort(.notFound, reason: "No such container: \(config.containerId)")
+            }
+
+            // A replacement container can reuse the stored name; reject it before enforcing running or marking started.
+            if let expectedHexId = config.containerHexId,
+                DockerContainerID.hexId(for: container) != expectedHexId
+            {
+                throw Abort(.notFound, reason: "No such container: \(expectedHexId)")
             }
 
             try client.enforceContainerRunning(container: container)
