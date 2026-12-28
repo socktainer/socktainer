@@ -278,10 +278,15 @@ The DNS server (`socktainer-dns` mode) is first tried on port 2054, or the one
 `--dns-port` / `SOCKTAINER_DNS_PORT` names (the flag winning), and moves up to the next
 free port when that one is taken.
 
+Only the default instance supports restart policies: one with a state directory of its own
+refuses to create containers with `--restart` (or `restart:` in a Compose file), and restarts
+none.
+
 Both instances still drive the same Apple Container service, so each one lists every
-container and image, whichever instance created it. Keep to one instance per container:
-only the instance a container was created through knows its restart policy and exec
-instances. In `socktainer-dns` mode, each named network's DNS forwarder container is named
+container and image, whichever instance created it. Keep to one instance per container: only
+the instance a container was created through knows its exec instances, and the default
+instance takes a stop of its containers made through the other one for a crash, so it may
+restart them. In `socktainer-dns` mode, each named network's DNS forwarder container is named
 after the network, so two instances should not both attach containers to the same named
 network.
 

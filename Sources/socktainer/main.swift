@@ -42,7 +42,7 @@ do {
     FileHandle.standardError.write(Data("error: \(error)\n".utf8))
     exit(64)  // EX_USAGE
 }
-if stateDirectory != StateDirectory.appleContainerAppSupport {
+if !StateDirectory.isDefault(stateDirectory) {
     do {
         try StateDirectory.prepare(stateDirectory)
     } catch {

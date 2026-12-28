@@ -142,7 +142,8 @@ extension ContainerStartRoute {
                 labels: labels,
                 ip: containerIP,
                 refreshCache: false,
-                restartPolicy: RestartPolicyManager.decode(from: started.configuration.labels),
+                // The container may be the default instance's, whose policy is not this one's to enforce.
+                restartPolicy: req.application.enforcesRestartPolicies ? RestartPolicyManager.decode(from: started.configuration.labels) : nil,
                 generation: generation,
                 runEpoch: runEpoch,
                 broadcaster: broadcaster,

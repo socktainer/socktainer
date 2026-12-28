@@ -14,6 +14,11 @@ enum StateDirectory {
         URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
     }
 
+    /// Compares paths: the URLs of a same directory differ by a trailing slash.
+    static func isDefault(_ directory: URL) -> Bool {
+        directory.standardizedFileURL.path == appleContainerAppSupport.standardizedFileURL.path
+    }
+
     /// `--state-dir` > `SOCKTAINER_STATE_DIR` env > Apple Container's application support
     /// directory. Throws on a relative path in either source.
     static func resolve(
@@ -66,5 +71,14 @@ extension Application {
     /// Container's application support directory unless `--state-dir` moved it.
     var stateDirectory: URL {
         storage[StateDirectoryKey.self] ?? StateDirectory.appleContainerAppSupport
+    }
+
+    /// Whether this instance enforces restart policies: only the default one does. Every
+    /// instance sees every container and its policy, but only the one a container is stopped
+    /// through knows the stop was wanted, so a second one enforcing policies too would restart
+    /// containers the user stopped. An instance with a state directory of its own refuses
+    /// restart policies instead (see `RestartPolicyManager.validatePolicy`).
+    var enforcesRestartPolicies: Bool {
+        StateDirectory.isDefault(stateDirectory)
     }
 }

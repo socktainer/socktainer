@@ -163,7 +163,9 @@ extension ContainerCreateRoute {
                 req.logger.info("[docker-sock] relaying \(dockerSockRelay.guestPath) → socktainer's own API")
             }
 
-            if let restartPolicyError = RestartPolicyManager.validate(hostConfig: body.HostConfig) {
+            if let restartPolicyError = RestartPolicyManager.validate(
+                hostConfig: body.HostConfig, supported: req.application.enforcesRestartPolicies)
+            {
                 throw Abort(.badRequest, reason: restartPolicyError)
             }
 

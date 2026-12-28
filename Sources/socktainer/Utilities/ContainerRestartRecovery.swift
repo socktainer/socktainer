@@ -52,6 +52,7 @@ enum ContainerRestartRecovery {
         broadcaster: EventBroadcaster,
         dnsServer: SocktainerDNSServer? = nil,
         healthManager: HealthCheckManager? = nil,
+        enforcePolicies: Bool = true,
         logger: Logger,
         waitForExit: @escaping ExitWaiter = { try await ContainerInitExitWaiter.wait(nativeId: $0) }
     ) async -> Report {
@@ -82,7 +83,10 @@ enum ContainerRestartRecovery {
                     continue
                 }
                 let record = await store.lifecycle(id: hexId)
-                let policy = await store.get(id: hexId) ?? RestartPolicyManager.decode(from: container.configuration.labels)
+                // Without policies, only the containers started through this instance are
+                // looked after, and none is restarted (`Application.enforcesRestartPolicies`).
+                let policy =
+                    enforcePolicies ? await store.get(id: hexId) ?? RestartPolicyManager.decode(from: container.configuration.labels) : nil
                 guard record != nil || policy != nil else {
                     report.skipped.append(Skipped(id: hexId, reason: .unmanaged))
                     continue

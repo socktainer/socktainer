@@ -81,6 +81,21 @@ struct RestartPolicyManagerShouldRestartTests {
     }
 }
 
+@Suite("RestartPolicyManager unsupported policies")
+struct RestartPolicyManagerUnsupportedTests {
+    @Test("Every policy that restarts is refused where policies are not enforced", arguments: ["always", "unless-stopped", "on-failure"])
+    func refused(name: String) {
+        let policy = RestartPolicy(Name: name, MaximumRetryCount: nil)
+        #expect(RestartPolicyManager.validatePolicy(policy) == nil)
+        #expect(RestartPolicyManager.validatePolicy(policy, supported: false)?.contains("'\(name)' is not supported") == true)
+    }
+
+    @Test("No policy is still accepted, as the docker CLI always sends one", arguments: ["no", ""])
+    func noneAccepted(name: String) {
+        #expect(RestartPolicyManager.validatePolicy(RestartPolicy(Name: name, MaximumRetryCount: 0), supported: false) == nil)
+    }
+}
+
 @Suite("RestartPolicyManager.nextBackoffMillis")
 struct RestartPolicyManagerBackoffTests {
 

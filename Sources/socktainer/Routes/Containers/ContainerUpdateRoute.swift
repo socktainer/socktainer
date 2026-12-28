@@ -53,7 +53,7 @@ struct ContainerUpdateRoute: RouteCollection {
                 throw Abort(.badRequest, reason: "Nothing to update: no updatable fields in request")
             }
 
-            if let error = RestartPolicyManager.validatePolicy(policy) {
+            if let error = RestartPolicyManager.validatePolicy(policy, supported: req.application.enforcesRestartPolicies) {
                 throw Abort(.badRequest, reason: error)
             }
 

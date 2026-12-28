@@ -425,6 +425,7 @@ private func restoreContainerLifecycles(_ app: Application, client: any ClientCo
         broadcaster: broadcaster,
         dnsServer: app.storage[SocktainerDNSServerKey.self],
         healthManager: app.storage[HealthCheckManagerKey.self],
+        enforcePolicies: app.enforcesRestartPolicies,
         logger: app.logger
     )
     app.lifecycle.use(RestartRecoveryShutdown(waiters: report.waitTasks))

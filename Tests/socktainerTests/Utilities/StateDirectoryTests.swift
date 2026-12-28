@@ -40,6 +40,14 @@ struct StateDirectoryTests {
         }
     }
 
+    @Test("The default directory is recognized however it is spelled")
+    func recognizesDefault() throws {
+        let path = StateDirectory.appleContainerAppSupport.path
+        #expect(StateDirectory.isDefault(try StateDirectory.resolve(flag: nil, environment: [:])))
+        #expect(StateDirectory.isDefault(try StateDirectory.resolve(flag: path + "/", environment: [:])))
+        #expect(!StateDirectory.isDefault(try StateDirectory.resolve(flag: "/tmp/skt-state", environment: [:])))
+    }
+
     @Test("A missing state directory is created owner-only; an existing one is left as it is")
     func prepareCreatesOwnerOnly() throws {
         let directory = URL(fileURLWithPath: "/tmp/skt-state-\(UUID().uuidString.prefix(8))/nested")
