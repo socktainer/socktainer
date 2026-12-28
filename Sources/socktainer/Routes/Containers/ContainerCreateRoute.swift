@@ -9,6 +9,8 @@ import Foundation
 import Logging
 import Vapor
 
+import struct ContainerizationOCI.Image
+
 struct ContainerCreateRoute: RouteCollection {
     /// Docker Engine's message for a duplicate container name. Testcontainers only switches to reuse
     /// when the error matches `[Tt]he container name .* is already in use by .*`.
@@ -123,6 +125,13 @@ extension ContainerCreateRoute {
                 throw Abort(.badRequest, reason: "invalid capability: \(error)")
             }
 
+            let requestedRlimits: [ProcessConfiguration.Rlimit]
+            do {
+                requestedRlimits = try ContainerCreateRoute.requestedRlimits(hostConfig: body.HostConfig)
+            } catch {
+                throw Abort(.badRequest, reason: "invalid ulimit: \(error)")
+            }
+
             if let cpuValidationError = ContainerCreateRoute.validateCpuLimits(hostConfig: body.HostConfig) {
                 throw Abort(.badRequest, reason: cpuValidationError)
             }
@@ -166,43 +175,37 @@ extension ContainerCreateRoute {
             // Validate the requested platform only if provided
             var requestedPlatform = try Platform(from: containerPlatform)
 
-            // Check if image exists locally; resolve an image ID to its reference
-            let imageReference: String
+            let localImage: ClientImage
             do {
-                imageReference = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig).reference
+                localImage = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig)
             } catch {
                 throw ContainerCreateRoute.imageExistenceError(error, image: body.Image)
             }
 
-            // Fetch the image; on arm64 hosts fall back to amd64 (Rosetta) when no arm64
-            // variant is available. Cases handled (see RosettaFallback.shouldRetryAsAmd64):
-            //   1. Image not cached: the pull fails with "does not support required platforms"
-            //   2. Image cached as amd64: fetch's config(for: arm64) fails with "platform linux/arm64"
-            //   3. Fetch returns the cached image anyway: config(for: arm64) is checked below
-            // containerConfiguration.rosetta is set below when requestedPlatform becomes amd64.
-            var img: ClientImage
-            do {
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: requestedPlatform,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                if requestedPlatform.architecture == "arm64",
-                    (try? await img.config(for: requestedPlatform)) == nil
-                {
-                    throw ContainerizationError(.unsupported, message: "platform \(requestedPlatform.description)")
+            // ClientImage.fetch looks the tag up again by annotation, which can select a backup
+            // after a retag. Use the resolved image directly, pulling only for missing content.
+            func loadImage(for platform: Platform) async throws -> (ClientImage, ContainerizationOCI.Image) {
+                do {
+                    return (localImage, try await localImage.config(for: platform))
+                } catch let error as ContainerizationError where error.isCode(.notFound) {
+                    let pulled = try await ClientImage.pull(
+                        reference: localImage.reference,
+                        platform: platform,
+                        scheme: RegistryScheme.scheme(forReference: localImage.reference, internalDnsDomain: systemConfig.dns.domain),
+                        containerSystemConfig: systemConfig
+                    )
+                    return (pulled, try await pulled.config(for: platform))
                 }
-            } catch let fetchError where RosettaFallback.shouldRetryAsAmd64(fetchError, requested: requestedPlatform) {
-                let amd64 = RosettaFallback.amd64(like: requestedPlatform)
+            }
+
+            let img: ClientImage
+            let config: ContainerizationOCI.Image
+            do {
+                (img, config) = try await loadImage(for: requestedPlatform)
+            } catch let error where RosettaFallback.shouldRetryAsAmd64(error, requested: requestedPlatform) {
                 req.logger.info("\(body.Image) has no arm64 variant — falling back to amd64 (Rosetta)")
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: amd64,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                requestedPlatform = amd64
+                requestedPlatform = RosettaFallback.amd64(like: requestedPlatform)
+                (img, config) = try await loadImage(for: requestedPlatform)
             }
 
             // Unpack a fetched image before use
@@ -221,7 +224,7 @@ extension ContainerCreateRoute {
             _ = try await initImage.getCreateSnapshot(
                 platform: .current)
 
-            let imageConfig = try await img.config(for: requestedPlatform).config
+            let imageConfig = config.config
             let rawImageConfig = try await ImageVolumeConfiguration.read(image: img, platform: requestedPlatform)
             let imageVolumes = rawImageConfig?.Volumes
 
@@ -295,12 +298,13 @@ extension ContainerCreateRoute {
             }
 
             // Handle Entrypoint and Cmd from request, following Docker semantics
-            let commandLine = ContainerCreateRoute.resolveCommandLine(
+            let (entrypoint, command) = ContainerCreateRoute.resolveEntrypointAndCmd(
                 requestEntrypoint: body.Entrypoint,
                 requestCmd: body.Cmd,
                 imageEntrypoint: imageConfig?.entrypoint,
                 imageCmd: imageConfig?.cmd
             )
+            let commandLine = entrypoint + command
 
             // Use working directory from request if provided and not empty, otherwise from image config
             let finalWorkingDirectory = (body.WorkingDir?.isEmpty == false) ? body.WorkingDir! : workingDirectory
@@ -330,6 +334,7 @@ extension ContainerCreateRoute {
                 terminal: body.Tty ?? false,
                 user: finalUser,
                 supplementalGroups: groupAdd.gids,
+                rlimits: requestedRlimits,
             )
 
             var containerConfiguration = ContainerConfiguration(id: id, image: img.description, process: processConfig)
@@ -474,6 +479,9 @@ extension ContainerCreateRoute {
             guard !LabelNormalization.containsReservedKey(originalLabels) else {
                 throw Abort(.badRequest, reason: "Label key '\(LabelNormalization.mappingKey)' is reserved for internal use")
             }
+            if let key = CommitImageConfig.CreateRecord.reservedKey(in: originalLabels) {
+                throw Abort(.badRequest, reason: "Label key '\(key)' is reserved for internal use")
+            }
             var containerLabels = LabelNormalization.sanitize(originalLabels)
             if let mapping = LabelNormalization.buildMapping(originalLabels) {
                 containerLabels[LabelNormalization.mappingKey] = mapping
@@ -494,6 +502,20 @@ extension ContainerCreateRoute {
                     req.logger.warning("Failed to encode healthcheck config: \(error) — healthcheck will not be persisted")
                 }
             }
+
+            // Apple Container keeps one command line and no image metadata; record what
+            // `docker commit` needs to rebuild the image config.
+            let createRecord = CommitImageConfig.CreateRecord(
+                Entrypoint: entrypoint,
+                Cmd: command,
+                ExposedPorts: Set((rawImageConfig?.ExposedPorts ?? [:]).keys).union((body.ExposedPorts ?? [:]).keys).sorted(),
+                Volumes: Set((imageVolumes ?? [:]).keys).union((body.Volumes ?? [:]).keys).sorted(),
+                ImageLabels: imageConfig?.labels ?? [:],
+                ImageStopSignal: imageConfig?.stopSignal,
+                // moby commits the env as requested, not as rewritten.
+                Env: finalEnv == mergedEnv ? nil : mergedEnv
+            )
+            containerLabels.merge(createRecord.labels()) { _, record in record }
 
             // Apple Container has no native restart-policy concept; persist the requested
             // policy the same way as Healthcheck so the start route's die observer can honor it.
@@ -1050,6 +1072,18 @@ extension ContainerCreateRoute {
         imageEntrypoint: [String]?,
         imageCmd: [String]?
     ) -> [String] {
+        let (entrypoint, cmd) = resolveEntrypointAndCmd(
+            requestEntrypoint: requestEntrypoint, requestCmd: requestCmd, imageEntrypoint: imageEntrypoint, imageCmd: imageCmd)
+        return entrypoint + cmd
+    }
+
+    /// `resolveCommandLine` before joining: the effective Entrypoint and Cmd.
+    static func resolveEntrypointAndCmd(
+        requestEntrypoint: [String]?,
+        requestCmd: [String]?,
+        imageEntrypoint: [String]?,
+        imageCmd: [String]?
+    ) -> (entrypoint: [String], cmd: [String]) {
         var entrypoint = requestEntrypoint ?? imageEntrypoint ?? []
         var cmd = requestCmd ?? []
         if (requestEntrypoint ?? []).isEmpty && cmd.isEmpty {
@@ -1058,7 +1092,7 @@ extension ContainerCreateRoute {
         if entrypoint == [""] {
             entrypoint = []
         }
-        return entrypoint + cmd
+        return (entrypoint, cmd)
     }
 
     /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
@@ -1210,6 +1244,14 @@ extension ContainerCreateRoute {
             capAdd.append("ALL")
         }
         return capAdd
+    }
+
+    /// Maps Docker's `HostConfig.Ulimits` onto Apple Container rlimits through Apple's own `--ulimit` parser, so
+    /// names, duplicates and soft/hard ordering are validated exactly as `container run --ulimit` validates them.
+    /// Docker sends -1 for "unlimited", which that parser accepts. Execs start from the container's init process
+    /// configuration, so they inherit these limits as they do under Docker.
+    static func requestedRlimits(hostConfig: HostConfig?) throws -> [ProcessConfiguration.Rlimit] {
+        try Parser.rlimits((hostConfig?.Ulimits ?? []).map { "\($0.Name)=\($0.Soft):\($0.Hard)" })
     }
 
     /// Mirrors moby's daemon_unix.go cpu subsystem checks (v28.5.2): NanoCpus and the CFS

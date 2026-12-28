@@ -9,15 +9,14 @@ import VaporTesting
 @testable import socktainer
 
 /// An exec of the container `makeSnapshot(id: containerId)` builds, unless
-/// `dockerContainerId` names another instance of it.
+/// `containerHexId` names another instance of it.
 private func execConfig(
     containerId: String,
-    dockerContainerId: String? = nil,
+    containerHexId: String? = nil,
     cmd: [String] = ["sleep", "infinity"]
 ) -> ExecManager.ExecConfig {
     ExecManager.ExecConfig(
         containerId: containerId,
-        dockerContainerId: dockerContainerId ?? DockerContainerID.hexId(for: makeSnapshot(id: containerId)),
         cmd: cmd,
         attachStdin: false,
         attachStdout: true,
@@ -26,7 +25,8 @@ private func execConfig(
         detach: false,
         env: [],
         user: nil,
-        workingDir: nil
+        workingDir: nil,
+        containerHexId: containerHexId ?? dockerId(containerId)
     )
 }
 
@@ -161,14 +161,14 @@ struct ExecIDsTests {
         let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept"))
 
         await #expect(throws: DeleteFailed.self) {
-            try await ClientContainerService.deleteNative(nativeId: id) { throw DeleteFailed() }
+            try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) { throw DeleteFailed() }
         }
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)) == [execId])
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)) == [execId])
 
-        try await ClientContainerService.deleteNative(nativeId: id) {}
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
+        try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) {}
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
         #expect(await ExecManager.shared.get(id: execId) == nil)
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId("execids-kept")) == [other])
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId("execids-kept")) == [other])
 
         await ExecManager.shared.remove(id: other)
     }
@@ -185,10 +185,10 @@ struct ExecIDsTests {
         }
         let other = await ExecManager.shared.create(config: execConfig(containerId: "execids-kept-many"))
 
-        try await ClientContainerService.deleteNative(nativeId: id) {}
+        try await ClientContainerService.removeInstance(hexId: dockerId(id), nativeId: id, store: RestartPolicyOverrideStore()) {}
         for execId in execIds { #expect(await ExecManager.shared.get(id: execId) == nil) }
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId("execids-kept-many")) == [other])
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId("execids-kept-many")) == [other])
 
         await ExecManager.shared.remove(id: other)
     }
@@ -202,10 +202,10 @@ struct ExecIDsTests {
         // The provisional -1 is what GET /exec/{id}/json reads meanwhile.
         await ExecManager.shared.setStalled(id: execId)
         #expect(await ExecManager.shared.exitCode(id: execId) == -1)
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)) == [execId])
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)) == [execId])
 
         await ExecManager.shared.setExitCode(id: execId, code: 0)
-        #expect(await ExecManager.shared.ids(dockerContainerId: dockerId(id)).isEmpty)
+        #expect(await ExecManager.shared.unexitedIds(forContainerHexId: dockerId(id)).isEmpty)
 
         await ExecManager.shared.remove(id: execId)
     }
@@ -214,7 +214,7 @@ struct ExecIDsTests {
     func execOfReplacedContainer() async throws {
         let id = "execids-replaced"
         let execId = await ExecManager.shared.create(
-            config: execConfig(containerId: id, dockerContainerId: String(repeating: "0", count: 64)))
+            config: execConfig(containerId: id, containerHexId: String(repeating: "0", count: 64)))
 
         try await withRoutes(container: makeSnapshot(id: id)) { app in
             #expect(try await inspectExecIDs(app, id) == nil)

@@ -138,6 +138,7 @@ struct ContainerImageImportTests {
             platform: Platform(arch: "arm64", os: "linux"),
             config: SynthesizedImageConfig(),
             message: "Imported from -",
+            createdBy: "/bin/sh -c serve",
             reference: nil,
             logger: fixture.logger
         )
@@ -145,6 +146,7 @@ struct ContainerImageImportTests {
         let manifest = try fixture.manifest(try fixture.index().manifests[0])
         let config = try fixture.config(manifest)
         #expect(config.history?.first?.comment == "Imported from -")
+        #expect(config.history?.first?.createdBy == "/bin/sh -c serve")
     }
 
     @Test("changes (CMD, ENV, EXPOSE) are applied to the synthesized config")
@@ -341,6 +343,51 @@ struct ContainerImageImportTests {
         } catch ContainerImageUtility.Error.invalidTarball(let reason) {
             #expect(reason.contains("exceeds"))
         }
+    }
+
+    @Test("a trusted plain tar (socktainer's own export) is not held to the upload cap")
+    func trustedLayerSkipsCap() async throws {
+        let fixture = try ImportFixture()
+        defer { fixture.cleanUp() }
+
+        let tarPath = try fixture.makeTar(fileContents: "committed rootfs\n")
+        let digest = try ContainerImageUtility.buildSingleLayerOCILayout(
+            tarPath: tarPath,
+            ociLayoutPath: fixture.ociLayoutDir,
+            platform: Platform(arch: "arm64", os: "linux"),
+            config: SynthesizedImageConfig(),
+            message: nil,
+            reference: nil,
+            logger: fixture.logger,
+            maxExpandedLayerSize: 10,
+            trustedLayer: true
+        )
+        #expect(!digest.isEmpty)
+    }
+
+    @Test("a trusted plain tar whose file data looks like an ISO 9660 descriptor is stored")
+    func trustedLayerSkipsFormatSniffing() async throws {
+        let fixture = try ImportFixture()
+        defer { fixture.cleanUp() }
+
+        // "CD001" one byte into every 512-byte block, so also at tar offset 32769.
+        let block = "x" + "CD001" + String(repeating: "y", count: 506)
+        let tarPath = try fixture.makeTar(fileContents: String(repeating: block, count: 128))
+        let handle = try FileHandle(forReadingFrom: tarPath)
+        try handle.seek(toOffset: 32769)
+        #expect(try handle.read(upToCount: 5) == Data("CD001".utf8))
+        try handle.close()
+        let digest = try ContainerImageUtility.buildSingleLayerOCILayout(
+            tarPath: tarPath,
+            ociLayoutPath: fixture.ociLayoutDir,
+            platform: Platform(arch: "arm64", os: "linux"),
+            config: SynthesizedImageConfig(),
+            message: nil,
+            reference: nil,
+            logger: fixture.logger,
+            trustedLayer: true
+        )
+        #expect(!digest.isEmpty)
     }
 
     @Test("many empty entries are still bounded by the cap even though their content bytes alone round to zero")

@@ -255,7 +255,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 }
             case "label":
                 result = result.filter { container in
-                    let labels = container.configuration.labels
+                    let labels = container.configuration.labels.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
                     return values.allSatisfy { labelFilter in
                         guard let eqIdx = labelFilter.firstIndex(of: "=") else {
                             return LabelNormalization.filterContainsKey(labelFilter, in: labels)
@@ -440,10 +440,34 @@ struct ClientContainerService: ClientContainerProtocol {
     /// normalized, so a client mount at `/.dockerenv/` still counts as `/.dockerenv`.
     static func mountsWithPreStartInjections(_ mounts: [Filesystem], staged: [Filesystem]) -> [Filesystem]? {
         let mounts = DockerEnvFile.yielding(mounts, to: staged)
-        let existing = Set(mounts.map { DockerEnvFile.normalized($0.destination) })
-        let additions = staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
+        let additions = uncovered(staged, by: mounts)
         guard !additions.isEmpty else { return nil }
         return mounts + additions
+    }
+
+    /// The staged files an export or commit holds with `mounts`, which may already hold
+    /// the staged mounts themselves: those at or under no mount the client asked for.
+    /// moby copies a file under a volume into the volume, which a commit leaves out.
+    static func exportedPreStartInjections(_ mounts: [Filesystem], staged: [Filesystem]) -> [Filesystem] {
+        let covering = clientMountDestinations(mounts, staged: staged)
+        return staged.filter { file in
+            let destination = DockerEnvFile.normalized(file.destination)
+            return !covering.contains { destination == $0 || destination.hasPrefix($0 == "/" ? "/" : $0 + "/") }
+        }
+    }
+
+    /// The destinations, normalized, of the mounts in `mounts` the client asked for.
+    /// tmpfs mounts are left out: moby copies a file under one into the layer.
+    static func clientMountDestinations(_ mounts: [Filesystem], staged: [Filesystem]) -> [String] {
+        func key(_ mount: Filesystem) -> [String] { [mount.source, DockerEnvFile.normalized(mount.destination)] }
+        let own = Set(staged.map(key))
+        let clientMounts = DockerEnvFile.yielding(mounts, to: staged).filter { !$0.isTmpfs && !own.contains(key($0)) }
+        return clientMounts.map { DockerEnvFile.normalized($0.destination) }
+    }
+
+    private static func uncovered(_ staged: [Filesystem], by mounts: [Filesystem]) -> [Filesystem] {
+        let existing = Set(mounts.map { DockerEnvFile.normalized($0.destination) })
+        return staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
     }
 
     private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
@@ -658,7 +682,9 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Removes a container the way `delete(id:)` and `prune(filters:)` both must: the
     /// remove intent precedes the native delete, so a daemon that dies mid-delete can't
     /// let the next startup restore an instance the user asked to remove, and a
-    /// successful delete forgets the container's network-connect aliases.
+    /// successful delete forgets the container's network-connect aliases and drops its
+    /// execs. `hexId` must be computed before the native delete, which removes the
+    /// timestamp it's derived from.
     static func removeInstance(
         hexId: String,
         nativeId: String,
@@ -673,6 +699,7 @@ struct ClientContainerService: ClientContainerProtocol {
             },
             operation: {
                 try await deleteNative(nativeId: nativeId, nativeDelete)
+                await ExecManager.shared.removeAll(forContainerHexId: hexId)
             },
             complete: {
                 await store.remove(id: hexId)
@@ -680,13 +707,11 @@ struct ClientContainerService: ClientContainerProtocol {
         )
     }
 
-    /// Runs the native delete, then forgets the container's network-connect aliases and
-    /// exec instances, before any later cleanup that can throw. A failed delete keeps
-    /// them for the next start.
+    /// Runs the native delete, then forgets the container's network-connect aliases,
+    /// before any later cleanup that can throw. A failed delete keeps them for the next start.
     static func deleteNative(nativeId: String, _ nativeDelete: () async throws -> Void) async throws {
         try await nativeDelete()
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
-        await ExecManager.shared.removeAll(containerId: nativeId)
     }
 
     /// Apple Container has no rename and identifies containers by name, so a
@@ -858,7 +883,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 }
             case "label":
                 containersToDelete = containersToDelete.filter { container in
-                    let labels = container.configuration.labels
+                    let labels = container.configuration.labels.filter { !CommitImageConfig.CreateRecord.isRecordLabel($0.key) }
                     return values.allSatisfy { labelFilter in
                         if labelFilter.contains("!=") {
                             if let eqIdx = labelFilter.range(of: "!=") {

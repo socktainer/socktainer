@@ -34,6 +34,8 @@ actor PreStartInjectionStore {
     struct StagedFile: Codable, Sendable {
         let guestPath: String
         let hostPath: String
+
+        var mount: Filesystem { .virtiofs(source: hostPath, destination: guestPath, options: []) }
     }
 
     /// A create in flight: its options are on record before the container exists,
@@ -158,9 +160,7 @@ actor PreStartInjectionStore {
 
     /// The staged files as mounts, ready to be added to a container's configuration.
     func mounts(containerId: String) throws -> [Filesystem] {
-        try pending(containerId: containerId).map {
-            .virtiofs(source: $0.hostPath, destination: $0.guestPath, options: [])
-        }
+        try pending(containerId: containerId).map(\.mount)
     }
 
     /// Hold one uploaded file until the container is started. The staged copy

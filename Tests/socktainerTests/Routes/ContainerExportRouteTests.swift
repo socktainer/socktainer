@@ -13,7 +13,7 @@ struct ContainerExportRouteTests {
     @Test("streams the rootfs tar as octet-stream and deletes the temp file afterwards")
     func exportStreamsTar() async throws {
         let tarBytes = Data("fake-rootfs-tar-content".utf8)
-        let archive = FakeArchiveClient(exportResult: .success(tarBytes))
+        let archive = ExportArchiveClient(exportResult: .success(tarBytes))
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
 
         try await withExportApp(snapshot: snapshot, archive: archive) { app in
@@ -33,7 +33,7 @@ struct ContainerExportRouteTests {
 
     @Test("a completed export broadcasts a container 'export' event like moby")
     func exportEmitsEvent() async throws {
-        let archive = FakeArchiveClient(exportResult: .success(Data("tar".utf8)))
+        let archive = ExportArchiveClient(exportResult: .success(Data("tar".utf8)))
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
         let broadcaster = EventBroadcaster()
         let stream = await broadcaster.stream()
@@ -63,7 +63,7 @@ struct ContainerExportRouteTests {
 
     @Test("unknown container returns 404")
     func unknownContainer() async throws {
-        let archive = FakeArchiveClient(exportResult: .success(Data()))
+        let archive = ExportArchiveClient(exportResult: .success(Data()))
         try await withExportApp(snapshot: nil, archive: archive) { app in
             try await app.testing().test(.GET, "/v1.51/containers/ghost/export") { res async in
                 #expect(res.status == .notFound)
@@ -73,7 +73,7 @@ struct ContainerExportRouteTests {
 
     @Test("a missing rootfs returns 404")
     func missingRootfs() async throws {
-        let archive = FakeArchiveClient(exportResult: .failure(.rootfsNotFound(id: "web")))
+        let archive = ExportArchiveClient(exportResult: .failure(.rootfsNotFound(id: "web")))
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
         try await withExportApp(snapshot: snapshot, archive: archive) { app in
             try await app.testing().test(.GET, "/v1.51/containers/web/export") { res async in
@@ -84,7 +84,7 @@ struct ContainerExportRouteTests {
 
     @Test("an ambiguous container reference is rejected with 400")
     func ambiguousReference() async throws {
-        let archive = FakeArchiveClient(exportResult: .failure(.operationFailed(message: "not under test")))
+        let archive = ExportArchiveClient(exportResult: .failure(.operationFailed(message: "not under test")))
         try await withExportApp(snapshot: nil, archive: archive, containerClient: AmbiguousClientMock(reference: "web", matches: ["web1", "web2"])) { app in
             try await app.testing().test(.GET, "/v1.51/containers/web/export") { res async in
                 #expect(res.status == .badRequest)
@@ -95,7 +95,7 @@ struct ContainerExportRouteTests {
 
     @Test("an export failure surfaces as 500 with moby's message shape")
     func exportFailure() async throws {
-        let archive = FakeArchiveClient(exportResult: .failure(.operationFailed(message: "corrupted superblock")))
+        let archive = ExportArchiveClient(exportResult: .failure(.operationFailed(message: "corrupted superblock")))
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
         try await withExportApp(snapshot: snapshot, archive: archive) { app in
             try await app.testing().test(.GET, "/v1.51/containers/web/export") { res async in
@@ -110,7 +110,7 @@ struct ContainerExportRouteTests {
 
 private func withExportApp(
     snapshot: ContainerSnapshot?,
-    archive: FakeArchiveClient,
+    archive: ExportArchiveClient,
     broadcaster: EventBroadcaster? = nil,
     containerClient: ClientContainerProtocol? = nil,
     test: @escaping (Application) async throws -> Void
@@ -126,45 +126,6 @@ private func withExportApp(
         }
         try app.register(collection: ContainerExportRoute(containerClient: client, archiveClient: archive))
         try await test(app)
-    }
-}
-
-private actor FakeArchiveClient: ClientArchiveProtocol {
-    private let exportResult: Result<Data, ClientArchiveError>
-    private var exportedFile: URL?
-
-    init(exportResult: Result<Data, ClientArchiveError>) {
-        self.exportResult = exportResult
-    }
-
-    func lastExportedFile() -> URL? { exportedFile }
-
-    nonisolated func getRootfsPath(containerId: String) -> URL {
-        URL(fileURLWithPath: "/nonexistent/rootfs.ext4")
-    }
-
-    func getArchive(container: ContainerSnapshot, path: String) async throws -> (tarData: Data, stat: PathStat) {
-        throw ClientArchiveError.operationFailed(message: "not under test")
-    }
-
-    func statPath(container: ContainerSnapshot, path: String) async throws -> PathStat {
-        throw ClientArchiveError.operationFailed(message: "not under test")
-    }
-
-    func putArchive(container: ContainerSnapshot, path: String, tarPath: URL, noOverwriteDirNonDir: Bool) async throws {
-        throw ClientArchiveError.operationFailed(message: "not under test")
-    }
-
-    func exportRootfs(containerId: String) async throws -> URL {
-        switch exportResult {
-        case .failure(let error):
-            throw error
-        case .success(let data):
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("export-test-\(UUID().uuidString).tar")
-            try data.write(to: url)
-            exportedFile = url
-            return url
-        }
     }
 }
 

@@ -36,4 +36,12 @@ struct RESTImageCreateQueryTests {
 
         #expect(decoded.changes == nil)
     }
+
+    @Test("a change containing commas or pipes stays one instruction")
+    func commasAndPipesAreNotSeparators() throws {
+        let query = "fromSrc=-&changes=CMD%20%5B%22sh%22%2C%22-c%22%2C%22a%7Cb%22%5D&changes=ENV%20A%3Da%2Cb"
+        let decoded = try ImageCreateRoute.queryDecoder.decode(RESTImageCreateQuery.self, from: query)
+
+        #expect(decoded.changes == [#"CMD ["sh","-c","a|b"]"#, "ENV A=a,b"])
+    }
 }

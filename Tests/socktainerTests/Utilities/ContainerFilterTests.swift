@@ -143,6 +143,13 @@ struct ContainerFilterTests {
         #expect(result.map(\.id) == ["a"])
     }
 
+    @Test("label filters do not see the hidden create record")
+    func labelFilterIgnoresCreateRecord() throws {
+        let containers = [try makeSnapshot(id: "a", labels: [CommitImageConfig.CreateRecord.label: "{}"])]
+        let result = ClientContainerService.applyFilters(containers, filters: ["label": [CommitImageConfig.CreateRecord.label]])
+        #expect(result.isEmpty)
+    }
+
     @Test("label=key=value keeps containers where key equals value")
     func labelKeyValue() throws {
         let containers = [
