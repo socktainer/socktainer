@@ -26,9 +26,22 @@ actor ExecManager {
         var containerHexId: String? = nil
     }
 
+    enum ExitCodeWaitOutcome: Sendable, Equatable {
+        case exited(Int32)
+        case purged
+        case timedOut
+    }
+
+    private struct ExitCodeWaiter {
+        let token: UUID
+        let continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>
+        let timer: Task<Void, Never>
+    }
+
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    private var exitCodeWaiters: [String: [ExitCodeWaiter]] = [:]
 
     func create(config: ExecConfig) -> String {
         let id = UUID().uuidString
@@ -44,6 +57,7 @@ actor ExecManager {
         storage.removeValue(forKey: id)
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
+        resumeWaiters(for: id, outcome: .purged)
     }
 
     // The execs recorded for one container instance.
@@ -51,7 +65,7 @@ actor ExecManager {
         storage.compactMap { $0.value.containerHexId == hexId ? $0.key : nil }
     }
 
-    // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
+    // Drop every exec belonging to the removed instance, waking any concurrent waiter immediately.
     func removeAll(forContainerHexId hexId: String) {
         for id in ids(forContainerHexId: hexId) {
             remove(id: id)
@@ -78,6 +92,7 @@ actor ExecManager {
     func setExitCode(id: String, code: Int32) {
         guard storage[id] != nil else { return }
         exitCodes[id] = code
+        resumeWaiters(for: id, outcome: .exited(code))
     }
 
     func exitCode(id: String) -> Int32? {
@@ -85,14 +100,70 @@ actor ExecManager {
     }
 
     // The Docker client reads the exit code with a single GET /exec/{id}/json
-    // right after the start stream closes. Wait for a code or the deadline while
-    // the exec exists. After a purge, setExitCode ignores all late writes.
-    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000, pollNanoseconds: UInt64 = 25_000_000) async -> Int32? {
-        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
-        while storage[id] != nil && exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: pollNanoseconds)
+    // right after the start stream closes. Wait for a code, a purge, or the
+    // deadline. After a purge, setExitCode ignores all late writes.
+    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000) async -> Int32? {
+        if case .exited(let code) = await waitForExitCodeOutcome(id: id, timeoutNanoseconds: timeoutNanoseconds) {
+            return code
         }
-        return exitCodes[id]
+        return nil
+    }
+
+    func waitForExitCodeOutcome(
+        id: String,
+        timeoutNanoseconds: UInt64 = 12_000_000_000,
+        onWaiterRegistered: (@Sendable () -> Void)? = nil
+    ) async -> ExitCodeWaitOutcome {
+        guard storage[id] != nil else { return .purged }
+        if let code = exitCodes[id] { return .exited(code) }
+        guard timeoutNanoseconds > 0, !Task.isCancelled else { return .timedOut }
+
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>) in
+                guard storage[id] != nil else {
+                    continuation.resume(returning: .purged)
+                    return
+                }
+                if let code = exitCodes[id] {
+                    continuation.resume(returning: .exited(code))
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(returning: .timedOut)
+                    return
+                }
+                let timer = Task.detached { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    guard !Task.isCancelled else { return }
+                    await self?.resolveWaiter(id: id, token: token, outcome: .timedOut)
+                }
+                exitCodeWaiters[id, default: []].append(ExitCodeWaiter(token: token, continuation: continuation, timer: timer))
+                onWaiterRegistered?()
+            }
+        } onCancel: {
+            Task { await self.resolveWaiter(id: id, token: token, outcome: .timedOut) }
+        }
+    }
+
+    private func resumeWaiters(for id: String, outcome: ExitCodeWaitOutcome) {
+        guard let waiters = exitCodeWaiters.removeValue(forKey: id) else { return }
+        for waiter in waiters {
+            waiter.timer.cancel()
+            waiter.continuation.resume(returning: outcome)
+        }
+    }
+
+    private func resolveWaiter(id: String, token: UUID, outcome: ExitCodeWaitOutcome) {
+        guard var waiters = exitCodeWaiters[id], let index = waiters.firstIndex(where: { $0.token == token }) else { return }
+        let waiter = waiters.remove(at: index)
+        if waiters.isEmpty {
+            exitCodeWaiters.removeValue(forKey: id)
+        } else {
+            exitCodeWaiters[id] = waiters
+        }
+        waiter.timer.cancel()
+        waiter.continuation.resume(returning: outcome)
     }
 }
 
