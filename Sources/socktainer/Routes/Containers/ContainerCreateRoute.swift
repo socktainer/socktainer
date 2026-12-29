@@ -846,6 +846,11 @@ extension ContainerCreateRoute {
 
                 do {
                     let containerClient = ContainerClient()
+                    let needsCopyUp = !copyUpCandidates.isEmpty
+                    let containerId = containerConfiguration.id
+                    // Registered before the container exists, so a start by name cannot slip in first.
+                    if needsCopyUp { PendingCopyUps.shared.begin(containerId: containerId) }
+                    defer { if needsCopyUp { PendingCopyUps.shared.finish(containerId: containerId) } }
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
@@ -1194,10 +1199,15 @@ extension ContainerCreateRoute {
         queue: OperationQueue = VolumeCopyUp.copyUpQueue,
         copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
     ) async {
-        guard !candidates.isEmpty,
-            let rootfs = VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
-        else { return }
-        await VolumeCopyUp.run(on: queue) { copyUp(candidates, rootfs, logger) }
+        let currentRootfs: @Sendable () -> URL? = {
+            VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
+        }
+        guard !candidates.isEmpty, let rootfs = currentRootfs() else { return }
+        await VolumeCopyUp.run(on: queue) {
+            let wasDeletedOrReplaced = currentRootfs() != rootfs
+            guard !wasDeletedOrReplaced else { return }
+            copyUp(candidates, rootfs, logger)
+        }
     }
 
     static func copyUpBlocking(

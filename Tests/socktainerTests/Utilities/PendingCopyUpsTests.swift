@@ -1,0 +1,87 @@
+import ContainerResource
+import Foundation
+import Testing
+import os
+
+@testable import socktainer
+
+@Suite("PendingCopyUps — a container starts only once its volumes are filled", .timeLimit(.minutes(1)))
+struct PendingCopyUpsTests {
+    @Test("rebuilding a container with its staged files waits for its copy-up")
+    func rebuildWaitsForCopyUp() async throws {
+        let container = try makeUniqueContainer()
+        let stagedFile = Filesystem.virtiofs(source: "/staging/server.crt", destination: "/etc/ssl/server.crt", options: ["ro"])
+
+        let isHeldBack = try await isHeldBack(containerId: container.id, by: .shared) {
+            try? await ClientContainerService().rebuild(container: container, staged: [stagedFile])
+        }
+
+        #expect(isHeldBack)
+    }
+
+    @Test("an attach is not held back, so its streams are ready before the start boots the container")
+    func attachPreparationDoesNotWait() async throws {
+        let container = try makeUniqueContainer()
+
+        let isHeldBack = try await isHeldBack(containerId: container.id, by: .shared) {
+            try? await ClientContainerService().prepareForStart(container: container)
+        }
+
+        #expect(!isHeldBack)
+    }
+
+    @Test("a copy-up holds back only its own container")
+    func otherContainersStartFreely() async throws {
+        let copyUps = PendingCopyUps()
+        copyUps.begin(containerId: "postgres")
+        copyUps.begin(containerId: "redis")
+        copyUps.finish(containerId: "redis")
+
+        let isFinished = OSAllocatedUnfairLock(initialState: false)
+        async let start: Void = {
+            await copyUps.waitUntilFinished(containerId: "redis")
+            isFinished.withLock { $0 = true }
+        }()
+        defer { copyUps.finish(containerId: "redis") }
+        while !copyUps.hasWaiters(containerId: "redis"), !isFinished.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(!copyUps.hasWaiters(containerId: "redis"))
+    }
+
+    @Test("a second create on the same name does not end the wait for the first")
+    func waitsForEveryCreateOnTheSameName() async throws {
+        let copyUps = PendingCopyUps()
+        copyUps.begin(containerId: "postgres")
+        copyUps.begin(containerId: "postgres")
+
+        async let start: Void = copyUps.waitUntilFinished(containerId: "postgres")
+        while !copyUps.hasWaiters(containerId: "postgres") { await Task.yield() }
+
+        copyUps.finish(containerId: "postgres")
+        #expect(copyUps.hasWaiters(containerId: "postgres"))
+        copyUps.finish(containerId: "postgres")
+        await start
+    }
+
+    private func isHeldBack(
+        containerId: String, by copyUps: PendingCopyUps, _ action: @escaping @Sendable () async -> Void
+    ) async throws -> Bool {
+        let isDone = OSAllocatedUnfairLock(initialState: false)
+        copyUps.begin(containerId: containerId)
+        async let running: Void = {
+            await action()
+            isDone.withLock { $0 = true }
+        }()
+        defer { copyUps.finish(containerId: containerId) }
+        while !copyUps.hasWaiters(containerId: containerId), !isDone.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return copyUps.hasWaiters(containerId: containerId)
+    }
+
+    private func makeUniqueContainer() throws -> ContainerSnapshot {
+        try makeContainerSnapshot(nativeId: "postgres-\(UUID().uuidString)", networks: [], labels: [:])
+    }
+}

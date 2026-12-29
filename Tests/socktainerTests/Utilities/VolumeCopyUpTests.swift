@@ -258,25 +258,36 @@ final class VolumeCopyUpTests {
         #expect(running.peak <= VolumeCopyUp.maxConcurrentCopyUps)
     }
 
-    @Test("a queued copy-up keeps its own image when the container is replaced under the same name")
-    func keepsOriginalImageWhenContainerIsReplacedWhileQueued() async throws {
+    enum ContainerChange: CaseIterable {
+        case none, deleted, replaced
+
+        var expectedCopyUps: Int { self == .none ? 1 : 0 }
+    }
+
+    @Test(
+        "a queued copy-up is skipped when its container is deleted or replaced meanwhile",
+        .timeLimit(.minutes(1)), arguments: ContainerChange.allCases)
+    func skipsQueuedCopyUpOfGoneContainer(change: ContainerChange) async throws {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         let container = try fixture.makeContainerWithRootfs()
-        let originalRootfs = fixture.rootfs.path
         let logger = logger
         let queue = OperationQueue()
         queue.isSuspended = true
 
-        try await confirmation("copy-up read the original image") { readOriginalImage in
+        try await confirmation("copy-up ran", expectedCount: change.expectedCopyUps) { copyUpRan in
             async let create: Void = ContainerCreateRoute.populateEmptyVolumes(
                 [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
                 for: container, appSupportPath: fixture.directory, logger: logger, queue: queue,
-                copyUp: { _, rootfs, _ in
-                    if rootfs.path == originalRootfs { readOriginalImage() }
-                })
+                copyUp: { _, _, _ in copyUpRan() })
+            defer { queue.isSuspended = false }
+
             while queue.operationCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
-            try fixture.replaceRootfs(ofContainer: container.id)
+            switch change {
+            case .none: break
+            case .deleted: try fixture.deleteContainer(container.id)
+            case .replaced: try fixture.replaceRootfs(ofContainer: container.id)
+            }
             queue.isSuspended = false
             await create
         }
@@ -481,6 +492,10 @@ private struct CopyUpFixture {
         try makePostgresRootfs()
         try registerRootfs(rootfs, forContainer: container.id)
         return container
+    }
+
+    func deleteContainer(_ containerId: String) throws {
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("containers/\(containerId)"))
     }
 
     func replaceRootfs(ofContainer containerId: String) throws {
