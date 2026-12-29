@@ -221,9 +221,8 @@ final class SocktainerDNSServer: @unchecked Sendable {
     /// The resolved port must be passed to NetworkDNSManager so Corefiles reference the right one.
     @discardableResult
     func start(preferredPort: Int = 2054, maxAttempts: Int = 10) -> Int? {
-        for offset in 0..<maxAttempts {
-            let port = preferredPort + offset
-            guard DNSPort.isValid(port) else { break }
+        let ports = (preferredPort..<preferredPort + maxAttempts).filter(DNSPort.isValid)
+        for port in ports {
             if let fd = bindSocket(port: port) {
                 lock.withLock { _listeningPort = port }
                 log.info("[dns] listening on 0.0.0.0:\(port)")
@@ -232,7 +231,7 @@ final class SocktainerDNSServer: @unchecked Sendable {
             }
             log.warning("[dns] port \(port) unavailable")
         }
-        log.error("[dns] no available port among the \(maxAttempts) from \(preferredPort) on")
+        log.error("[dns] no available port, tried \(ports.map(String.init).joined(separator: ", "))")
         return nil
     }
 
