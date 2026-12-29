@@ -214,9 +214,13 @@ struct CustomSocketDirectoryTests {
 
     /// Leaves a socket file at `path`, as an instance that did not clean up does.
     private func makeSocket(at path: String) throws {
+        close(try listen(at: path))
+    }
+
+    /// Serves on a socket at `path`, as a running instance does, until the result is closed.
+    private func listen(at path: String) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         try #require(fd >= 0)
-        defer { close(fd) }
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
@@ -224,6 +228,8 @@ struct CustomSocketDirectoryTests {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         try #require(bound == 0)
+        try #require(Darwin.listen(fd, 16) == 0)
+        return fd
     }
 
     private func chmod(_ arguments: String...) throws {
@@ -233,6 +239,26 @@ struct CustomSocketDirectoryTests {
         try process.run()
         process.waitUntilExit()
         try #require(process.terminationStatus == 0)
+    }
+
+    @Test("A socket another process serves on is refused, and left as it is", arguments: [true, false])
+    func refusesSocketInUse(isDefaultPath: Bool) async throws {
+        let directory = makeShortTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let socketPath = "\(directory)/api.sock"
+        let fd = try listen(at: socketPath)
+        defer { close(fd) }
+
+        try await withApp { app in
+            #expect {
+                try prepareUnixSocket(for: app, socketPath: socketPath, isDefaultPath: isDefaultPath)
+            } throws: {
+                if case UnixSocketError.socketInUse(path: socketPath) = $0 { true } else { false }
+            }
+            #expect(app.controlSocketPath == nil)
+        }
+        #expect(isSocketInUse(at: socketPath))
     }
 
     @Test("A directory or file at the socket path is refused, and left as it is", arguments: [true, false])

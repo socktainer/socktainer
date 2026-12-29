@@ -8,6 +8,7 @@ public enum UnixSocketError: Error, CustomStringConvertible {
     case socketDirectoryNotPrivate(directory: String, permissions: Int)
     case socketDirectoryGrantsAccess(directory: String)
     case notASocket(path: String)
+    case socketInUse(path: String)
 
     public var description: String {
         switch self {
@@ -27,6 +28,8 @@ public enum UnixSocketError: Error, CustomStringConvertible {
                 + "the socket in it is open to all users, so the directory must be owner-only (chmod -N removes the list)"
         case .notASocket(let path):
             return "\(path) already exists and is not a socket: not replacing it"
+        case .socketInUse(let path):
+            return "another process, probably another socktainer, is serving on \(path): stop it, or use another path (--socket-path)"
         }
     }
 }
@@ -43,7 +46,7 @@ struct SocketPathChoice: Equatable {
 /// Resolves the path the API socket is bound to: `--socket-path` > `SOCKTAINER_SOCKET_PATH`
 /// env > `$HOME/.socktainer/container.sock`. A custom path lets a second socktainer run
 /// beside the default one (e.g. a tool's private instance) without taking its socket over,
-/// since binding first deletes whatever socket is at the path. Throws on a relative or
+/// as the default path is refused while an instance serves on it. Throws on a relative or
 /// over-long path, in either source, rather than failing later at bind time.
 func resolveSocketPath(
     flag: String?,
@@ -101,7 +104,8 @@ public func prepareUnixSocket(for app: Application, homeDirectory: String? = nil
     try prepareUnixSocket(for: app, socketPath: containerSocketPath(homeDirectory: homeDir), isDefaultPath: true)
 }
 
-/// Binds the server to `socketPath`, replacing a stale socket file there. The socket itself
+/// Binds the server to `socketPath`, replacing a stale socket file there, but not one
+/// another process still serves on, which clients could no longer reach. The socket itself
 /// is opened to all users (see `openSocketToAllUsers`), so its directory is what keeps other
 /// host users out, and must be owner-only (0700). The default one, `~/.socktainer`, is
 /// socktainer's own: it is created or corrected to 0700. A custom socket's directory is
@@ -116,6 +120,9 @@ func prepareUnixSocket(for app: Application, socketPath: String, isDefaultPath: 
         try requireOwnerOnlyDirectory(at: socketDirectory)
     }
 
+    guard !isSocketInUse(at: socketPath) else {
+        throw UnixSocketError.socketInUse(path: socketPath)
+    }
     if isDefaultPath {
         if FileManager.default.fileExists(atPath: socketPath) {
             try FileManager.default.removeItem(atPath: socketPath)
@@ -136,6 +143,23 @@ func restrictDirectoryToOwner(at path: String) throws {
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
     } else {
         try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+}
+
+/// Whether a process accepts connections on the socket at `path`: one left by a process that
+/// is gone refuses them.
+func isSocketInUse(at path: String) -> Bool {
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    guard path.utf8.count <= maxUnixSocketPathBytes else { return false }
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    return withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+        }
     }
 }
 
