@@ -278,6 +278,35 @@ jobs:
           # unknown IDs keep docker's wording
           sudo docker image inspect deadbeefdead 2>&1 | grep 'No such image: deadbeefdead'
 
+      # https://github.com/socktainer/socktainer/issues/502
+      # The CI host cannot start containers, so this reads the files back
+      # from the container that was created but never started.
+      - name: check directory copy into a created container
+        run: |
+          set -euo pipefail
+          APP_ROOT=$(sudo container system status --format json | jq -r '.paths.appRoot')
+          upload_rootfs_files() { sudo find "${APP_ROOT%/}/socktainer-rootfs" -name '*.ext4' 2>/dev/null || true; }
+          BEFORE=$(upload_rootfs_files)
+          mkdir -p /tmp/copy-in/seed/orders /tmp/copy-in/invoices /tmp/exported
+          echo 'select 1;' > /tmp/copy-in/seed/schema.sql
+          echo 'select 2;' > /tmp/copy-in/seed/orders/orders.sql
+          echo 'select 3;' > /tmp/copy-in/invoices/invoices.sql
+          sudo docker create --name copy-before-start quay.io/podman/hello
+          sudo docker cp /tmp/copy-in/seed copy-before-start:/seed
+          # a second upload keeps the first one
+          sudo docker cp /tmp/copy-in/invoices copy-before-start:/seed/invoices
+          mv /tmp/copy-in/invoices /tmp/copy-in/seed/invoices
+          # the uploads are visible to docker cp and docker export
+          sudo docker cp copy-before-start:/seed /tmp/copy-out
+          sudo diff -r /tmp/copy-in/seed /tmp/copy-out
+          sudo docker export copy-before-start -o /tmp/exported.tar
+          sudo tar -xf /tmp/exported.tar -C /tmp/exported seed
+          sudo diff -r /tmp/copy-in/seed /tmp/exported/seed
+          # removing the container removes the root filesystem made for the upload
+          [[ "$(upload_rootfs_files)" != "$BEFORE" ]] || { echo "Error: no root filesystem was made for the upload"; exit 1; }
+          sudo docker rm copy-before-start
+          [[ "$(upload_rootfs_files)" == "$BEFORE" ]] || { echo "Error: the root filesystem was left behind"; exit 1; }
+
       # NOTE: Disabling tests for now.
       #       Most likely calling some internal function that fails
       #       on CI host.

@@ -19,6 +19,18 @@ struct PendingCopyUpsTests {
         #expect(isHeldBack)
     }
 
+    @Test("rebuilding a container on the rootfs of a directory upload waits for its copy-up")
+    func adoptingOwnedRootfsWaitsForCopyUp() async throws {
+        let container = try makeUniqueContainer()
+        let rootfs = Filesystem.block(format: "ext4", source: "/rootfs/postgres.ext4", destination: "/", options: [])
+
+        let isHeldBack = try await isHeldBack(containerId: container.id, by: .shared) {
+            try? await ClientContainerService.adoptOwnedRootfs(container: container, rootfs: rootfs)
+        }
+
+        #expect(isHeldBack)
+    }
+
     @Test("an attach is not held back, so its streams are ready before the start boots the container")
     func attachPreparationDoesNotWait() async throws {
         let container = try makeUniqueContainer()

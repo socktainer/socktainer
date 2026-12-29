@@ -55,6 +55,9 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     let containerClient = ClientContainerService()
     try await RestartPolicyOverrideStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
     await PreStartInjectionStore.shared.configure(storageDirectory: appleContainerAppSupportUrl, logger: app.logger)
+    for orphan in ContainerRootfs(appSupport: appleContainerAppSupportUrl).sweep() {
+        app.logger.notice("Removed rootfs of a container that no longer exists: \(orphan.lastPathComponent)")
+    }
     let imageClient = ClientImageService(containerSystemConfig: systemConfig)
     let healthCheckClient = ClientHealthCheckService()
     let networkClient = ClientNetworkService()

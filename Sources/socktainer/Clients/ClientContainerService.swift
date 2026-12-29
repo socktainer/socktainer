@@ -520,6 +520,48 @@ struct ClientContainerService: ClientContainerProtocol {
         return staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
     }
 
+    /// Rebuild a never-started container on the rootfs a directory upload was written
+    /// into, the same way staged files are applied: Apple Container takes a rootfs
+    /// override only at create.
+    static func adoptOwnedRootfs(container: ContainerSnapshot, rootfs: Filesystem) async throws {
+        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
+        let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
+        try await preStartInjectionAdmission.withSlot {
+            let current = try await client.withClient { try await $0.get(id: container.id) }
+            guard current.status == .stopped, current.startedDate == nil else {
+                throw ClientArchiveError.operationFailed(message: "container \(container.id) started while the copy was prepared")
+            }
+            let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
+            let kernel = try await ClientKernel.getDefaultKernel(for: .current)
+            try await client.withClient { try await $0.delete(id: container.id, force: true) }
+            do {
+                try await client.withClient {
+                    try await $0.create(
+                        configuration: current.configuration,
+                        options: ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs),
+                        kernel: kernel)
+                }
+            } catch {
+                do {
+                    try await client.withClient {
+                        try await $0.create(configuration: current.configuration, options: recorded, kernel: kernel)
+                    }
+                } catch {
+                    throw ClientContainerError.notFound(id: container.id)
+                }
+                throw error
+            }
+        }
+    }
+
+    /// Read before the native delete: the override is recorded in the bundle it removes.
+    private static func rebuildOptions(containerId: String) async -> ContainerCreateOptions {
+        let recorded = await PreStartInjectionStore.shared.createOptions(containerId: containerId)
+        return ContainerCreateOptions(
+            autoRemove: recorded.autoRemove,
+            rootFsOverride: ContainerRootfs.shared.override(containerId: containerId))
+    }
+
     private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
         var configuration = container.configuration
         guard let mounts = Self.mountsWithPreStartInjections(configuration.mounts, staged: staged) else { return }
@@ -527,7 +569,7 @@ struct ClientContainerService: ClientContainerProtocol {
         let rebuilt = configuration
 
         let kernel = try await ClientKernel.getDefaultKernel(for: .current)
-        let options = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
+        let options = await Self.rebuildOptions(containerId: container.id)
 
         try await containerClient.withClient { try await $0.delete(id: container.id, force: true) }
         do {
@@ -760,7 +802,7 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Runs the native delete, then forgets the container's network-connect aliases,
     /// before any later cleanup that can throw. A failed delete keeps them for the next start.
     static func deleteNative(nativeId: String, _ nativeDelete: () async throws -> Void) async throws {
-        try await nativeDelete()
+        try await ContainerRootfs.shared.deleting(containerId: nativeId, by: nativeDelete)
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
     }
 
@@ -787,11 +829,8 @@ struct ClientContainerService: ClientContainerProtocol {
             if try await self.getContainerWithoutPreparationWait(id: newId)?.id == newId {
                 throw ClientContainerError.nameConflict(newId)
             }
-            let rootfs = AppleContainerTimestampResolver.appSupportURL
-                .appendingPathComponent("containers").appendingPathComponent(oldId)
-                .appendingPathComponent("rootfs.ext4")
             guard container.status == .stopped, container.startedDate == nil,
-                !FileManager.default.fileExists(atPath: rootfs.path)
+                !ContainerRootfs.shared.hasBooted(containerId: oldId)
             else {
                 throw ClientContainerError.renameRequiresUnstarted(id: oldId)
             }
@@ -813,7 +852,7 @@ struct ClientContainerService: ClientContainerProtocol {
             let renamed = configuration
 
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
-            let options = await PreStartInjectionStore.shared.createOptions(containerId: oldId)
+            let options = await Self.rebuildOptions(containerId: oldId)
             // Staged files and create options move first, while the container is
             // untouched: a move that fails then fails the rename with nothing changed,
             // where moving them last would leave a renamed container without them,

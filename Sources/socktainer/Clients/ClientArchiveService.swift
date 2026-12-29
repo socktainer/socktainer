@@ -183,6 +183,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
     private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
+    private let adoptOwnedRootfs: @Sendable (ContainerSnapshot, Filesystem) async throws -> Void
+    private let rootfsWrites = RootfsWriteAdmission()
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -203,6 +205,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
     ///   - stagedFiles: files copied into a container before its first start, by container id.
+    ///   - adoptOwnedRootfs: recreates a never-started container on the rootfs a
+    ///     directory upload was written into. Injectable so tests need no apiserver.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
@@ -211,7 +215,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
         flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
         stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
             try await PreStartInjectionStore.shared.pending(containerId: $0)
-        }
+        },
+        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, Filesystem) async throws -> Void = ClientContainerService.adoptOwnedRootfs
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
@@ -219,14 +224,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
         self.stagedFiles = stagedFiles
+        self.adoptOwnedRootfs = adoptOwnedRootfs
     }
 
-    /// Get the path to a container's rootfs.ext4 file
     func getRootfsPath(containerId: String) -> URL {
-        appSupportPath
-            .appendingPathComponent("containers")
-            .appendingPathComponent(containerId)
-            .appendingPathComponent("rootfs.ext4")
+        ContainerRootfs(appSupport: appSupportPath).writablePath(containerId: containerId)
     }
 
     /// Resolve the ext4 file backing a container's rootfs.
@@ -591,6 +593,28 @@ struct ClientArchiveService: ClientArchiveProtocol {
         return tarPath
     }
 
+    /// Staging is instant whatever the image size, while a rootfs write repacks the whole
+    /// ext4, so only what staging cannot carry (directories, symlinks) goes to the rootfs.
+    /// A write beneath a mount point would also be hidden by the mount once the container
+    /// boots; the staged per-file mounts land on top of it instead.
+    private func shouldStageNeverStartedUpload(
+        container: ContainerSnapshot, destinationPath: String, tarPath: URL
+    ) throws -> Bool {
+        guard container.startedDate == nil, !ContainerRootfs(appSupport: appSupportPath).hasBooted(containerId: container.id) else {
+            return false
+        }
+        let entries = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
+        let mountPoints = container.configuration.mounts.map(\.destination).filter { $0 != "/" }
+        let landsUnderMount = entries.contains { entry in
+            mountPoints.contains { entry.guestPath == $0 || entry.guestPath.hasPrefix($0 + "/") }
+        }
+        let carriesOnlyPlainFiles = entries.allSatisfy {
+            if case .file = $0.kind { return true }
+            return false
+        }
+        return landsUnderMount || carriesOnlyPlainFiles
+    }
+
     /// Extract a tar archive into a container's filesystem at the specified path
     func putArchive(container: ContainerSnapshot, path: String, tarPath: URL, noOverwriteDirNonDir: Bool) async throws {
         // Normalize the destination path
@@ -610,32 +634,76 @@ struct ClientArchiveService: ClientArchiveProtocol {
             return
         }
 
+        if try shouldStageNeverStartedUpload(container: container, destinationPath: normalizedPath, tarPath: tarPath) {
+            try await stagePreStartInjection(container: container, destinationPath: normalizedPath, tarPath: tarPath)
+            return
+        }
+
+        try await rootfsWrites.withSlot(containerId: container.id) {
+            try await writeIntoRootfs(
+                container: container, destinationPath: normalizedPath, tarPath: tarPath,
+                noOverwriteDirNonDir: noOverwriteDirNonDir)
+        }
+    }
+
+    private func writeIntoRootfs(
+        container: ContainerSnapshot, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
         let rootfsPath = getRootfsPath(containerId: container.id)
 
         guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
-            // Never booted: hold the files until the runtime builds the
-            // filesystem, rather than refuse a copy Docker would accept.
             if container.startedDate == nil {
-                try await stagePreStartInjection(
-                    container: container, destinationPath: normalizedPath, tarPath: tarPath)
+                try await writeIntoNewOwnedRootfs(
+                    container: container, destinationPath: destinationPath, tarPath: tarPath,
+                    noOverwriteDirNonDir: noOverwriteDirNonDir)
                 return
             }
-            // Booted before and the rootfs is gone: staging would quietly
+            // Booted before and the rootfs is gone: a new one would quietly
             // resurrect the container carrying only these files.
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
 
+        try await writeArchive(
+            intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+            noOverwriteDirNonDir: noOverwriteDirNonDir)
+    }
+
+    /// Apple Container builds a container's rootfs only at first boot, so a directory or
+    /// symlink copied before then goes into a clone of the image the container now owns.
+    private func writeIntoNewOwnedRootfs(
+        container: ContainerSnapshot, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
+        let rootfs = ContainerRootfs(appSupport: appSupportPath)
+        guard let imageSnapshot = rootfs.imageSnapshot(containerId: container.id) else {
+            throw ClientArchiveError.rootfsNotFound(id: container.id)
+        }
+        try await rootfs.withProvisionedRootfs(
+            containerId: container.id, cloning: imageSnapshot, readOnly: container.configuration.readOnly
+        ) { owned in
+            try await writeArchive(
+                intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
+                noOverwriteDirNonDir: noOverwriteDirNonDir)
+            try await adoptOwnedRootfs(container, owned)
+        }
+    }
+
+    private func writeArchive(
+        intoRootfs rootfsPath: URL, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         try validateArchiveEntries(
             reader: reader,
             tarPath: tarPath,
-            destinationPath: normalizedPath,
+            destinationPath: destinationPath,
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
 
+        let archiveCarriesNothing = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).isEmpty
+        guard !archiveCarriesNothing else { return }
+
         try await putArchiveFallback(
             rootfsPath: rootfsPath,
-            destinationPath: normalizedPath,
+            destinationPath: destinationPath,
             inputTarPath: tarPath
         )
     }
