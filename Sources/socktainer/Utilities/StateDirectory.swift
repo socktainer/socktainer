@@ -7,7 +7,8 @@ import Vapor
 /// `/etc/hosts` files (`ExtraHostsFile`). By default, Apple Container's application support
 /// directory, beside the containers they belong to. A second socktainer — a tool's private
 /// instance, say — needs a directory of its own: each instance rewrites these files whole
-/// from its own memory, so two sharing them would overwrite each other's records.
+/// from its own memory, so two sharing them would overwrite each other's records
+/// (`StateDirectoryLock` keeps them from it).
 enum StateDirectory {
     /// Apple Container's application support directory, where its own data lives.
     static var appleContainerAppSupport: URL {
@@ -51,13 +52,49 @@ enum StateDirectory {
     }
 }
 
+/// Holds a state directory for one instance, for as long as this object lives: instances
+/// rewrite the files in it whole from their own memory. The system releases the lock when the
+/// process ends, however it does; the lock file itself is left there.
+final class StateDirectoryLock {
+    static let fileName = "socktainer.lock"
+
+    private let fd: Int32
+
+    /// Throws `StateDirectoryError.inUse` when another instance holds `directory`, which is
+    /// created if missing (Apple Container's, before its service first ran).
+    init(_ directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // O_CLOEXEC: a child process must not keep the lock past this one.
+        let fd = open(directory.appendingPathComponent(Self.fileName).path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(fd)
+            guard code == EWOULDBLOCK else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            throw StateDirectoryError.inUse(path: directory.path)
+        }
+        self.fd = fd
+    }
+
+    deinit {
+        close(fd)
+    }
+}
+
 enum StateDirectoryError: Error, CustomStringConvertible, Equatable {
     case relativePath(path: String, source: String)
+    case inUse(path: String)
 
     var description: String {
         switch self {
         case .relativePath(let path, let source):
             return "Invalid \(source) '\(path)': the state directory must be absolute"
+        case .inUse(let path):
+            return
+                "another socktainer is running with the state directory \(path): stop it, "
+                + "or give this one its own socket and state directory (--socket-path, --state-dir)"
         }
     }
 }

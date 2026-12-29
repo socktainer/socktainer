@@ -233,13 +233,16 @@ Refer to **Quick Start** above for immediate usage examples.
 ### Socket path
 
 The Docker API is served on `$HOME/.socktainer/container.sock` by default. To serve it
-elsewhere — for instance to run a private instance for a tool of your own beside the one
-your Docker context points at, without taking its socket over — pass an absolute path:
+elsewhere, pass an absolute path:
 
 ```bash
-socktainer --socket-path "$HOME/.mytool/socktainer/api.sock" --no-docker-context
-SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer --no-docker-context
+socktainer --socket-path "$HOME/.mytool/socktainer/api.sock"
+SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer
 ```
+
+This moves the socket only. To run a second instance beside the one your Docker context
+points at, give it a state directory of its own too: see
+[Running a second, private instance](#running-a-second-private-instance).
 
 The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to all
 users (the docker.sock relay needs it), so its directory is what keeps other users out:
@@ -261,7 +264,8 @@ Container's application support directory by default
 choosing, created owner-only (`0700`) when missing.
 
 Each instance rewrites these files whole from what it holds in memory, so two instances
-must not share a state directory.
+cannot share a state directory: socktainer locks it while it runs (`socktainer.lock`), and
+refuses to start when another instance holds it.
 
 ### Running a second, private instance
 

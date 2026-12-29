@@ -59,6 +59,16 @@ if options.checkCompatibility {
     await AppleContainerVersionCheck.performCompatibilityCheck()
 }
 
+// Held until the process ends. Taken before the socket is touched, and after Apple Container
+// had a chance to create the default directory, which is its own.
+let stateDirectoryLock: StateDirectoryLock
+do {
+    stateDirectoryLock = try StateDirectoryLock(stateDirectory)
+} catch {
+    FileHandle.standardError.write(Data("error: cannot use the state directory \(stateDirectory.path): \(error)\n".utf8))
+    exit(73)  // EX_CANTCREAT
+}
+
 // Ignore real CLI args for Vapor: always behave like `socktainer serve`
 let executable = CommandLine.arguments.first ?? "socktainer"
 let vaporArgs = [executable, "serve"]

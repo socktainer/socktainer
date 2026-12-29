@@ -62,6 +62,43 @@ struct StateDirectoryTests {
         let kept = try FileManager.default.attributesOfItem(atPath: directory.path)
         #expect((kept[.posixPermissions] as? NSNumber)?.intValue == 0o750)
     }
+
+    @Test("A state directory is held by one instance at a time, whatever path names it")
+    func lockIsExclusive() throws {
+        let parent = URL(fileURLWithPath: "/tmp/skt-lock-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let directory = parent.appendingPathComponent("state")
+        let link = parent.appendingPathComponent("link")
+
+        var held: StateDirectoryLock? = try StateDirectoryLock(directory)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+        #expect(throws: StateDirectoryError.inUse(path: directory.path)) { try StateDirectoryLock(directory) }
+        #expect(throws: StateDirectoryError.inUse(path: link.path)) { try StateDirectoryLock(link) }
+        _ = try StateDirectoryLock(parent.appendingPathComponent("other"))
+
+        // The lock file stays, and does not count once its holder is gone.
+        withExtendedLifetime(held) {}
+        held = nil
+        _ = try StateDirectoryLock(directory)
+    }
+
+    @Test("A child process does not keep the state directory held")
+    func lockIsNotInherited() throws {
+        let directory = URL(fileURLWithPath: "/tmp/skt-lock-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var held: StateDirectoryLock? = try StateDirectoryLock(directory)
+        var child = pid_t()
+        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("30"), nil]
+        defer { arguments.forEach { free($0) } }
+        try #require(posix_spawn(&child, "/bin/sleep", nil, nil, &arguments, nil) == 0)
+        defer {
+            kill(child, SIGKILL)
+            waitpid(child, nil, 0)
+        }
+        withExtendedLifetime(held) {}
+        held = nil
+        _ = try StateDirectoryLock(directory)
+    }
 }
 
 /// `ExtraHostsFile.root` is process-wide, so its tests run one at a time and put the
