@@ -450,9 +450,10 @@ struct ClientContainerService: ClientContainerProtocol {
             return
         }
 
-        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
-        try await VMLifecycleAdmission.shared.withSlot {
-            try await self.startInternal(container: container)
+        try await PendingCopyUps.shared.duringStart(containerId: container.id) {
+            try await VMLifecycleAdmission.shared.withSlot {
+                try await self.startInternal(container: container)
+            }
         }
     }
 
@@ -518,6 +519,13 @@ struct ClientContainerService: ClientContainerProtocol {
     private static func uncovered(_ staged: [Filesystem], by mounts: [Filesystem]) -> [Filesystem] {
         let existing = Set(mounts.map { DockerEnvFile.normalized($0.destination) })
         return staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
+    }
+
+    static func isStopped(containerId: String) async throws -> Bool {
+        let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
+        return try await preStartInjectionAdmission.withSlot {
+            try await client.withClient { try await $0.get(id: containerId) }.status == .stopped
+        }
     }
 
     /// Rebuild a never-started container on the rootfs a directory upload was written
@@ -742,17 +750,18 @@ struct ClientContainerService: ClientContainerProtocol {
             await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
         }
 
-        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
-        // Hold a single slot across stop+start: acquiring separately would let other queued
-        // work run in between, leaving the container stopped longer than necessary.
-        try await VMLifecycleAdmission.shared.withSlot {
-            if wasRunning {
-                try await self.stopInternal(container: container, signal: signal, timeout: timeout)
-            }
-            do {
-                try await self.startInternal(container: container)
-            } catch {
-                throw ClientContainerError.startFailed(underlying: error, stopped: wasRunning)
+        try await PendingCopyUps.shared.duringStart(containerId: container.id) {
+            // Hold a single slot across stop+start: acquiring separately would let other queued
+            // work run in between, leaving the container stopped longer than necessary.
+            try await VMLifecycleAdmission.shared.withSlot {
+                if wasRunning {
+                    try await self.stopInternal(container: container, signal: signal, timeout: timeout)
+                }
+                do {
+                    try await self.startInternal(container: container)
+                } catch {
+                    throw ClientContainerError.startFailed(underlying: error, stopped: wasRunning)
+                }
             }
         }
     }

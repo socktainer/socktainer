@@ -77,6 +77,22 @@ struct PendingCopyUpsTests {
         await start
     }
 
+    @Test("a start waits for the copy-up, then keeps new ones away until it is done")
+    func startExcludesCopyUps() async throws {
+        let copyUps = PendingCopyUps()
+
+        let isHeldBack = try await isHeldBack(containerId: "postgres", by: copyUps) {
+            await copyUps.duringStart(containerId: "postgres") {}
+        }
+        #expect(isHeldBack)
+
+        await copyUps.duringStart(containerId: "redis") {
+            #expect(!copyUps.beginUnlessStarting(containerId: "redis"))
+            #expect(copyUps.beginUnlessStarting(containerId: "postgres"))
+        }
+        #expect(copyUps.beginUnlessStarting(containerId: "redis"))
+    }
+
     private func isHeldBack(
         containerId: String, by copyUps: PendingCopyUps, _ action: @escaping @Sendable () async -> Void
     ) async throws -> Bool {

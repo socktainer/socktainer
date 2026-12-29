@@ -41,6 +41,39 @@ struct ClientArchiveServiceOwnedRootfsTests {
         #expect(linkStat.linkTarget == "full.csv")
     }
 
+    @Test("an upload is refused when the container started since the request came in")
+    func startedContainerIsRefused() async throws {
+        let fixture = OwnedRootfsFixture(isStopped: { _ in false })
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        }
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.statPath(container: container, path: "/srv/seed")
+        }
+    }
+
+    @Test("an upload is refused while the container starts, and works again afterwards")
+    func startingContainerIsRefused() async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        await PendingCopyUps.shared.duringStart(containerId: container.id) {
+            await #expect(throws: ClientArchiveError.self) {
+                try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+            }
+        }
+
+        try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        #expect(try await fixture.service.statPath(container: container, path: "/srv/seed/orders.sql").size == 10)
+    }
+
     @Test("an empty tar before start is a no-op, as buildx's docker-container driver expects")
     func emptyTarIsANoOp() async throws {
         let fixture = OwnedRootfsFixture()
@@ -259,11 +292,19 @@ private struct OwnedRootfsFixture {
     init(
         adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, Filesystem) async throws -> Void = { container, _ in
             Issue.record("unexpected rootfs adoption for \(container.id)")
-        }
+        },
+        isStopped: @escaping @Sendable (String) async throws -> Bool = { _ in true }
     ) {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("owned-rootfs-\(UUID().uuidString)")
-        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in }, adoptOwnedRootfs: adoptOwnedRootfs)
+        service = ClientArchiveService(
+            appSupportPath: appSupport, flushGuest: { _ in }, adoptOwnedRootfs: adoptOwnedRootfs, isStopped: isStopped)
         rootfs = ContainerRootfs(appSupport: appSupport)
+    }
+
+    func makeContainerOwningRootfs() throws -> ContainerSnapshot {
+        let container = makeNeverStartedContainer(id: "orders-\(UUID().uuidString.lowercased())")
+        try writeOwnedRootfs(containerId: container.id, files: ["/etc/passwd": "root:x:0:0:root\n"])
+        return container
     }
 
     func writeImageSnapshot(files: [String: String]) throws -> Filesystem {
