@@ -214,12 +214,20 @@ struct CustomSocketDirectoryTests {
 
     /// Leaves a socket file at `path`, as an instance that did not clean up does.
     private func makeSocket(at path: String) throws {
-        close(try listen(at: path))
+        // Never listening: a child process another test spawns meanwhile may keep a copy of
+        // the descriptor, and so would keep a listening socket served.
+        close(try bindSocket(at: path))
     }
 
     /// Serves on a socket at `path`, as a running instance does, until the result is closed.
     private func listen(at path: String) throws -> Int32 {
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = try bindSocket(at: path)
+        try #require(Darwin.listen(fd, 16) == 0)
+        return fd
+    }
+
+    private func bindSocket(at path: String, type: Int32 = SOCK_STREAM) throws -> Int32 {
+        let fd = socket(AF_UNIX, type, 0)
         try #require(fd >= 0)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -228,7 +236,6 @@ struct CustomSocketDirectoryTests {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         try #require(bound == 0)
-        try #require(Darwin.listen(fd, 16) == 0)
         return fd
     }
 
