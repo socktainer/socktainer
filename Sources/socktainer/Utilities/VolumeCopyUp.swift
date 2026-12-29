@@ -20,6 +20,25 @@ enum VolumeCopyUp {
         EXT4FileStream(reader: reader, path: path, size: size)
     }
 
+    static let copyUpQueueLabel = "socktainer.volume-copyup"
+
+    static let maxConcurrentCopyUps = max(2, ProcessInfo.processInfo.activeProcessorCount)
+
+    static let copyUpQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.underlyingQueue = DispatchQueue(label: copyUpQueueLabel, attributes: .concurrent)
+        queue.maxConcurrentOperationCount = maxConcurrentCopyUps
+        return queue
+    }()
+
+    static func run<Result: Sendable>(
+        on queue: OperationQueue = copyUpQueue, _ work: @escaping @Sendable () -> Result
+    ) async -> Result {
+        await withCheckedContinuation { continuation in
+            queue.addOperation { continuation.resume(returning: work()) }
+        }
+    }
+
     /// True when the volume holds nothing but what a freshly formatted EXT4 image
     /// always carries. Copy-up applies to empty volumes only: Docker leaves a
     /// volume that already has contents alone.

@@ -606,7 +606,7 @@ extension ContainerCreateRoute {
             var resolvedMounts: [Filesystem] = []
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
-            var copyUpCandidates: [(source: String, destination: String)] = []
+            var copyUpCandidates: [CopyUpCandidate] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -846,6 +846,11 @@ extension ContainerCreateRoute {
 
                 do {
                     let containerClient = ContainerClient()
+                    let needsCopyUp = !copyUpCandidates.isEmpty
+                    let containerId = containerConfiguration.id
+                    // Registered before the container exists, so a start by name cannot slip in first.
+                    if needsCopyUp { PendingCopyUps.shared.begin(containerId: containerId) }
+                    defer { if needsCopyUp { PendingCopyUps.shared.finish(containerId: containerId) } }
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
@@ -874,7 +879,7 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
-                    ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
+                    await ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
                     // Docker Engine answers a duplicate name with 409 Conflict. Clients such as Testcontainers
@@ -1179,23 +1184,37 @@ extension ContainerCreateRoute {
         }
     }
 
+    typealias CopyUpCandidate = (source: String, destination: String)
+
     /// Docker's copy-up: an empty named volume mounted over a path the image
     /// populates takes that path's contents, ownership and permissions. Runs once
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
     static func populateEmptyVolumes(
-        _ candidates: [(source: String, destination: String)],
+        _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
+        appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
+        logger: Logger,
+        queue: OperationQueue = VolumeCopyUp.copyUpQueue,
+        copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
+    ) async {
+        let currentRootfs: @Sendable () -> URL? = {
+            VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
+        }
+        guard !candidates.isEmpty, let rootfs = currentRootfs() else { return }
+        await VolumeCopyUp.run(on: queue) {
+            let wasDeletedOrReplaced = currentRootfs() != rootfs
+            guard !wasDeletedOrReplaced else { return }
+            copyUp(candidates, rootfs, logger)
+        }
+    }
+
+    static func copyUpBlocking(
+        _ candidates: [CopyUpCandidate],
+        fromRootfs rootfs: URL,
         logger: Logger
     ) {
-        guard !candidates.isEmpty else { return }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
-        guard
-            let rootfs = VolumeCopyUp.imageFilesystem(
-                containerId: container.id, appSupportPath: appSupport)
-        else { return }
-
         for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
             do {
                 try VolumeCopyUp.populate(

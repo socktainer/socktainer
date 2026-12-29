@@ -1,3 +1,4 @@
+import ContainerResource
 import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
@@ -178,6 +179,183 @@ final class VolumeCopyUpTests {
         #expect(try reader.readFile(at: FilePath("/second.txt")) == Data("shared\n".utf8))
     }
 
+    @Test("copy-up work runs on its own dispatch queue, off the cooperative thread pool")
+    func populatesVolumesOnCopyUpQueue() async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+
+        await confirmation("copy-up ran on its own queue") { ranOnCopyUpQueue in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, appSupportPath: fixture.directory, logger: logger,
+                copyUp: { _, _, _ in
+                    let queueLabel = String(cString: __dispatch_queue_get_label(nil))
+                    if queueLabel == VolumeCopyUp.copyUpQueueLabel { ranOnCopyUpQueue() }
+                })
+        }
+    }
+
+    @Test("a create waits for its copy-up to finish")
+    func waitsForCopyUpToFinish() async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+
+        await confirmation("copy-up finished before the create went on") { copyUpFinished in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, appSupportPath: fixture.directory, logger: logger,
+                copyUp: { _, _, _ in
+                    Thread.sleep(forTimeInterval: 0.2)
+                    copyUpFinished()
+                })
+        }
+    }
+
+    @Test("copy-ups of concurrent creates run in parallel")
+    func runsConcurrentCopyUpsInParallel() async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+        let logger = logger
+        let firstStarted = DispatchSemaphore(value: 0)
+        let secondStarted = DispatchSemaphore(value: 0)
+
+        await confirmation("each copy-up saw the other one running", expectedCount: 2) { sawOtherRunning in
+            await withTaskGroup(of: Void.self) { creates in
+                for (started, otherStarted) in [(firstStarted, secondStarted), (secondStarted, firstStarted)] {
+                    creates.addTask {
+                        await ContainerCreateRoute.populateEmptyVolumes(
+                            [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                            for: container, appSupportPath: fixture.directory, logger: logger,
+                            copyUp: { _, _, _ in
+                                started.signal()
+                                if otherStarted.wait(timeout: .now() + 10) == .success { sawOtherRunning() }
+                            })
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("no more copy-ups run at once than the limit allows")
+    func capsConcurrentCopyUps() async {
+        let running = RunningPeak()
+
+        await withTaskGroup(of: Void.self) { creates in
+            for _ in 0..<(VolumeCopyUp.maxConcurrentCopyUps * 3) {
+                creates.addTask {
+                    await VolumeCopyUp.run {
+                        running.enter()
+                        Thread.sleep(forTimeInterval: 0.05)
+                        running.leave()
+                    }
+                }
+            }
+        }
+
+        #expect(running.peak <= VolumeCopyUp.maxConcurrentCopyUps)
+    }
+
+    enum ContainerChange: CaseIterable {
+        case none, deleted, replaced
+
+        var expectedCopyUps: Int { self == .none ? 1 : 0 }
+    }
+
+    @Test(
+        "a queued copy-up is skipped when its container is deleted or replaced meanwhile",
+        .timeLimit(.minutes(1)), arguments: ContainerChange.allCases)
+    func skipsQueuedCopyUpOfGoneContainer(change: ContainerChange) async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+        let logger = logger
+        let queue = OperationQueue()
+        queue.isSuspended = true
+
+        try await confirmation("copy-up ran", expectedCount: change.expectedCopyUps) { copyUpRan in
+            async let create: Void = ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, appSupportPath: fixture.directory, logger: logger, queue: queue,
+                copyUp: { _, _, _ in copyUpRan() })
+            defer { queue.isSuspended = false }
+
+            while queue.operationCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+            switch change {
+            case .none: break
+            case .deleted: try fixture.deleteContainer(container.id)
+            case .replaced: try fixture.replaceRootfs(ofContainer: container.id)
+            }
+            queue.isSuspended = false
+            await create
+        }
+    }
+
+    @Test("a create without copy-up candidates never schedules copy-up work")
+    func skipsCopyUpWithoutCandidates() async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+
+        await confirmation("copy-up skipped", expectedCount: 0) { copyUpRan in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [], for: container, appSupportPath: fixture.directory, logger: logger,
+                copyUp: { _, _, _ in copyUpRan() })
+        }
+    }
+
+    @Test("a create whose image filesystem cannot be found never schedules copy-up work")
+    func skipsCopyUpWithoutImageFilesystem() async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+
+        await confirmation("copy-up skipped", expectedCount: 0) { copyUpRan in
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: "/volumes/pgdata.img", destination: "/var/lib/postgresql/data")],
+                for: container, appSupportPath: fixture.directory, logger: logger,
+                copyUp: { _, _, _ in copyUpRan() })
+        }
+    }
+
+    @Test("a volume that already holds data is left untouched")
+    func leavesPopulatedVolumeUntouched() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makePostgresRootfs()
+        try fixture.makeVolume(holding: "existing database\n", at: "/PG_VERSION")
+        let before = try Data(contentsOf: fixture.volume)
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data")],
+            fromRootfs: fixture.rootfs, logger: logger)
+
+        #expect(try Data(contentsOf: fixture.volume) == before)
+    }
+
+    @Test("a volume that cannot be prepared does not keep the next one from being filled")
+    func fillsRemainingVolumesAfterFailure() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makePostgresRootfs()
+        try fixture.makeVolume()
+        let unwritableVolume = try fixture.makeVolumeInReadOnlyDirectory()
+        defer { fixture.restoreWriteAccess(around: unwritableVolume) }
+
+        ContainerCreateRoute.copyUpBlocking(
+            [
+                (source: unwritableVolume.path, destination: "/data"),
+                (source: fixture.volume.path, destination: "/data"),
+            ],
+            fromRootfs: fixture.rootfs, logger: logger)
+
+        #expect(VolumeCopyUp.isEmpty(volumeImagePath: unwritableVolume.path))
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        #expect(try reader.readFile(at: FilePath("/PG_VERSION")) == Data("17\n".utf8))
+    }
+
     @Test("an image with nothing at the mount path still yields a usable volume")
     func handlesMissingSourcePath() throws {
         let fixture = CopyUpFixture()
@@ -282,6 +460,59 @@ private struct CopyUpFixture {
         try formatter.close()
     }
 
+    func makeVolume(holding contents: String, at path: String) throws {
+        let formatter = try EXT4.Formatter(FilePath(volume.path), blockSize: 4096, minDiskSize: 8 * 1024 * 1024)
+        try writeFile(formatter, path, contents, mode: 0o600)
+        try formatter.close()
+    }
+
+    func makeVolumeInReadOnlyDirectory() throws -> URL {
+        let readOnlyDirectory = directory.appendingPathComponent("read-only")
+        try FileManager.default.createDirectory(at: readOnlyDirectory, withIntermediateDirectories: true)
+        let volume = readOnlyDirectory.appendingPathComponent("volume.img")
+        try Self.formatEmptyVolume(at: volume, size: 8 * 1024 * 1024)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDirectory.path)
+        return volume
+    }
+
+    func restoreWriteAccess(around volume: URL) {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: volume.deletingLastPathComponent().path)
+    }
+
+    func makePostgresRootfs() throws {
+        try makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o700))
+            try writeFile(formatter, "/data/PG_VERSION", "17\n", mode: 0o600)
+        }
+    }
+
+    func makeContainerWithRootfs() throws -> ContainerSnapshot {
+        let container = try makeContainerSnapshot(nativeId: "postgres", networks: [], labels: [:])
+        try makePostgresRootfs()
+        try registerRootfs(rootfs, forContainer: container.id)
+        return container
+    }
+
+    func deleteContainer(_ containerId: String) throws {
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("containers/\(containerId)"))
+    }
+
+    func replaceRootfs(ofContainer containerId: String) throws {
+        let replacement = directory.appendingPathComponent("replacement-rootfs.ext4")
+        try Data().write(to: replacement)
+        try registerRootfs(replacement, forContainer: containerId)
+    }
+
+    /// Mirrors the file Apple Container writes at create time to say where the image's filesystem is.
+    private func registerRootfs(_ rootfs: URL, forContainer containerId: String) throws {
+        let containerDirectory = directory.appendingPathComponent("containers/\(containerId)")
+        try FileManager.default.createDirectory(at: containerDirectory, withIntermediateDirectories: true)
+        let configuration = ["containerRootFilesystem": ["source": rootfs.path]]
+        try JSONEncoder().encode(configuration)
+            .write(to: containerDirectory.appendingPathComponent("runtime-configuration.json"))
+    }
+
     func makeRootfs(_ build: (EXT4.Formatter) throws -> Void) throws {
         let formatter = try EXT4.Formatter(FilePath(rootfs.path), blockSize: 4096, minDiskSize: 32 * 1024 * 1024)
         try build(formatter)
@@ -320,6 +551,25 @@ private final class ReadCounter: @unchecked Sendable {
 
     func increment() {
         lock.withLock { value += 1 }
+    }
+}
+
+private final class RunningPeak: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = 0
+    private var highest = 0
+
+    var peak: Int { lock.withLock { highest } }
+
+    func enter() {
+        lock.withLock {
+            running += 1
+            highest = max(highest, running)
+        }
+    }
+
+    func leave() {
+        lock.withLock { running -= 1 }
     }
 }
 

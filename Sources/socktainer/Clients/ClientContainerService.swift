@@ -405,6 +405,7 @@ struct ClientContainerService: ClientContainerProtocol {
             return
         }
 
+        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
         try await VMLifecycleAdmission.shared.withSlot {
             try await self.startInternal(container: container)
         }
@@ -422,7 +423,11 @@ struct ClientContainerService: ClientContainerProtocol {
     func prepareForStart(container: ContainerSnapshot) async throws {
         let staged = try await PreStartInjectionStore.shared.mounts(containerId: container.id)
         guard !staged.isEmpty else { return }
+        try await rebuild(container: container, staged: staged)
+    }
 
+    func rebuild(container: ContainerSnapshot, staged: [Filesystem]) async throws {
+        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
         try await Self.preStartInjectionAdmission.withSlot {
             // Docker can issue /start while attach is preparing the same container.
             // Refresh under the gate so a stale snapshot cannot recreate it twice.
@@ -646,6 +651,7 @@ struct ClientContainerService: ClientContainerProtocol {
             await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
         }
 
+        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
         // Hold a single slot across stop+start: acquiring separately would let other queued
         // work run in between, leaving the container stopped longer than necessary.
         try await VMLifecycleAdmission.shared.withSlot {
@@ -719,6 +725,9 @@ struct ClientContainerService: ClientContainerProtocol {
         let newId = ContainerNameUtility.sanitize(newName)
         guard ManagedContainer.nameValid(newId) else {
             throw ClientContainerError.invalidName(newName)
+        }
+        if let container = try await getContainer(id: id) {
+            await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
         }
         try await Self.preStartInjectionAdmission.withSlot {
             guard let container = try await self.getContainerWithoutPreparationWait(id: id) else {
