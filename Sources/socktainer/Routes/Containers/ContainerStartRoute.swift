@@ -68,17 +68,16 @@ extension ContainerStartRoute {
                 }
 
             } catch {
-                // Check if error indicates container is already running/bootstrapped
-                let errorMessage = error.localizedDescription
-                let isAlreadyRunning =
-                    errorMessage.contains("booted") || errorMessage.contains("expected to be in created state") || errorMessage.contains("invalidState")
-                    || errorMessage.contains("already running")
+                // Started anyway: by another request that won the race, or despite the error
+                // (`handleFailedStart` returns false when the container is running).
+                var isAlreadyRunning = isBenignStartRace(error)
+                if !isAlreadyRunning, let container = preStartSnapshot {
+                    isAlreadyRunning = await !ContainerStartRoute.handleFailedStart(
+                        container: container, error: error, client: client, req: req)
+                }
 
                 guard isAlreadyRunning else {
                     req.logger.error("Failed to start container \(id): \(error)")
-                    if let container = preStartSnapshot {
-                        await ContainerStartRoute.handleFailedStart(container: container, error: error, client: client, req: req)
-                    }
                     throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
