@@ -9,6 +9,7 @@ public enum UnixSocketError: Error, CustomStringConvertible {
     case socketDirectoryGrantsAccess(directory: String)
     case notASocket(path: String)
     case socketInUse(path: String)
+    case socketCheckFailed(path: String, reason: String)
 
     public var description: String {
         switch self {
@@ -30,6 +31,8 @@ public enum UnixSocketError: Error, CustomStringConvertible {
             return "\(path) already exists and is not a socket: not replacing it"
         case .socketInUse(let path):
             return "another process, probably another socktainer, is serving on \(path): stop it, or use another path (--socket-path)"
+        case .socketCheckFailed(let path, let reason):
+            return "cannot tell whether a process is serving on \(path) (\(reason)): not replacing it, remove it if none is"
         }
     }
 }
@@ -120,7 +123,7 @@ func prepareUnixSocket(for app: Application, socketPath: String, isDefaultPath: 
         try requireOwnerOnlyDirectory(at: socketDirectory)
     }
 
-    guard !isSocketInUse(at: socketPath) else {
+    guard try !isSocketInUse(at: socketPath) else {
         throw UnixSocketError.socketInUse(path: socketPath)
     }
     if isDefaultPath {
@@ -146,21 +149,31 @@ func restrictDirectoryToOwner(at path: String) throws {
     }
 }
 
-/// Whether a process accepts connections on the socket at `path`: one left by a process that
-/// is gone refuses them.
-func isSocketInUse(at path: String) -> Bool {
+/// Whether a process accepts connections on the socket at `path`. Only a refused connection
+/// tells that the process it was bound by is gone: throws when the check fails otherwise,
+/// rather than have a socket in use removed.
+func isSocketInUse(at path: String) throws -> Bool {
+    func checkFailed(_ code: Int32) -> UnixSocketError {
+        .socketCheckFailed(path: path, reason: String(cString: strerror(code)))
+    }
+    // Too long for any process to be serving on it.
+    guard path.utf8.count <= maxUnixSocketPathBytes else { return false }
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
-    guard path.utf8.count <= maxUnixSocketPathBytes else { return false }
     withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return false }
+    guard fd >= 0 else { throw checkFailed(errno) }
     defer { close(fd) }
-    return withUnsafePointer(to: &address) {
+    let connected = withUnsafePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
         }
     }
+    if connected == 0 { return true }
+    let code = errno
+    // ENOTSOCK: a file or directory, which the caller deals with.
+    guard code == ECONNREFUSED || code == ENOENT || code == ENOTSOCK else { throw checkFailed(code) }
+    return false
 }
 
 /// Removes the socket left at `path`, if any. Throws when anything else is there: a custom

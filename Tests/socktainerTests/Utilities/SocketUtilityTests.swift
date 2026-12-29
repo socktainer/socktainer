@@ -265,7 +265,27 @@ struct CustomSocketDirectoryTests {
             }
             #expect(app.controlSocketPath == nil)
         }
-        #expect(isSocketInUse(at: socketPath))
+        #expect(try isSocketInUse(at: socketPath))
+    }
+
+    @Test("A socket that cannot be checked is refused, and left as it is", arguments: [true, false])
+    func refusesUncheckableSocket(isDefaultPath: Bool) async throws {
+        let directory = makeShortTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let socketPath = "\(directory)/api.sock"
+        // In use, but a stream connection to it fails with EPROTOTYPE, not ECONNREFUSED.
+        let fd = try bindSocket(at: socketPath, type: SOCK_DGRAM)
+        defer { close(fd) }
+
+        try await withApp { app in
+            #expect {
+                try prepareUnixSocket(for: app, socketPath: socketPath, isDefaultPath: isDefaultPath)
+            } throws: {
+                if case UnixSocketError.socketCheckFailed(path: socketPath, reason: _) = $0 { true } else { false }
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: socketPath))
     }
 
     @Test("A directory or file at the socket path is refused, and left as it is", arguments: [true, false])
