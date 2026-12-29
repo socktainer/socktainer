@@ -295,13 +295,14 @@ struct CustomSocketDirectoryTests {
         #expect(throws: UnixSocketError.self) { try requireOwnerOnlyDirectory(at: directory) }
     }
 
-    @Test("A directory created with an inherited access grant is refused")
+    @Test("A directory created with an inherited access grant is refused, and not left behind")
     func checksInheritedAccessControlList() throws {
         let parent = makeShortTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: parent) }
         try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-        try chmod("+a", "everyone allow search,directory_inherit", parent)
-        #expect(throws: UnixSocketError.self) { try requireOwnerOnlyDirectory(at: "\(parent)/new") }
+        try chmod("+a", "everyone allow search,file_inherit,directory_inherit", parent)
+        #expect(throws: UnixSocketError.self) { try requireOwnerOnlyDirectory(at: "\(parent)/new/nested") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent) == [])
     }
 
     @Test("A missing custom socket directory is created owner-only, and the bound path recorded")

@@ -184,8 +184,18 @@ func removeStaleSocket(at path: String) throws {
 func requireOwnerOnlyDirectory(at path: String) throws {
     let fileManager = FileManager.default
     guard fileManager.fileExists(atPath: path) else {
+        var missing = [path]
+        while let parent = missing.last.map({ ($0 as NSString).deletingLastPathComponent }), !fileManager.fileExists(atPath: parent) {
+            missing.append(parent)
+        }
         try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try requireNoAccessGrants(at: path)
+        do {
+            try requireNoAccessGrants(at: path)
+        } catch {
+            // Leave nothing behind; rmdir keeps a directory something was put in meanwhile.
+            missing.forEach { rmdir($0) }
+            throw error
+        }
         return
     }
     // stat, not attributesOfItem, which reports a symlink's own mode (/tmp is one on macOS).
