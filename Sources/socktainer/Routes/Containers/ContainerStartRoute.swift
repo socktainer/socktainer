@@ -67,6 +67,8 @@ extension ContainerStartRoute {
                     req.logger.debug("Started container \(id)")
                 }
 
+            } catch ClientContainerError.removedBeforeStart {
+                throw Abort(.notFound, reason: "No such container: \(id)")
             } catch {
                 // Started anyway: by another request that won the race, or despite the error
                 // (`handleFailedStart` finds the container running).
@@ -398,6 +400,10 @@ extension ContainerStartRoute {
                 // ended the previous run, whose observer keeps the claim it broadcast under, so
                 // this must not join it — every restart after the first would go unreported.
                 restartedEpoch = await DieEventOwnership.shared.beginRestartedRun(id: nativeId)
+            } catch ClientContainerError.removedBeforeStart {
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                logger.info("restart-policy: aborting restart for \(nativeId) — it was removed meanwhile")
+                return
             } catch {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")

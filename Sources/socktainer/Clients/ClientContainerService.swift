@@ -194,6 +194,9 @@ protocol ClientContainerProtocol: Sendable {
 enum ClientContainerError: Error {
     case notFound(id: String)
     case notRunning(id: String)
+    /// The container was removed, and maybe replaced under the same name, before its start
+    /// or restart got its turn. Whatever holds the name now must be left alone.
+    case removedBeforeStart(id: String)
     /// A restart whose start failed; `stopped`: it stopped a running container first.
     case startFailed(underlying: any Error, stopped: Bool)
     case ambiguousId(reference: String, matches: [String])
@@ -450,9 +453,27 @@ struct ClientContainerService: ClientContainerProtocol {
             return
         }
 
-        try await PendingCopyUps.shared.duringStart(containerId: container.id) {
-            try await VMLifecycleAdmission.shared.withSlot {
-                try await self.startInternal(container: container)
+        try await Self.whenItsTurnToStart(container, lookup: { try await self.getContainer(id: $0) }) { current in
+            try await self.startInternal(container: current)
+        }
+    }
+
+    /// Runs `start` once the container's copy-up is done and a VM slot is free, unless it was
+    /// removed meanwhile: a container created again under the same name has the same native id.
+    static func whenItsTurnToStart(
+        _ container: ContainerSnapshot,
+        copyUps: PendingCopyUps = .shared,
+        admission: VMLifecycleAdmission = .shared,
+        lookup: @Sendable (String) async throws -> ContainerSnapshot?,
+        _ start: @Sendable (ContainerSnapshot) async throws -> Void
+    ) async throws {
+        let hexId = DockerContainerID.hexId(for: container)
+        try await copyUps.duringStart(containerId: container.id) {
+            try await admission.withSlot {
+                guard let current = try await lookup(container.id), DockerContainerID.hexId(for: current) == hexId else {
+                    throw ClientContainerError.removedBeforeStart(id: container.id)
+                }
+                try await start(current)
             }
         }
     }
@@ -539,20 +560,21 @@ struct ClientContainerService: ClientContainerProtocol {
             guard current.status == .stopped, current.startedDate == nil else {
                 throw ClientArchiveError.operationFailed(message: "container \(container.id) started while the copy was prepared")
             }
+            let configuration = pinningCreation(current)
             let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             try await client.withClient { try await $0.delete(id: container.id, force: true) }
             do {
                 try await client.withClient {
                     try await $0.create(
-                        configuration: current.configuration,
+                        configuration: configuration,
                         options: ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs),
                         kernel: kernel)
                 }
             } catch {
                 do {
                     try await client.withClient {
-                        try await $0.create(configuration: current.configuration, options: recorded, kernel: kernel)
+                        try await $0.create(configuration: configuration, options: recorded, kernel: kernel)
                     }
                 } catch {
                     throw ClientContainerError.notFound(id: container.id)
@@ -570,8 +592,22 @@ struct ClientContainerService: ClientContainerProtocol {
             rootFsOverride: ContainerRootfs.shared.override(containerId: containerId))
     }
 
-    private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
+    /// `container`'s configuration with its creation time in a label: without it, the time is
+    /// read from the container's directory, which a rebuild replaces, and its Docker id with it.
+    static func pinningCreation(
+        _ container: ContainerSnapshot,
+        creationDate: (ContainerSnapshot) -> Date? = AppleContainerTimestampResolver.containerCreationDate
+    ) -> ContainerConfiguration {
         var configuration = container.configuration
+        let label = AppleContainerTimestampResolver.legacyCreationTimestampLabel
+        if configuration.labels[label] == nil, let created = creationDate(container) {
+            configuration.labels[label] = String(created.timeIntervalSince1970)
+        }
+        return configuration
+    }
+
+    private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
+        var configuration = Self.pinningCreation(container)
         guard let mounts = Self.mountsWithPreStartInjections(configuration.mounts, staged: staged) else { return }
         configuration.mounts = mounts
         let rebuilt = configuration
@@ -750,18 +786,16 @@ struct ClientContainerService: ClientContainerProtocol {
             await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
         }
 
-        try await PendingCopyUps.shared.duringStart(containerId: container.id) {
-            // Hold a single slot across stop+start: acquiring separately would let other queued
-            // work run in between, leaving the container stopped longer than necessary.
-            try await VMLifecycleAdmission.shared.withSlot {
-                if wasRunning {
-                    try await self.stopInternal(container: container, signal: signal, timeout: timeout)
-                }
-                do {
-                    try await self.startInternal(container: container)
-                } catch {
-                    throw ClientContainerError.startFailed(underlying: error, stopped: wasRunning)
-                }
+        // Hold a single slot across stop+start: acquiring separately would let other queued
+        // work run in between, leaving the container stopped longer than necessary.
+        try await Self.whenItsTurnToStart(container, lookup: { try await self.getContainer(id: $0) }) { current in
+            if wasRunning {
+                try await self.stopInternal(container: current, signal: signal, timeout: timeout)
+            }
+            do {
+                try await self.startInternal(container: current)
+            } catch {
+                throw ClientContainerError.startFailed(underlying: error, stopped: wasRunning)
             }
         }
     }
@@ -845,16 +879,7 @@ struct ClientContainerService: ClientContainerProtocol {
             }
 
             // Keep the Docker id: clients hold it across the rename (Compose starts by it).
-            // Pin the creation time too: without the label it is read from the
-            // container's directory, which the rebuild replaces.
-            var original = container.configuration
-            let timestampLabel = AppleContainerTimestampResolver.legacyCreationTimestampLabel
-            if original.labels[timestampLabel] == nil,
-                let created = AppleContainerTimestampResolver.containerCreationDate(container)
-            {
-                original.labels[timestampLabel] = String(created.timeIntervalSince1970)
-            }
-            let restore = original
+            let original = Self.pinningCreation(container)
             var configuration = original
             configuration.id = newId
             configuration.labels[DockerContainerID.idSeedLabel] = original.labels[DockerContainerID.idSeedLabel] ?? oldId
@@ -882,7 +907,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 try? await PreStartInjectionStore.shared.move(from: newId, to: oldId)
                 do {
                     try await self.containerClient.withClient {
-                        try await $0.create(configuration: restore, options: options, kernel: kernel)
+                        try await $0.create(configuration: original, options: options, kernel: kernel)
                     }
                 } catch {
                     throw ClientContainerError.notFound(id: oldId)

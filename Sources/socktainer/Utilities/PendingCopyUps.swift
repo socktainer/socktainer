@@ -10,9 +10,13 @@ final class PendingCopyUps: @unchecked Sendable {
     private var creates: [String: Int] = [:]
     private var starts: [String: Int] = [:]
     private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var startWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
-    func begin(containerId: String) {
-        lock.withLock { creates[containerId, default: 0] += 1 }
+    /// Waits for a start under the same name, which may be of a container removed since.
+    func begin(containerId: String) async {
+        while !beginUnlessStarting(containerId: containerId) {
+            await waitUntilStarted(containerId: containerId)
+        }
     }
 
     /// False when the container is starting: its guest may already have the old image open.
@@ -53,17 +57,30 @@ final class PendingCopyUps: @unchecked Sendable {
     }
 
     private func finishStart(containerId: String) {
-        lock.withLock {
+        let released = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             guard let remaining = starts[containerId], remaining > 1 else {
                 starts[containerId] = nil
-                return
+                return startWaiters.removeValue(forKey: containerId) ?? []
             }
             starts[containerId] = remaining - 1
+            return []
         }
+        released.forEach { $0.resume() }
     }
 
     func hasWaiters(containerId: String) -> Bool {
-        lock.withLock { waiters[containerId] != nil }
+        lock.withLock { waiters[containerId] != nil || startWaiters[containerId] != nil }
+    }
+
+    private func waitUntilStarted(containerId: String) async {
+        await withCheckedContinuation { continuation in
+            let isStarting = lock.withLock {
+                guard starts[containerId] != nil else { return false }
+                startWaiters[containerId, default: []].append(continuation)
+                return true
+            }
+            if !isStarting { continuation.resume() }
+        }
     }
 
     func waitUntilFinished(containerId: String) async {

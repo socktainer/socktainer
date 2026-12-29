@@ -45,8 +45,8 @@ struct PendingCopyUpsTests {
     @Test("a copy-up holds back only its own container")
     func otherContainersStartFreely() async throws {
         let copyUps = PendingCopyUps()
-        copyUps.begin(containerId: "postgres")
-        copyUps.begin(containerId: "redis")
+        await copyUps.begin(containerId: "postgres")
+        await copyUps.begin(containerId: "redis")
         copyUps.finish(containerId: "redis")
 
         let isFinished = OSAllocatedUnfairLock(initialState: false)
@@ -65,8 +65,8 @@ struct PendingCopyUpsTests {
     @Test("a second create on the same name does not end the wait for the first")
     func waitsForEveryCreateOnTheSameName() async throws {
         let copyUps = PendingCopyUps()
-        copyUps.begin(containerId: "postgres")
-        copyUps.begin(containerId: "postgres")
+        await copyUps.begin(containerId: "postgres")
+        await copyUps.begin(containerId: "postgres")
 
         async let start: Void = copyUps.waitUntilFinished(containerId: "postgres")
         while !copyUps.hasWaiters(containerId: "postgres") { await Task.yield() }
@@ -93,11 +93,30 @@ struct PendingCopyUpsTests {
         #expect(copyUps.beginUnlessStarting(containerId: "redis"))
     }
 
+    @Test("a create waits for a start under the same name before filling its volumes")
+    func createWaitsForStartOnTheSameName() async throws {
+        let copyUps = PendingCopyUps()
+        let isRegistered = OSAllocatedUnfairLock(initialState: false)
+
+        let create = await copyUps.duringStart(containerId: "postgres") {
+            let create = Task {
+                await copyUps.begin(containerId: "postgres")
+                isRegistered.withLock { $0 = true }
+            }
+            while !copyUps.hasWaiters(containerId: "postgres"), !isRegistered.withLock({ $0 }) { await Task.yield() }
+            #expect(!isRegistered.withLock { $0 })
+            return create
+        }
+
+        await create.value
+        #expect(isRegistered.withLock { $0 })
+    }
+
     private func isHeldBack(
         containerId: String, by copyUps: PendingCopyUps, _ action: @escaping @Sendable () async -> Void
     ) async throws -> Bool {
         let isDone = OSAllocatedUnfairLock(initialState: false)
-        copyUps.begin(containerId: containerId)
+        await copyUps.begin(containerId: containerId)
         async let running: Void = {
             await action()
             isDone.withLock { $0 = true }
