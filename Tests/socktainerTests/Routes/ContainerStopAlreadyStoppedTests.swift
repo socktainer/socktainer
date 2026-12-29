@@ -52,6 +52,35 @@ struct ContainerStopAlreadyStoppedTests {
         #expect(observed == nil, "A 304 must not emit a stop event")
     }
 
+    @Test("Stopping a container in restart backoff cancels the restart and returns 204")
+    func stopCancelsPendingRestart() async throws {
+        let id = "backoff-ctr-\(UUID().uuidString)"
+        let log = CallLog()
+        let snapshot = Self.snapshot(id: id, status: .stopped)
+        let mock = RecordingStopMock(snapshot: snapshot, log: log)
+        await ContainerRestartState.shared.markPendingRestart(id: id)
+        defer { Task { await ContainerRestartState.shared.reset(id: id) } }
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerStopRoute(client: mock))
+
+            try await app.testing().test(.POST, "/v1.51/containers/\(id)/stop") { res async in
+                #expect(res.status == .noContent)
+            }
+        }
+
+        #expect(await log.calls.isEmpty, "There is no VM to stop; only the pending restart is cancelled")
+        #expect(await ContainerRestartState.shared.isPendingRestart(id: id) == false)
+        #expect(
+            await ContainerRestartState.shared.consumeExplicitlyStopped(id: id),
+            "The backoff task must see an explicit stop so it gives up")
+        await RestartPolicyOverrideStore.shared.remove(id: DockerContainerID.hexId(for: snapshot))
+    }
+
     @Test("Stopping a running container returns 204 and stops it")
     func runningStops() async throws {
         let log = CallLog()

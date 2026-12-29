@@ -47,6 +47,16 @@ actor ContainerRestartState {
         pendingRestart.contains(id)
     }
 
+    /// Cancels a restart the policy scheduled but hasn't run yet (the container is in its
+    /// backoff sleep). Moby counts a restarting container as running, so a stop or kill
+    /// landing now must win: the backoff task sees the explicit stop and gives up.
+    /// Returns false when no restart was pending.
+    func cancelPendingRestart(id: String) -> Bool {
+        guard pendingRestart.remove(id) != nil else { return false }
+        explicitlyStopped.insert(id)
+        return true
+    }
+
     func nextBackoffDelayNanoseconds(id: String, ranAtLeast10Seconds: Bool) -> UInt64 {
         let next = RestartPolicyManager.nextBackoffMillis(current: backoffMillis[id] ?? 0, ranAtLeast10Seconds: ranAtLeast10Seconds)
         backoffMillis[id] = next

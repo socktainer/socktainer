@@ -27,13 +27,24 @@ extension ContainerStopRoute {
 
             // Docker Engine API: stopping an already-stopped container is a 304
             // Not Modified with no stop/die event (moby's containerStop returns
-            // containerNotModifiedError when !ctr.IsRunning()).
-            if snapshot?.status == .stopped {
-                return .notModified
+            // containerNotModifiedError when !ctr.IsRunning()). A container waiting out
+            // its restart-policy backoff is stopped too, but moby reports it as restarting
+            // and counts it as running, so there a stop cancels the pending restart.
+            var cancelledRestart = false
+            if let snapshot, snapshot.status == .stopped {
+                guard await ContainerRestartState.shared.cancelPendingRestart(id: snapshot.id) else {
+                    return .notModified
+                }
+                let hexId = DockerContainerID.hexId(for: snapshot)
+                try? await RestartPolicyOverrideStore.shared.recordStopIntent(id: hexId, hasStarted: true)
+                try? await RestartPolicyOverrideStore.shared.recordStopped(id: hexId)
+                cancelledRestart = true
             }
 
             do {
-                try await client.stop(id: id, signal: signal, timeout: timeout)
+                if !cancelledRestart {
+                    try await client.stop(id: id, signal: signal, timeout: timeout)
+                }
             } catch ClientContainerError.notFound {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
