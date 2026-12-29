@@ -58,7 +58,7 @@ enum StateDirectory {
 final class StateDirectoryLock {
     static let fileName = "socktainer.lock"
 
-    private let fd: Int32
+    let fd: Int32
 
     /// Throws `StateDirectoryError.inUse` when another instance holds `directory`, which is
     /// created if missing (Apple Container's, before its service first ran).
@@ -79,6 +79,9 @@ final class StateDirectoryLock {
     }
 
     deinit {
+        // Closing alone would leave it held by a child process being spawned at this moment,
+        // which has a copy of the descriptor until it executes its program.
+        flock(fd, LOCK_UN)
         close(fd)
     }
 }

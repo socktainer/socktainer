@@ -82,22 +82,12 @@ struct StateDirectoryTests {
         _ = try StateDirectoryLock(directory)
     }
 
-    @Test("A child process does not keep the state directory held")
+    @Test("Child processes do not inherit the lock, which would outlive an instance that crashed")
     func lockIsNotInherited() throws {
         let directory = URL(fileURLWithPath: "/tmp/skt-lock-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: directory) }
-        var held: StateDirectoryLock? = try StateDirectoryLock(directory)
-        var child = pid_t()
-        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("30"), nil]
-        defer { arguments.forEach { free($0) } }
-        try #require(posix_spawn(&child, "/bin/sleep", nil, nil, &arguments, nil) == 0)
-        defer {
-            kill(child, SIGKILL)
-            waitpid(child, nil, 0)
-        }
-        withExtendedLifetime(held) {}
-        held = nil
-        _ = try StateDirectoryLock(directory)
+        let held = try StateDirectoryLock(directory)
+        #expect(fcntl(held.fd, F_GETFD) & FD_CLOEXEC != 0)
     }
 }
 
