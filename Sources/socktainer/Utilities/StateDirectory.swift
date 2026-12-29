@@ -52,37 +52,21 @@ enum StateDirectory {
     }
 }
 
-/// Holds a state directory for one instance, for as long as this object lives: instances
-/// rewrite the files in it whole from their own memory. The system releases the lock when the
-/// process ends, however it does; the lock file itself is left there.
-final class StateDirectoryLock {
+/// Holds a state directory for one instance, for as long as this value lives (see `FileLock`):
+/// instances rewrite the files in it whole from their own memory.
+struct StateDirectoryLock {
     static let fileName = "socktainer.lock"
 
-    let fd: Int32
+    let lock: FileLock
 
     /// Throws `StateDirectoryError.inUse` when another instance holds `directory`, which is
     /// created if missing (Apple Container's, before its service first ran).
     init(_ directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // O_CLOEXEC: a child process must not keep the lock past this one.
-        let fd = open(directory.appendingPathComponent(Self.fileName).path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            let code = errno
-            close(fd)
-            guard code == EWOULDBLOCK else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        guard let lock = try FileLock(path: directory.appendingPathComponent(Self.fileName).path) else {
             throw StateDirectoryError.inUse(path: directory.path)
         }
-        self.fd = fd
-    }
-
-    deinit {
-        // Closing alone would leave it held by a child process being spawned at this moment,
-        // which has a copy of the descriptor until it executes its program.
-        flock(fd, LOCK_UN)
-        close(fd)
+        self.lock = lock
     }
 }
 

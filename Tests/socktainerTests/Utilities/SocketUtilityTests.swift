@@ -268,6 +268,29 @@ struct CustomSocketDirectoryTests {
         #expect(try isSocketInUse(at: socketPath))
     }
 
+    @Test("A path another instance is starting on is refused until that one shuts down", arguments: [true, false])
+    func refusesPathOfStartingInstance(isDefaultPath: Bool) async throws {
+        let directory = makeShortTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let socketPath = "\(directory)/api.sock"
+
+        // Not serving yet: it only does once the app starts.
+        let starting = try await Application.make(.testing)
+        try prepareUnixSocket(for: starting, socketPath: socketPath, isDefaultPath: isDefaultPath)
+        try await withApp { app in
+            #expect {
+                try prepareUnixSocket(for: app, socketPath: socketPath, isDefaultPath: isDefaultPath)
+            } throws: {
+                if case UnixSocketError.socketInUse(path: socketPath) = $0 { true } else { false }
+            }
+        }
+        try await starting.asyncShutdown()
+
+        try await withApp { app in
+            try prepareUnixSocket(for: app, socketPath: socketPath, isDefaultPath: isDefaultPath)
+        }
+    }
+
     @Test("A socket that cannot be checked is refused, and left as it is", arguments: [true, false])
     func refusesUncheckableSocket(isDefaultPath: Bool) async throws {
         let directory = makeShortTempDirectory()
@@ -306,6 +329,7 @@ struct CustomSocketDirectoryTests {
             }
         }
         #expect(try String(contentsOfFile: content, encoding: .utf8) == "precious")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory) == ["project"])
     }
 
     @Test("An owner-only directory whose access control list lets others in is refused, a deny entry is fine")

@@ -85,6 +85,11 @@ struct ControlSocketPathKey: StorageKey {
     typealias Value = String
 }
 
+/// Holds the API socket's path for this instance until the application shuts down.
+private struct SocketLockKey: StorageKey {
+    typealias Value = FileLock
+}
+
 extension Application {
     /// The path the API socket is bound to, once `prepareUnixSocket(for:socketPath:)` ran.
     var controlSocketPath: String? {
@@ -123,7 +128,13 @@ func prepareUnixSocket(for app: Application, socketPath: String, isDefaultPath: 
         try requireOwnerOnlyDirectory(at: socketDirectory)
     }
 
-    guard try !isSocketInUse(at: socketPath) else {
+    if !isDefaultPath {
+        // Before a lock file is created beside it.
+        _ = try socketExists(at: socketPath)
+    }
+    // The socket is bound much later, once the app is configured: until then, only the lock
+    // tells another instance starting on the same path that it is taken.
+    guard let lock = try FileLock(path: socketPath + ".lock"), try !isSocketInUse(at: socketPath) else {
         throw UnixSocketError.socketInUse(path: socketPath)
     }
     if isDefaultPath {
@@ -138,6 +149,7 @@ func prepareUnixSocket(for app: Application, socketPath: String, isDefaultPath: 
     app.http.server.configuration.port = 0
     app.http.server.configuration.address = .unixDomainSocket(path: socketPath)
     app.storage[ControlSocketPathKey.self] = socketPath
+    app.storage[SocketLockKey.self] = lock
 }
 
 func restrictDirectoryToOwner(at path: String) throws {
@@ -176,17 +188,23 @@ func isSocketInUse(at path: String) throws -> Bool {
     return false
 }
 
-/// Removes the socket left at `path`, if any. Throws when anything else is there: a custom
-/// path may name a file or directory of the user's by mistake.
-func removeStaleSocket(at path: String) throws {
+/// Whether there is a socket at `path`. Throws when anything else is there: a custom path may
+/// name a file or directory of the user's by mistake.
+private func socketExists(at path: String) throws -> Bool {
     var info = stat()
     guard lstat(path, &info) == 0 else {
         guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        return
+        return false
     }
     guard info.st_mode & S_IFMT == S_IFSOCK else {
         throw UnixSocketError.notASocket(path: path)
     }
+    return true
+}
+
+/// Removes the socket left at `path`, if any. Throws when anything else is there.
+func removeStaleSocket(at path: String) throws {
+    guard try socketExists(at: path) else { return }
     guard unlink(path) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }

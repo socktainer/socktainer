@@ -87,7 +87,7 @@ struct StateDirectoryTests {
         let directory = URL(fileURLWithPath: "/tmp/skt-lock-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: directory) }
         let held = try StateDirectoryLock(directory)
-        #expect(fcntl(held.fd, F_GETFD) & FD_CLOEXEC != 0)
+        #expect(fcntl(held.lock.fd, F_GETFD) & FD_CLOEXEC != 0)
     }
 }
 

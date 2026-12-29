@@ -248,8 +248,9 @@ The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to
 users (the docker.sock relay needs it), so its directory is what keeps other users out:
 a missing directory is created owner-only (`0700`), and an existing one open to group or
 other users, through its mode or an access control list, is refused rather than changed.
-Anything but a socket at the path is refused too, and so is a socket another process still
-serves on. Give the socket a directory of its own.
+Anything but a socket at the path is refused too, and so is a socket another instance or
+process serves on (an instance holds a lock beside its socket, `api.sock.lock` here).
+Give the socket a directory of its own.
 Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
 socket.
 
