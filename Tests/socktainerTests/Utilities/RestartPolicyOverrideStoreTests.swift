@@ -375,6 +375,21 @@ struct RestartPolicyOverrideStoreTests {
         #expect(await afterStart.lifecycle(id: "instance")?.lastExitCode == nil)
     }
 
+    @Test("Overrides found on disk are ignored where policies are not enforced")
+    func overridesIgnoredWithoutEnforcement() async throws {
+        let directory = try makeStorageDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = RestartPolicyOverrideStore()
+        try await original.configure(storageDirectory: directory)
+        await original.set(id: "instance", policy: RestartPolicy(Name: "always", MaximumRetryCount: nil))
+        try await original.recordStarted(id: "instance")
+
+        let store = RestartPolicyOverrideStore()
+        try await store.configure(storageDirectory: directory, enforcesPolicies: false)
+        #expect(await store.get(id: "instance") == nil)
+        #expect(await store.lifecycle(id: "instance")?.hasStarted == true)
+    }
+
     @Test("Observing a running instance clears the previous run's exit code")
     func observedRunningClearsStaleExit() async throws {
         let store = RestartPolicyOverrideStore()

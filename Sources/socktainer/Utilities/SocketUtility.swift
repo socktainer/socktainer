@@ -6,6 +6,8 @@ public enum UnixSocketError: Error, CustomStringConvertible {
     case relativeSocketPath(path: String, source: String)
     case socketPathTooLong(path: String, source: String, maxBytes: Int)
     case socketDirectoryNotPrivate(directory: String, permissions: Int)
+    case socketDirectoryGrantsAccess(directory: String)
+    case notASocket(path: String)
 
     public var description: String {
         switch self {
@@ -19,6 +21,12 @@ public enum UnixSocketError: Error, CustomStringConvertible {
             return
                 "The socket's directory \(directory) is open to other users (mode \(String(permissions, radix: 8))): "
                 + "the socket in it is open to all users, so the directory must be owner-only (chmod 700), or not exist yet"
+        case .socketDirectoryGrantsAccess(let directory):
+            return
+                "The socket's directory \(directory) has an access control list that grants access to it: "
+                + "the socket in it is open to all users, so the directory must be owner-only (chmod -N removes the list)"
+        case .notASocket(let path):
+            return "\(path) already exists and is not a socket: not replacing it"
         }
     }
 }
@@ -108,8 +116,12 @@ func prepareUnixSocket(for app: Application, socketPath: String, isDefaultPath: 
         try requireOwnerOnlyDirectory(at: socketDirectory)
     }
 
-    if FileManager.default.fileExists(atPath: socketPath) {
-        try FileManager.default.removeItem(atPath: socketPath)
+    if isDefaultPath {
+        if FileManager.default.fileExists(atPath: socketPath) {
+            try FileManager.default.removeItem(atPath: socketPath)
+        }
+    } else {
+        try removeStaleSocket(at: socketPath)
     }
 
     app.http.server.configuration.hostname = ""
@@ -127,12 +139,29 @@ func restrictDirectoryToOwner(at path: String) throws {
     }
 }
 
-/// Creates `path` owner-only (0700) when missing; throws when it exists open to group or
-/// other users.
+/// Removes the socket left at `path`, if any. Throws when anything else is there: a custom
+/// path may name a file or directory of the user's by mistake.
+func removeStaleSocket(at path: String) throws {
+    var info = stat()
+    guard lstat(path, &info) == 0 else {
+        guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return
+    }
+    guard info.st_mode & S_IFMT == S_IFSOCK else {
+        throw UnixSocketError.notASocket(path: path)
+    }
+    guard unlink(path) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}
+
+/// Creates `path` owner-only (0700) when missing; throws when it is open to group or other
+/// users, through its mode or its access control list (which a new directory may inherit).
 func requireOwnerOnlyDirectory(at path: String) throws {
     let fileManager = FileManager.default
     guard fileManager.fileExists(atPath: path) else {
         try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try requireNoAccessGrants(at: path)
         return
     }
     // stat, not attributesOfItem, which reports a symlink's own mode (/tmp is one on macOS).
@@ -143,6 +172,29 @@ func requireOwnerOnlyDirectory(at path: String) throws {
     let permissions = Int(info.st_mode & 0o7777)
     guard permissions & 0o077 == 0 else {
         throw UnixSocketError.socketDirectoryNotPrivate(directory: path, permissions: permissions)
+    }
+    try requireNoAccessGrants(at: path)
+}
+
+/// Throws when the access control list of `path` grants anything: it applies on top of the
+/// mode, which does not show it. Deny entries are fine, macOS puts one on home directories.
+private func requireNoAccessGrants(at path: String) throws {
+    guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else {
+        // ENOENT: no list, as the directory exists.
+        guard errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return
+    }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    var entry: acl_entry_t?
+    var position = ACL_FIRST_ENTRY
+    while acl_get_entry(acl, Int32(position.rawValue), &entry) == 0 {
+        position = ACL_NEXT_ENTRY
+        var tag = ACL_UNDEFINED_TAG
+        guard acl_get_tag_type(entry, &tag) == 0, tag == ACL_EXTENDED_DENY else {
+            throw UnixSocketError.socketDirectoryGrantsAccess(directory: path)
+        }
     }
 }
 

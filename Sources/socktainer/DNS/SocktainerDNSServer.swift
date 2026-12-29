@@ -223,15 +223,16 @@ final class SocktainerDNSServer: @unchecked Sendable {
     func start(preferredPort: Int = 2054, maxAttempts: Int = 10) -> Int? {
         for offset in 0..<maxAttempts {
             let port = preferredPort + offset
+            guard DNSPort.isValid(port) else { break }
             if let fd = bindSocket(port: port) {
                 lock.withLock { _listeningPort = port }
                 log.info("[dns] listening on 0.0.0.0:\(port)")
                 Thread.detachNewThread { self.serverLoop(fd: fd) }
                 return port
             }
-            log.warning("[dns] port \(port) unavailable, trying \(port + 1)")
+            log.warning("[dns] port \(port) unavailable")
         }
-        log.error("[dns] no available port in \(preferredPort)..<\(preferredPort + maxAttempts)")
+        log.error("[dns] no available port among the \(maxAttempts) from \(preferredPort) on")
         return nil
     }
 

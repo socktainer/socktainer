@@ -244,7 +244,8 @@ SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer --no-docke
 The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to all
 users (the docker.sock relay needs it), so its directory is what keeps other users out:
 a missing directory is created owner-only (`0700`), and an existing one open to group or
-other users is refused rather than changed. Give the socket a directory of its own.
+other users, through its mode or an access control list, is refused rather than changed.
+Anything but a socket at the path is refused too. Give the socket a directory of its own.
 Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
 socket.
 
