@@ -136,6 +136,6 @@ struct ExecExitCodeWaitTests {
         waiter.cancel()
 
         let outcome = await waiter.value
-        #expect(outcome == .timedOut)
+        #expect(outcome == .cancelled)
     }
 }

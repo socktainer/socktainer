@@ -30,6 +30,7 @@ actor ExecManager {
         case exited(Int32)
         case purged
         case timedOut
+        case cancelled
     }
 
     private struct ExitCodeWaiter {
@@ -116,7 +117,8 @@ actor ExecManager {
     ) async -> ExitCodeWaitOutcome {
         guard storage[id] != nil else { return .purged }
         if let code = exitCodes[id] { return .exited(code) }
-        guard timeoutNanoseconds > 0, !Task.isCancelled else { return .timedOut }
+        if Task.isCancelled { return .cancelled }
+        guard timeoutNanoseconds > 0 else { return .timedOut }
 
         let token = UUID()
         return await withTaskCancellationHandler {
@@ -130,7 +132,7 @@ actor ExecManager {
                     return
                 }
                 if Task.isCancelled {
-                    continuation.resume(returning: .timedOut)
+                    continuation.resume(returning: .cancelled)
                     return
                 }
                 let timer = Task.detached { [weak self] in
@@ -142,7 +144,7 @@ actor ExecManager {
                 onWaiterRegistered?()
             }
         } onCancel: {
-            Task { await self.resolveWaiter(id: id, token: token, outcome: .timedOut) }
+            Task { await self.resolveWaiter(id: id, token: token, outcome: .cancelled) }
         }
     }
 
