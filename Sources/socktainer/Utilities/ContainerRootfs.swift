@@ -179,14 +179,14 @@ struct ContainerRootfs: Sendable {
     }
 
     /// For a `--rm` container Apple Container reaps itself, record included. Its exit is
-    /// observed just before that record goes, so a file still referenced is tried again.
+    /// observed just before that record goes, so a file not deleted yet is tried again.
     func releaseReaped(hexId: String, retries: Int = 30, retryDelay: Duration = .milliseconds(100)) async {
         var remaining = Set(
             ownedFiles().filter { Self.hexId(ofOwnedFile: $0) == hexId }.map(\.lastPathComponent))
         var attempt = 0
         while !remaining.isEmpty {
             for file in unreferencedOwnedFiles() where remaining.contains(file.lastPathComponent) {
-                try? FileManager.default.removeItem(at: file)
+                guard (try? FileManager.default.removeItem(at: file)) != nil else { continue }
                 remaining.remove(file.lastPathComponent)
             }
             guard !remaining.isEmpty, attempt < retries, !Task.isCancelled else { return }

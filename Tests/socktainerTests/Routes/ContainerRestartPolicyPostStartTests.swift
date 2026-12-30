@@ -231,6 +231,67 @@ struct ContainerRestartPolicyPostStartTests {
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }
 
+    enum OvertakenStart: CaseIterable {
+        case removed, failed, succeeded
+
+        func end(id: String) throws {
+            switch self {
+            case .removed: throw ClientContainerError.removedBeforeStart(id: id)
+            case .failed: throw MockStartFailure()
+            case .succeeded: return
+            }
+        }
+    }
+
+    @Test("An automatic restart whose start is overtaken keeps the newer run's pending restart", arguments: OvertakenStart.allCases)
+    func overtakenRestartKeepsNewerPendingRestart(_ overtaken: OvertakenStart) async throws {
+        let nativeId = "restart-overtaken-\(overtaken)-ctr"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.94", network: "myapp_default", restartPolicyName: "always"))
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: SocktainerDNSServer())
+
+        await mock.setDuringStart {
+            await Self.beginNewerRunPendingRestart(nativeId: nativeId)
+            try overtaken.end(id: nativeId)
+        }
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        try #require(try await pollUntil(timeoutSeconds: 5) { await mock.startCallCount() == 2 })
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(await ContainerRestartState.shared.isPendingRestart(id: nativeId))
+
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    @Test("An automatic restart overtaken during its backoff keeps the newer run's pending restart")
+    func restartOvertakenDuringBackoffKeepsNewerPendingRestart() async throws {
+        let nativeId = "restart-overtaken-backoff-ctr"
+        let mock = RestartMock(
+            snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.95", network: "myapp_default", restartPolicyName: "always"))
+        try await startWithDNS(mock, nativeId: nativeId, dnsServer: SocktainerDNSServer())
+        for _ in 0..<3 {
+            _ = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(id: nativeId, ranAtLeast10Seconds: false)
+        }
+
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        try #require(try await pollUntil(timeoutSeconds: 3) { await ContainerRestartState.shared.isPendingRestart(id: nativeId) })
+        await Self.beginNewerRunPendingRestart(nativeId: nativeId)
+        try await Task.sleep(for: .milliseconds(1500))
+
+        #expect(await mock.startCallCount() == 1)
+        #expect(await ContainerRestartState.shared.isPendingRestart(id: nativeId))
+
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    private static func beginNewerRunPendingRestart(nativeId: String) async {
+        await ContainerRestartState.shared.reset(id: nativeId)
+        let newerRun = await ContainerRestartState.shared.currentGeneration(id: nativeId)
+        await ContainerRestartState.shared.markPendingRestart(id: nativeId, unlessStartedSince: newerRun)
+    }
+
     @Test("A redundant /start on an already-running container does not duplicate the next die event")
     func redundantStartOnRunningContainerDoesNotDuplicateDieEvent() async throws {
         let nativeId = "restart-redundant-start-ctr"
@@ -492,6 +553,7 @@ private actor RestartMock: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot
     private var startCalls = 0
     private var failStarts = false
+    private var duringStart: @Sendable () async throws -> Void = {}
 
     init(snapshot: ContainerSnapshot) {
         self.snapshot = snapshot
@@ -505,12 +567,15 @@ private actor RestartMock: ClientContainerProtocol {
 
     func setFailStarts(_ fail: Bool) { failStarts = fail }
 
+    func setDuringStart(_ action: @escaping @Sendable () async throws -> Void) { duringStart = action }
+
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
     func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {
         startCalls += 1
         if failStarts { throw MockStartFailure() }
+        try await duringStart()
         // Mirrors ClientContainerService.startInternal, which clears any exit code recorded by
         // the previous run so the newly-armed observer awaits the *next* exit, not a stale one.
         await ContainerExitCodeStore.shared.remove(id: id)

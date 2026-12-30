@@ -469,11 +469,10 @@ struct ClientContainerService: ClientContainerProtocol {
         _ start: @Sendable (ContainerSnapshot) async throws -> Void
     ) async throws {
         let hexId = DockerContainerID.hexId(for: container)
-        let attach = await attaches.parkedToken(containerId: container.id)
         try await copyUps.duringStart(containerId: container.id) {
             try await admission.withSlot {
                 guard let current = try await lookup(container.id), DockerContainerID.hexId(for: current) == hexId else {
-                    if let attach { await attaches.release(containerId: container.id, token: attach) }
+                    await attaches.release(containerId: container.id, hexId: hexId)
                     throw ClientContainerError.removedBeforeStart(id: container.id)
                 }
                 try await start(current)
@@ -577,19 +576,19 @@ struct ClientContainerService: ClientContainerProtocol {
                 throw ClientArchiveError.startedDuringCopy(containerId: container.id)
             }
             let configuration = pinningCreation(current)
+            let recreate = { (options: ContainerCreateOptions) in
+                try await create(hexId: hexId) {
+                    try await client.withClient { try await $0.create(configuration: configuration, options: options, kernel: kernel) }
+                } lookup: {
+                    try await client.withClient { try await $0.get(id: container.id) }
+                }
+            }
             try await client.withClient { try await $0.delete(id: container.id, force: true) }
             do {
-                try await client.withClient {
-                    try await $0.create(
-                        configuration: configuration,
-                        options: ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs),
-                        kernel: kernel)
-                }
+                try await recreate(ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs))
             } catch {
                 do {
-                    try await client.withClient {
-                        try await $0.create(configuration: configuration, options: recorded, kernel: kernel)
-                    }
+                    try await recreate(recorded)
                 } catch {
                     throw ClientContainerError.notFound(id: container.id)
                 }

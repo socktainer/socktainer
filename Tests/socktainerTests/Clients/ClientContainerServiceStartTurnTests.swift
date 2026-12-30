@@ -32,26 +32,55 @@ struct ClientContainerServiceStartTurnTests {
         let replacement = try orders(createdAt: "1766500042.75")
         let attaches = PendingAttachStart()
         let pipes = try #require(StdioPipes.make(.all))
-        let token = try #require(await attaches.park(containerId: "orders", pipes: pipes))
-        #expect(await attaches.adopt(containerId: "orders", token: token))
+        let token = try await attached(to: requested, in: attaches, pipes: pipes)
         let attach = Task { try await attaches.waitForStart(containerId: "orders", token: token) }
 
         await #expect(throws: ClientContainerError.self) {
             _ = try await startedAfterQueuing(requested, thenFinding: replacement, attaches: attaches)
         }
 
-        guard await attaches.parkedToken(containerId: "orders") == nil else {
+        guard await !isStillWaiting(token, in: attaches, pipes: pipes) else {
             Issue.record("the attach is still waiting")
-            #expect(await attaches.cancel(containerId: "orders", token: token))
-            pipes.closeAll()
             return
         }
         await #expect(throws: PendingAttachStart.WaitError.self) { try await attach.value }
         let replacementPipes = try #require(StdioPipes.make(.all))
-        defer { replacementPipes.closeAll() }
-        let replacementToken = try #require(await attaches.park(containerId: "orders", pipes: replacementPipes))
-        await attaches.release(containerId: "orders", token: token)
-        #expect(await attaches.parkedToken(containerId: "orders") == replacementToken)
+        let replacementToken = try await attached(to: replacement, in: attaches, pipes: replacementPipes)
+        await attaches.release(containerId: "orders", hexId: DockerContainerID.hexId(for: requested))
+        #expect(await isStillWaiting(replacementToken, in: attaches, pipes: replacementPipes))
+    }
+
+    @Test("an attach that came while the start was queued ends when its container is removed")
+    func attachDuringQueueEndsWithItsContainer() async throws {
+        let requested = try orders(createdAt: "1766500000.25")
+        let attaches = PendingAttachStart()
+        let pipes = try #require(StdioPipes.make(.all))
+        let lateToken = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+
+        await #expect(throws: ClientContainerError.self) {
+            _ = try await startedAfterQueuing(requested, thenFinding: nil, attaches: attaches) {
+                let token = try await attached(to: requested, in: attaches, pipes: pipes)
+                lateToken.withLock { $0 = token }
+            }
+        }
+
+        let token = try #require(lateToken.withLock { $0 })
+        #expect(await !isStillWaiting(token, in: attaches, pipes: pipes))
+    }
+
+    @Test("a start queued for a replaced container leaves an attach its replacement already has")
+    func queuedStartKeepsTheReplacementsAttach() async throws {
+        let requested = try orders(createdAt: "1766500000.25")
+        let replacement = try orders(createdAt: "1766500042.75")
+        let attaches = PendingAttachStart()
+        let pipes = try #require(StdioPipes.make(.all))
+        let token = try await attached(to: replacement, in: attaches, pipes: pipes)
+
+        await #expect(throws: ClientContainerError.self) {
+            _ = try await startedAfterQueuing(requested, thenFinding: replacement, attaches: attaches)
+        }
+
+        #expect(await isStillWaiting(token, in: attaches, pipes: pipes))
     }
 
     @Test("a container rebuilt with its uploads while the start was queued starts with its new mounts")
@@ -117,8 +146,22 @@ struct ClientContainerServiceStartTurnTests {
 
     private struct ReplyLost: Error {}
 
+    private func attached(to container: ContainerSnapshot, in attaches: PendingAttachStart, pipes: StdioPipes) async throws -> UUID {
+        let token = try #require(
+            await attaches.park(containerId: container.id, hexId: DockerContainerID.hexId(for: container), pipes: pipes))
+        #expect(await attaches.adopt(containerId: container.id, token: token))
+        return token
+    }
+
+    private func isStillWaiting(_ token: UUID, in attaches: PendingAttachStart, pipes: StdioPipes) async -> Bool {
+        guard await attaches.cancel(containerId: "orders", token: token) else { return false }
+        pipes.closeAll()
+        return true
+    }
+
     private func startedAfterQueuing(
-        _ requested: ContainerSnapshot, thenFinding found: ContainerSnapshot?, attaches: PendingAttachStart = PendingAttachStart()
+        _ requested: ContainerSnapshot, thenFinding found: ContainerSnapshot?, attaches: PendingAttachStart = PendingAttachStart(),
+        whileQueued: @Sendable () async throws -> Void = {}
     ) async throws -> ContainerSnapshot? {
         let admission = VMLifecycleAdmission(limit: 1)
         let present = OSAllocatedUnfairLock<ContainerSnapshot?>(initialState: requested)
@@ -135,6 +178,7 @@ struct ClientContainerServiceStartTurnTests {
             }
             try await Task.sleep(for: .milliseconds(50))
             #expect(started.withLock { $0 } == nil)
+            try await whileQueued()
             present.withLock { $0 = found }
             return queued
         }

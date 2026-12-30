@@ -293,6 +293,25 @@ struct ContainerRootfsTests {
         #expect(!FileManager.default.fileExists(atPath: owned.source))
     }
 
+    @Test("a --rm container's rootfs that cannot be deleted at first is tried again")
+    func releaseRetriesFailedDeletion() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        let directory = fixture.rootfs.ownedDirectory.path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory)
+
+        async let writableAgain: Void = {
+            try await Task.sleep(for: .milliseconds(50))
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
+        }()
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retryDelay: .milliseconds(20))
+        try await writableAgain
+
+        #expect(!FileManager.default.fileExists(atPath: owned.source))
+    }
+
     @Test("releasing a container that still has its record keeps the file it owns")
     func releaseKeepsRecordedFile() async throws {
         let fixture = RootfsFixture()

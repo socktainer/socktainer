@@ -48,6 +48,7 @@ actor PendingAttachStart {
 
     private struct Entry {
         let token: UUID
+        let hexId: String
         let pipes: StdioPipes
         var adopted = false
         var adoptionWaiters: [CheckedContinuation<Void, Never>] = []
@@ -61,10 +62,10 @@ actor PendingAttachStart {
 
     /// Parks `pipes` until the container is started. Returns nil when another attach is already
     /// waiting on the same container; Apple Container gives a container one set of stdio.
-    func park(containerId: String, pipes: StdioPipes) -> UUID? {
+    func park(containerId: String, hexId: String, pipes: StdioPipes) -> UUID? {
         guard entries[containerId] == nil else { return nil }
         let token = UUID()
-        entries[containerId] = Entry(token: token, pipes: pipes)
+        entries[containerId] = Entry(token: token, hexId: hexId, pipes: pipes)
         log.info("[attach] parked stdio for \(containerId) until it is started")
         let timeout = adoptionTimeoutNs
         Task {
@@ -146,25 +147,22 @@ actor PendingAttachStart {
     /// withdrawn before `/start` claimed them, in which case the caller still owns them and must
     /// close them; false when `/start` already took them over, or they are gone.
     func cancel(containerId: String, token: UUID) -> Bool {
-        guard withdraw(containerId: containerId, token: token) != nil else { return false }
+        guard withdraw(containerId: containerId, where: { $0.token == token }) != nil else { return false }
         log.info("[attach] client left before \(containerId) was started; released its stdio")
         return true
     }
 
-    func parkedToken(containerId: String) -> UUID? {
-        entries[containerId]?.token
-    }
-
-    /// Ends the attach parked under `token` because its container was removed before `/start`
-    /// got its turn. An attach to a container created since under the same name is left alone.
-    func release(containerId: String, token: UUID) {
-        guard let entry = withdraw(containerId: containerId, token: token) else { return }
+    /// Ends the attach to the container with Docker ID `hexId` because it was removed before
+    /// `/start` got its turn. An attach to a container created since under the same name is
+    /// left alone.
+    func release(containerId: String, hexId: String) {
+        guard let entry = withdraw(containerId: containerId, where: { $0.hexId == hexId }) else { return }
         entry.pipes.closeAll()
         log.info("[attach] \(containerId) was removed before it was started; released its stdio")
     }
 
-    private func withdraw(containerId: String, token: UUID) -> Entry? {
-        guard let entry = entries[containerId], entry.token == token, !entry.claimed else { return nil }
+    private func withdraw(containerId: String, where matches: (Entry) -> Bool) -> Entry? {
+        guard let entry = entries[containerId], matches(entry), !entry.claimed else { return nil }
         entries.removeValue(forKey: containerId)
         entry.waiter?.resume(throwing: WaitError.notStarted)
         entry.adoptionWaiters.forEach { $0.resume() }

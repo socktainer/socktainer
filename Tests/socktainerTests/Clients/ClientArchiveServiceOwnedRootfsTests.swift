@@ -265,30 +265,36 @@ struct ClientArchiveServiceOwnedRootfsTests {
     }
 
     @Test("a rootfs is there at every moment of its replacement, and nothing else is left beside it")
-    func rootfsIsReplacedInOneStep() async throws {
+    func rootfsIsReplacedInOneStep() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("rootfs-swap-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let rootfs = directory.appendingPathComponent("rootfs.ext4")
         try Data("release 0".utf8).write(to: rootfs)
-        let finished = OSAllocatedUnfairLock(initialState: false)
-        let watcher = Task.detached {
-            var missing = 0
-            while !finished.withLock({ $0 }) {
-                if access(rootfs.path, F_OK) != 0 { missing += 1 }
+        let watch = OSAllocatedUnfairLock(initialState: (finished: false, checks: 0, missing: 0))
+        defer { watch.withLock { $0.finished = true } }
+        Thread.detachNewThread {
+            while !watch.withLock({ $0.finished }) {
+                let isMissing = access(rootfs.path, F_OK) != 0
+                watch.withLock {
+                    $0.checks += 1
+                    if isMissing { $0.missing += 1 }
+                }
             }
-            return missing
         }
+        while watch.withLock({ $0.checks }) == 0 { usleep(100) }
+        let checksBefore = watch.withLock { $0.checks }
 
-        for release in 1...2000 {
+        var release = 0
+        while release < 500 || watch.withLock({ $0.checks }) < checksBefore + 500 {
+            release += 1
             let rebuilt = directory.appendingPathComponent("rebuilt.ext4")
             try Data("release \(release)".utf8).write(to: rebuilt)
             try ClientArchiveService.replaceRootfs(at: rootfs, with: rebuilt)
         }
-        finished.withLock { $0 = true }
 
-        #expect(await watcher.value == 0)
-        #expect(try String(contentsOf: rootfs, encoding: .utf8) == "release 2000")
+        #expect(watch.withLock { $0.missing } == 0)
+        #expect(try String(contentsOf: rootfs, encoding: .utf8) == "release \(release)")
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["rootfs.ext4"])
     }
 
