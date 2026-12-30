@@ -24,6 +24,7 @@ enum ContainerAutoRemoveCleanup {
         fallbackLabels: [String: String],
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?,
+        rootfs: ContainerRootfs = .shared,
         removeVolumes: @Sendable ([String]) async -> Void = { names in
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
         }
@@ -33,7 +34,7 @@ enum ContainerAutoRemoveCleanup {
 
         await removeVolumes(ContainerAnonymousVolumes.names(labels: labels))
         ExtraHostsFile.remove(labels: labels)
-        await ContainerRootfs.shared.releaseReaped(containerId: cached?.nativeId ?? nativeId)
+        await rootfs.releaseReaped(hexId: hexId)
 
         if let dnsServer {
             ContainerAliasCleanup.unregisterAllAliases(

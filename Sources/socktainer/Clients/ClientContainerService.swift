@@ -464,13 +464,16 @@ struct ClientContainerService: ClientContainerProtocol {
         _ container: ContainerSnapshot,
         copyUps: PendingCopyUps = .shared,
         admission: VMLifecycleAdmission = .shared,
+        attaches: PendingAttachStart = .shared,
         lookup: @Sendable (String) async throws -> ContainerSnapshot?,
         _ start: @Sendable (ContainerSnapshot) async throws -> Void
     ) async throws {
         let hexId = DockerContainerID.hexId(for: container)
+        let attach = await attaches.parkedToken(containerId: container.id)
         try await copyUps.duringStart(containerId: container.id) {
             try await admission.withSlot {
                 guard let current = try await lookup(container.id), DockerContainerID.hexId(for: current) == hexId else {
+                    if let attach { await attaches.release(containerId: container.id, token: attach) }
                     throw ClientContainerError.removedBeforeStart(id: container.id)
                 }
                 try await start(current)
@@ -542,23 +545,33 @@ struct ClientContainerService: ClientContainerProtocol {
         return staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
     }
 
-    static func isStopped(containerId: String) async throws -> Bool {
+    static func currentContainer(containerId: String) async throws -> ContainerSnapshot {
         let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
         return try await preStartInjectionAdmission.withSlot {
-            try await client.withClient { try await $0.get(id: containerId) }.status == .stopped
+            try await client.withClient { try await $0.get(id: containerId) }
+        }
+    }
+
+    /// `hexId` tells the container an upload was sent to from one created since under its name.
+    static func requireStillStopped(_ current: ContainerSnapshot, hexId: String) throws {
+        guard DockerContainerID.hexId(for: current) == hexId else {
+            throw ClientArchiveError.containerNotFound(id: current.id)
+        }
+        guard current.status == .stopped else {
+            throw ClientArchiveError.startedDuringCopy(containerId: current.id)
         }
     }
 
     /// Rebuild a never-started container on the rootfs a directory upload was written
     /// into, the same way staged files are applied: Apple Container takes a rootfs
-    /// override only at create.
-    static func adoptOwnedRootfs(container: ContainerSnapshot, rootfs: Filesystem) async throws {
-        await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
+    /// override only at create. The caller holds back starts of the container.
+    static func adoptOwnedRootfs(container: ContainerSnapshot, hexId: String, rootfs: Filesystem) async throws {
         let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
         try await preStartInjectionAdmission.withSlot {
             let current = try await client.withClient { try await $0.get(id: container.id) }
-            guard current.status == .stopped, current.startedDate == nil else {
-                throw ClientArchiveError.operationFailed(message: "container \(container.id) started while the copy was prepared")
+            try requireStillStopped(current, hexId: hexId)
+            guard current.startedDate == nil else {
+                throw ClientArchiveError.startedDuringCopy(containerId: container.id)
             }
             let configuration = pinningCreation(current)
             let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)

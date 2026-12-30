@@ -4,8 +4,10 @@ import ContainerizationArchive
 import ContainerizationEXT4
 import ContainerizationOCI
 import Foundation
+import Logging
 import SystemPackage
 import Testing
+import os
 
 @testable import socktainer
 
@@ -43,7 +45,7 @@ struct ClientArchiveServiceOwnedRootfsTests {
 
     @Test("an upload is refused when the container started since the request came in")
     func startedContainerIsRefused() async throws {
-        let fixture = OwnedRootfsFixture(isStopped: { _ in false })
+        let fixture = OwnedRootfsFixture(currentContainer: { OwnedRootfsFixture.makeContainer(id: $0, status: .running) })
         defer { fixture.cleanUp() }
         let container = try fixture.makeContainerOwningRootfs()
         let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
@@ -74,6 +76,22 @@ struct ClientArchiveServiceOwnedRootfsTests {
         #expect(try await fixture.service.statPath(container: container, path: "/srv/seed/orders.sql").size == 10)
     }
 
+    @Test("an upload never lands in a container created since under the same name")
+    func replacedContainerIsLeftAlone() async throws {
+        let fixture = OwnedRootfsFixture(currentContainer: { OwnedRootfsFixture.makeContainer(id: $0, createdAt: "1766500042.75") })
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        }
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.statPath(container: container, path: "/srv/seed")
+        }
+    }
+
     @Test("an empty tar before start is a no-op, as buildx's docker-container driver expects")
     func emptyTarIsANoOp() async throws {
         let fixture = OwnedRootfsFixture()
@@ -94,6 +112,7 @@ struct ClientArchiveServiceOwnedRootfsTests {
     func plainFilesAreStagedNotRepacked() async throws {
         let fixture = OwnedRootfsFixture()
         defer { fixture.cleanUp() }
+        await fixture.configureStaging()
         try fixture.writeOwnedRootfs(containerId: "localstack", files: ["/etc/passwd": "root:x:0:0:root\n"])
         let container = fixture.makeNeverStartedContainer(id: "localstack")
         let rootfsBefore = try Data(contentsOf: fixture.service.getRootfsPath(containerId: "localstack"))
@@ -103,6 +122,7 @@ struct ClientArchiveServiceOwnedRootfsTests {
             container: container, path: "/etc/localstack/init/ready.d", tarPath: upload, noOverwriteDirNonDir: true)
 
         #expect(try Data(contentsOf: fixture.service.getRootfsPath(containerId: "localstack")) == rootfsBefore)
+        #expect(try await fixture.stagedContents(containerId: "localstack") == ["/etc/localstack/init/ready.d/init-s3.sh": "awslocal s3 mb s3://offers\n"])
     }
 
     @Test("a lone symlink before start lands in the rootfs, since no mount can carry it")
@@ -123,6 +143,7 @@ struct ClientArchiveServiceOwnedRootfsTests {
     func fileUnderVolumeMountSkipsRootfs() async throws {
         let fixture = OwnedRootfsFixture()
         defer { fixture.cleanUp() }
+        await fixture.configureStaging()
         try fixture.writeOwnedRootfs(containerId: "postgres", files: ["/etc/passwd": "root:x:0:0:root\n"])
         let container = fixture.makeNeverStartedContainer(
             id: "postgres", mounts: [.volume(name: "pgdata", format: "ext4", source: "/volumes/pgdata", destination: "/docker-entrypoint-initdb.d", options: [])])
@@ -133,6 +154,7 @@ struct ClientArchiveServiceOwnedRootfsTests {
             container: container, path: "/docker-entrypoint-initdb.d", tarPath: upload, noOverwriteDirNonDir: true)
 
         #expect(try Data(contentsOf: fixture.service.getRootfsPath(containerId: "postgres")) == rootfsBefore)
+        #expect(try await fixture.stagedContents(containerId: "postgres") == ["/docker-entrypoint-initdb.d/init.sql": "create table offers();\n"])
     }
 
     @Test("reads of a never-started container serve its owned rootfs, not the shared image snapshot")
@@ -182,6 +204,7 @@ struct ClientArchiveServiceLazyRootfsTests {
         let adopted = try #require(adoptions.adopted.first)
         #expect(adoptions.adopted.count == 1)
         #expect(adopted.containerId == "sftp")
+        #expect(adopted.hexId == DockerContainerID.hexId(for: container))
         #expect(fixture.rootfs.ownedPath(containerId: "sftp")?.path == adopted.rootfs.source)
         let (_, uploaded) = try await fixture.service.getArchive(
             container: container, path: "/home/warehouse/live/from_warehouse/full.csv")
@@ -191,10 +214,45 @@ struct ClientArchiveServiceLazyRootfsTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: snapshot.source)) == snapshotBefore)
     }
 
+    @Test("a start waits until the first directory upload has given the container its rootfs")
+    func startWaitsForAdoption() async throws {
+        let isStarted = OSAllocatedUnfairLock(initialState: false)
+        let startedDuringAdoption = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { container, _, _ in
+            Task { await PendingCopyUps.shared.duringStart(containerId: container.id) { isStarted.withLock { $0 = true } } }
+            while !PendingCopyUps.shared.hasWaiters(containerId: container.id), !isStarted.withLock({ $0 }) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            startedDuringAdoption.withLock { $0 = isStarted.withLock { $0 } }
+        })
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithoutRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+
+        #expect(startedDuringAdoption.withLock { $0 } == false)
+        while !isStarted.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    @Test("the first directory upload is refused while the container starts")
+    func firstUploadIsRefusedWhileStarting() async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithoutRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        await PendingCopyUps.shared.duringStart(containerId: container.id) {
+            _ = await #expect(throws: ClientArchiveError.self) {
+                try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+            }
+        }
+    }
+
     @Test("two simultaneous directory uploads into one never-started container both land")
     func simultaneousDirectoryUploadsBothLand() async throws {
         let adoptions = OverlappingAdoptions()
-        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { container, rootfs in
+        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { container, _, rootfs in
             await adoptions.waitForAnotherAdoption()
             try await adoptions.recordAppleRecreate(container: container, rootfs: rootfs)
         })
@@ -220,7 +278,7 @@ struct ClientArchiveServiceLazyRootfsTests {
 
     @Test("a failed adoption leaves no rootfs behind and the container as it was")
     func failedAdoptionLeavesNothingBehind() async throws {
-        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { _, _ in throw AdoptionRejected() })
+        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { _, _, _ in throw AdoptionRejected() })
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(files: ["/etc/passwd": "root:x:0:0:root\n"])
         try fixture.recordCreate(containerId: "sftp", imageSnapshot: snapshot)
@@ -245,11 +303,11 @@ private struct AdoptionRejected: Error {}
 /// override into the container's record, as `create` with `rootFsOverride` does.
 private final class AdoptionLog: @unchecked Sendable {
     var appSupport: URL?
-    private(set) var adopted: [(containerId: String, rootfs: Filesystem)] = []
+    private(set) var adopted: [(containerId: String, hexId: String, rootfs: Filesystem)] = []
 
-    var recordingAppleRecreate: @Sendable (ContainerSnapshot, Filesystem) async throws -> Void {
-        { [self] container, rootfs in
-            adopted.append((container.id, rootfs))
+    var recordingAppleRecreate: @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void {
+        { [self] container, hexId, rootfs in
+            adopted.append((container.id, hexId, rootfs))
             guard let appSupport else { return }
             let bundle = appSupport.appendingPathComponent("containers/\(container.id)")
             try JSONEncoder().encode(["options": ContainerCreateOptions(autoRemove: false, rootFsOverride: rootfs)])
@@ -284,20 +342,22 @@ private actor OverlappingAdoptions {
     }
 }
 
-private struct OwnedRootfsFixture {
+struct OwnedRootfsFixture {
     let appSupport: URL
     let service: ClientArchiveService
     let rootfs: ContainerRootfs
+    private let preStartInjections = PreStartInjectionStore()
 
     init(
-        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, Filesystem) async throws -> Void = { container, _ in
+        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void = { container, _, _ in
             Issue.record("unexpected rootfs adoption for \(container.id)")
         },
-        isStopped: @escaping @Sendable (String) async throws -> Bool = { _ in true }
+        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = { OwnedRootfsFixture.makeContainer(id: $0) }
     ) {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("owned-rootfs-\(UUID().uuidString)")
         service = ClientArchiveService(
-            appSupportPath: appSupport, flushGuest: { _ in }, adoptOwnedRootfs: adoptOwnedRootfs, isStopped: isStopped)
+            appSupportPath: appSupport, flushGuest: { _ in }, preStartInjections: preStartInjections,
+            adoptOwnedRootfs: adoptOwnedRootfs, currentContainer: currentContainer)
         rootfs = ContainerRootfs(appSupport: appSupport)
     }
 
@@ -305,6 +365,21 @@ private struct OwnedRootfsFixture {
         let container = makeNeverStartedContainer(id: "orders-\(UUID().uuidString.lowercased())")
         try writeOwnedRootfs(containerId: container.id, files: ["/etc/passwd": "root:x:0:0:root\n"])
         return container
+    }
+
+    func makeContainerWithoutRootfs() throws -> ContainerSnapshot {
+        let container = makeNeverStartedContainer(id: "orders-\(UUID().uuidString.lowercased())")
+        try recordCreate(containerId: container.id, imageSnapshot: writeImageSnapshot(files: ["/etc/passwd": "root:x:0:0:root\n"]))
+        return container
+    }
+
+    func configureStaging() async {
+        await preStartInjections.configure(storageDirectory: appSupport, logger: Logger(label: "test"))
+    }
+
+    func stagedContents(containerId: String) async throws -> [String: String] {
+        let staged = try await preStartInjections.pending(containerId: containerId)
+        return try Dictionary(uniqueKeysWithValues: staged.map { ($0.guestPath, try String(contentsOfFile: $0.hostPath, encoding: .utf8)) })
     }
 
     func writeImageSnapshot(files: [String: String]) throws -> Filesystem {
@@ -338,6 +413,12 @@ private struct OwnedRootfsFixture {
     }
 
     func makeNeverStartedContainer(id: String, mounts: [Filesystem] = []) -> ContainerSnapshot {
+        Self.makeContainer(id: id, mounts: mounts)
+    }
+
+    static func makeContainer(
+        id: String, mounts: [Filesystem] = [], status: RuntimeStatus = .stopped, createdAt: String = "1766500000.25"
+    ) -> ContainerSnapshot {
         let process = ProcessConfiguration(
             executable: "/entrypoint", arguments: [], environment: [],
             workingDirectory: "/", terminal: false, user: .id(uid: 0, gid: 0))
@@ -346,7 +427,8 @@ private struct OwnedRootfsFixture {
             descriptor: Descriptor(mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:abc", size: 0))
         var configuration = ContainerConfiguration(id: id, image: image, process: process)
         configuration.mounts = mounts
-        return ContainerSnapshot(configuration: configuration, status: .stopped, networks: [], startedDate: nil)
+        configuration.labels[AppleContainerTimestampResolver.legacyCreationTimestampLabel] = createdAt
+        return ContainerSnapshot(configuration: configuration, status: status, networks: [], startedDate: nil)
     }
 
     /// Provision through `ContainerRootfs`, record the override the way Apple
@@ -356,7 +438,7 @@ private struct OwnedRootfsFixture {
         try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         try Data().write(to: placeholder)
         let override = try rootfs.provision(
-            containerId: containerId,
+            hexId: DockerContainerID.hexId(for: Self.makeContainer(id: containerId)),
             cloning: .block(format: "ext4", source: placeholder.path, destination: "/", options: []),
             readOnly: false)
         let bundle = appSupport.appendingPathComponent("containers/\(containerId)")

@@ -117,6 +117,23 @@ struct ContainerArchiveRouteTests {
             }
         }
     }
+
+    @Test("an upload to a container replaced meanwhile maps to 404")
+    func uploadToReplacedContainer() async throws {
+        let archive = FakeArchiveClient(
+            getResult: .failure(.operationFailed(message: "not under test")),
+            putError: .containerNotFound(id: "web"))
+        let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .stopped)
+
+        try await withArchiveApp(snapshot: snapshot, archive: archive) { app in
+            try await app.testing().test(
+                .PUT, "/v1.51/containers/web/archive?path=/srv",
+                beforeRequest: { req in req.body = ByteBuffer(bytes: [UInt8](repeating: 0, count: 1024)) }
+            ) { res async in
+                #expect(res.status == .notFound)
+            }
+        }
+    }
 }
 
 // MARK: - Helpers

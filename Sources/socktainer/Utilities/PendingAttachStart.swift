@@ -42,7 +42,7 @@ actor PendingAttachStart {
 
     enum WaitError: Error {
         /// The container was not started with the parked pipes: `/start` failed, or the client
-        /// disconnected first.
+        /// disconnected or the container was removed first.
         case notStarted
     }
 
@@ -146,12 +146,29 @@ actor PendingAttachStart {
     /// withdrawn before `/start` claimed them, in which case the caller still owns them and must
     /// close them; false when `/start` already took them over, or they are gone.
     func cancel(containerId: String, token: UUID) -> Bool {
-        guard let entry = entries[containerId], entry.token == token, !entry.claimed else { return false }
+        guard withdraw(containerId: containerId, token: token) != nil else { return false }
+        log.info("[attach] client left before \(containerId) was started; released its stdio")
+        return true
+    }
+
+    func parkedToken(containerId: String) -> UUID? {
+        entries[containerId]?.token
+    }
+
+    /// Ends the attach parked under `token` because its container was removed before `/start`
+    /// got its turn. An attach to a container created since under the same name is left alone.
+    func release(containerId: String, token: UUID) {
+        guard let entry = withdraw(containerId: containerId, token: token) else { return }
+        entry.pipes.closeAll()
+        log.info("[attach] \(containerId) was removed before it was started; released its stdio")
+    }
+
+    private func withdraw(containerId: String, token: UUID) -> Entry? {
+        guard let entry = entries[containerId], entry.token == token, !entry.claimed else { return nil }
         entries.removeValue(forKey: containerId)
         entry.waiter?.resume(throwing: WaitError.notStarted)
         entry.adoptionWaiters.forEach { $0.resume() }
-        log.info("[attach] client left before \(containerId) was started; released its stdio")
-        return true
+        return entry
     }
 
     /// Waits for `/start` to start the container with `pipes`, or for the client to go away

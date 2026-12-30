@@ -26,6 +26,34 @@ struct ClientContainerServiceStartTurnTests {
         }
     }
 
+    @Test("the attach waiting for a container that was replaced ends, and its replacement's attach stays")
+    func replacedWhileQueuedEndsItsAttach() async throws {
+        let requested = try orders(createdAt: "1766500000.25")
+        let replacement = try orders(createdAt: "1766500042.75")
+        let attaches = PendingAttachStart()
+        let pipes = try #require(StdioPipes.make(.all))
+        let token = try #require(await attaches.park(containerId: "orders", pipes: pipes))
+        #expect(await attaches.adopt(containerId: "orders", token: token))
+        let attach = Task { try await attaches.waitForStart(containerId: "orders", token: token) }
+
+        await #expect(throws: ClientContainerError.self) {
+            _ = try await startedAfterQueuing(requested, thenFinding: replacement, attaches: attaches)
+        }
+
+        guard await attaches.parkedToken(containerId: "orders") == nil else {
+            Issue.record("the attach is still waiting")
+            #expect(await attaches.cancel(containerId: "orders", token: token))
+            pipes.closeAll()
+            return
+        }
+        await #expect(throws: PendingAttachStart.WaitError.self) { try await attach.value }
+        let replacementPipes = try #require(StdioPipes.make(.all))
+        defer { replacementPipes.closeAll() }
+        let replacementToken = try #require(await attaches.park(containerId: "orders", pipes: replacementPipes))
+        await attaches.release(containerId: "orders", token: token)
+        #expect(await attaches.parkedToken(containerId: "orders") == replacementToken)
+    }
+
     @Test("a container rebuilt with its uploads while the start was queued starts with its new mounts")
     func rebuiltWhileQueued() async throws {
         let requested = try orders(createdAt: "1766500000.25")
@@ -49,8 +77,23 @@ struct ClientContainerServiceStartTurnTests {
         #expect(DockerContainerID.hexId(for: rebuilt) == DockerContainerID.hexId(nativeId: "orders", createdAt: created))
     }
 
+    @Test("an upload is refused once its container was replaced or started")
+    func uploadTargetMustBeUnchanged() throws {
+        let target = try orders(createdAt: "1766500000.25")
+        let hexId = DockerContainerID.hexId(for: target)
+        let replacement = try orders(createdAt: "1766500042.75")
+        let started = ContainerSnapshot(configuration: target.configuration, status: .running, networks: [])
+
+        #expect(throws: Never.self) {
+            try ClientContainerService.requireStillStopped(
+                ContainerSnapshot(configuration: target.configuration, status: .stopped, networks: []), hexId: hexId)
+        }
+        #expect(throws: ClientArchiveError.self) { try ClientContainerService.requireStillStopped(replacement, hexId: hexId) }
+        #expect(throws: ClientArchiveError.self) { try ClientContainerService.requireStillStopped(started, hexId: hexId) }
+    }
+
     private func startedAfterQueuing(
-        _ requested: ContainerSnapshot, thenFinding found: ContainerSnapshot?
+        _ requested: ContainerSnapshot, thenFinding found: ContainerSnapshot?, attaches: PendingAttachStart = PendingAttachStart()
     ) async throws -> ContainerSnapshot? {
         let admission = VMLifecycleAdmission(limit: 1)
         let present = OSAllocatedUnfairLock<ContainerSnapshot?>(initialState: requested)
@@ -59,7 +102,7 @@ struct ClientContainerServiceStartTurnTests {
         let queued = try await admission.withSlot {
             let queued = Task {
                 try await ClientContainerService.whenItsTurnToStart(
-                    requested, copyUps: PendingCopyUps(), admission: admission,
+                    requested, copyUps: PendingCopyUps(), admission: admission, attaches: attaches,
                     lookup: { _ in present.withLock { $0 } }
                 ) { current in
                     started.withLock { $0 = current }

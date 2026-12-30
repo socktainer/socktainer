@@ -169,7 +169,7 @@ struct ContainerArchiveRoute: RouteCollection {
                 switch error {
                 case .pathNotFound:
                     throw Abort(.notFound, reason: error.localizedDescription)
-                case .rootfsNotFound:
+                case .containerNotFound, .rootfsNotFound:
                     throw Abort(.notFound, reason: error.localizedDescription)
                 case .invalidPath:
                     throw Abort(.badRequest, reason: error.localizedDescription)

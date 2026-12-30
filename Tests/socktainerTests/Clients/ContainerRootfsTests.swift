@@ -6,6 +6,10 @@ import Testing
 
 @Suite("ContainerRootfs — socktainer-owned rootfs provisioned at create")
 struct ContainerRootfsTests {
+    private static let webId = DockerContainerID.hexId(nativeId: "web", createdAt: Date(timeIntervalSince1970: 1_766_500_000))
+    private static let recreatedWebId = DockerContainerID.hexId(nativeId: "web", createdAt: Date(timeIntervalSince1970: 1_766_500_042))
+    private static let apiId = DockerContainerID.hexId(nativeId: "api", createdAt: Date(timeIntervalSince1970: 1_766_500_000))
+    private static let siblingId = DockerContainerID.hexId(nativeId: "web-2", createdAt: Date(timeIntervalSince1970: 1_766_500_000))
 
     @Test("provisioning clones the image snapshot into a new owned file and leaves the snapshot untouched")
     func provisionClonesSnapshotIntoOwnedFile() throws {
@@ -13,7 +17,7 @@ struct ContainerRootfsTests {
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
 
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
 
         let owned = URL(fileURLWithPath: override.source)
         #expect(owned.deletingLastPathComponent().resolvingSymlinksInPath() == fixture.rootfs.ownedDirectory.resolvingSymlinksInPath())
@@ -30,7 +34,7 @@ struct ContainerRootfsTests {
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
 
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: true)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: true)
 
         #expect(override.options.contains("ro"))
     }
@@ -40,11 +44,11 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let first = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let first = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: first)
         try "written by docker cp".write(toFile: first.source, atomically: true, encoding: .utf8)
 
-        let second = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let second = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
 
         #expect(second.source != first.source)
         #expect(try String(contentsOfFile: first.source, encoding: .utf8) == "written by docker cp")
@@ -58,7 +62,7 @@ struct ContainerRootfsTests {
         #expect(fixture.rootfs.writablePath(containerId: "legacy") == fixture.bundleRootfs(containerId: "legacy"))
 
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: override)
         #expect(fixture.rootfs.writablePath(containerId: "web").path == override.source)
     }
@@ -83,7 +87,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: override)
 
         #expect(!fixture.rootfs.hasBooted(containerId: "web"))
@@ -106,7 +110,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: true)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: true)
         try fixture.recordCreate(containerId: "web", override: override)
 
         let recorded = try #require(fixture.rootfs.override(containerId: "web"))
@@ -124,7 +128,7 @@ struct ContainerRootfsTests {
 
         var provisioned: String?
         await #expect(throws: NativeCallRejected.self) {
-            try await fixture.rootfs.withProvisionedRootfs(containerId: "web", cloning: snapshot, readOnly: false) { override in
+            try await fixture.rootfs.withProvisionedRootfs(hexId: Self.webId, cloning: snapshot, readOnly: false) { override in
                 provisioned = override.source
                 throw NativeCallRejected()
             }
@@ -140,7 +144,7 @@ struct ContainerRootfsTests {
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
 
         var received: Filesystem?
-        try await fixture.rootfs.withProvisionedRootfs(containerId: "web", cloning: snapshot, readOnly: false) { override in
+        try await fixture.rootfs.withProvisionedRootfs(hexId: Self.webId, cloning: snapshot, readOnly: false) { override in
             received = override
         }
 
@@ -164,7 +168,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: override)
 
         try await fixture.rootfs.deleting(containerId: "web") {
@@ -179,7 +183,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: override)
 
         await #expect(throws: NativeCallRejected.self) {
@@ -194,11 +198,11 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let reaped = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
-        let sibling = try fixture.rootfs.provision(containerId: "web-2", cloning: snapshot, readOnly: false)
+        let reaped = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        let sibling = try fixture.rootfs.provision(hexId: Self.siblingId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web-2", override: sibling)
 
-        await fixture.rootfs.releaseReaped(containerId: "web", retries: 0)
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 0)
 
         #expect(!FileManager.default.fileExists(atPath: reaped.source))
         #expect(FileManager.default.fileExists(atPath: sibling.source))
@@ -209,14 +213,42 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let renamedFromWeb = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let renamedFromWeb = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "api", override: renamedFromWeb)
-        let reaped = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let reaped = try fixture.rootfs.provision(hexId: Self.recreatedWebId, cloning: snapshot, readOnly: false)
 
-        await fixture.rootfs.releaseReaped(containerId: "web", retries: 0)
+        await fixture.rootfs.releaseReaped(hexId: Self.recreatedWebId, retries: 0)
 
         #expect(FileManager.default.fileExists(atPath: renamedFromWeb.source))
         #expect(!FileManager.default.fileExists(atPath: reaped.source))
+    }
+
+    @Test("a late --rm cleanup keeps the rootfs being filled for a container created since under the same name")
+    func reapedKeepsReplacementsRootfs() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let reaped = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        let notRecordedYet = try fixture.rootfs.provision(hexId: Self.recreatedWebId, cloning: snapshot, readOnly: false)
+
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 0)
+
+        #expect(!FileManager.default.fileExists(atPath: reaped.source))
+        #expect(FileManager.default.fileExists(atPath: notRecordedYet.source))
+    }
+
+    @Test("a --rm container renamed after its upload loses its rootfs once reaped")
+    func reapedAfterRenameLosesItsRootfs() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: Self.webId, nativeId: "api", fallbackImage: "nginx:1.27", fallbackLabels: [:],
+            dnsServer: nil, broadcaster: nil, rootfs: fixture.rootfs, removeVolumes: { _ in })
+
+        #expect(!FileManager.default.fileExists(atPath: owned.source))
     }
 
     @Test("a --rm container's rootfs goes once Apple deletes its record")
@@ -224,7 +256,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let owned = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: owned)
         let bundle = fixture.rootfs.appSupport.appendingPathComponent("containers/web")
 
@@ -232,7 +264,7 @@ struct ContainerRootfsTests {
             try await Task.sleep(for: .milliseconds(50))
             try FileManager.default.removeItem(at: bundle)
         }()
-        await fixture.rootfs.releaseReaped(containerId: "web", retryDelay: .milliseconds(20))
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retryDelay: .milliseconds(20))
         try await appleReap
 
         #expect(!FileManager.default.fileExists(atPath: owned.source))
@@ -243,10 +275,10 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let recreated = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let recreated = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: recreated)
 
-        await fixture.rootfs.releaseReaped(containerId: "web", retries: 0)
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 0)
 
         #expect(FileManager.default.fileExists(atPath: recreated.source))
     }
@@ -256,7 +288,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: String(repeating: "x", count: 1_048_576))
-        let override = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: override)
 
         #expect(fixture.rootfs.ownedAllocatedSize(containerId: "web") >= 1_048_576)
@@ -268,11 +300,11 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let owned = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.writeBundleFile(containerId: "web", name: "runtime-configuration.json", data: Data("{\"options\":".utf8))
 
         #expect(fixture.rootfs.sweep().isEmpty)
-        await fixture.rootfs.releaseReaped(containerId: "web", retries: 0)
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 0)
         #expect(FileManager.default.fileExists(atPath: owned.source))
     }
 
@@ -281,7 +313,7 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let owned = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.writeBundleFile(containerId: "web", name: "runtime-configuration.json", data: Data("{\"runtimeData\":\"\"}".utf8))
 
         #expect(fixture.rootfs.sweep().isEmpty)
@@ -293,9 +325,9 @@ struct ContainerRootfsTests {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
-        let web = try fixture.rootfs.provision(containerId: "web", cloning: snapshot, readOnly: false)
+        let web = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.recordCreate(containerId: "web", override: web)
-        let reaped = try fixture.rootfs.provision(containerId: "api", cloning: snapshot, readOnly: false)
+        let reaped = try fixture.rootfs.provision(hexId: Self.apiId, cloning: snapshot, readOnly: false)
 
         let removed = fixture.rootfs.sweep()
 

@@ -103,13 +103,15 @@ struct ContainerRootfs: Sendable {
 
     private static let provisionTokenLength = UUID().uuidString.count
 
-    private func newOwnedFile(containerId: String) -> URL {
+    /// Named by Docker ID: a container created again under the same native id has another one,
+    /// and a renamed container keeps its own.
+    private func newOwnedFile(hexId: String) -> URL {
         ownedDirectory
-            .appendingPathComponent("\(containerId)-\(UUID().uuidString.lowercased())")
+            .appendingPathComponent("\(hexId)-\(UUID().uuidString.lowercased())")
             .appendingPathExtension(Self.ownedFileExtension)
     }
 
-    private static func containerId(ofOwnedFile file: URL) -> String {
+    private static func hexId(ofOwnedFile file: URL) -> String {
         String(file.deletingPathExtension().lastPathComponent.dropLast(provisionTokenLength + 1))
     }
 
@@ -118,20 +120,20 @@ struct ContainerRootfs: Sendable {
         return files.filter { $0.pathExtension == Self.ownedFileExtension }
     }
 
-    func provision(containerId: String, cloning snapshot: Filesystem, readOnly: Bool) throws -> Filesystem {
+    func provision(hexId: String, cloning snapshot: Filesystem, readOnly: Bool) throws -> Filesystem {
         try FileManager.default.createDirectory(at: ownedDirectory, withIntermediateDirectories: true)
-        let owned = newOwnedFile(containerId: containerId)
+        let owned = newOwnedFile(hexId: hexId)
         try FileManager.default.copyItem(atPath: snapshot.source, toPath: owned.path)
         return .block(format: "ext4", source: owned.path, destination: "/", options: readOnly ? ["ro"] : [])
     }
 
     func withProvisionedRootfs(
-        containerId: String,
+        hexId: String,
         cloning snapshot: Filesystem,
         readOnly: Bool,
         adopt: (Filesystem) async throws -> Void
     ) async throws {
-        let override = try provision(containerId: containerId, cloning: snapshot, readOnly: readOnly)
+        let override = try provision(hexId: hexId, cloning: snapshot, readOnly: readOnly)
         do {
             try await adopt(override)
         } catch {
@@ -171,9 +173,9 @@ struct ContainerRootfs: Sendable {
 
     /// For a `--rm` container Apple Container reaps itself, record included. Its exit is
     /// observed just before that record goes, so a file still referenced is tried again.
-    func releaseReaped(containerId: String, retries: Int = 30, retryDelay: Duration = .milliseconds(100)) async {
+    func releaseReaped(hexId: String, retries: Int = 30, retryDelay: Duration = .milliseconds(100)) async {
         var remaining = Set(
-            ownedFiles().filter { Self.containerId(ofOwnedFile: $0) == containerId }.map(\.lastPathComponent))
+            ownedFiles().filter { Self.hexId(ofOwnedFile: $0) == hexId }.map(\.lastPathComponent))
         var attempt = 0
         while !remaining.isEmpty {
             for file in unreferencedOwnedFiles() where remaining.contains(file.lastPathComponent) {

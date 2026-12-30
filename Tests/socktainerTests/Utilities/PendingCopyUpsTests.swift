@@ -21,11 +21,13 @@ struct PendingCopyUpsTests {
 
     @Test("rebuilding a container on the rootfs of a directory upload waits for its copy-up")
     func adoptingOwnedRootfsWaitsForCopyUp() async throws {
-        let container = try makeUniqueContainer()
-        let rootfs = Filesystem.block(format: "ext4", source: "/rootfs/postgres.ext4", destination: "/", options: [])
+        let fixture = OwnedRootfsFixture(adoptOwnedRootfs: { _, _, _ in })
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithoutRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
 
         let isHeldBack = try await isHeldBack(containerId: container.id, by: .shared) {
-            try? await ClientContainerService.adoptOwnedRootfs(container: container, rootfs: rootfs)
+            try? await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
         }
 
         #expect(isHeldBack)

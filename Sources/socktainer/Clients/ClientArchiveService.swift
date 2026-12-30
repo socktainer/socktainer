@@ -76,6 +76,10 @@ enum ClientArchiveError: Error, LocalizedError {
 }
 
 extension ClientArchiveError {
+    static func startedDuringCopy(containerId: String) -> ClientArchiveError {
+        .operationFailed(message: "container \(containerId) started while the copy was prepared")
+    }
+
     /// The HTTP error for a failed `exportRootfs` (export and commit).
     func exportAbort(action: String, container: String) -> Abort {
         switch self {
@@ -183,8 +187,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
     private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
-    private let adoptOwnedRootfs: @Sendable (ContainerSnapshot, Filesystem) async throws -> Void
-    private let isStopped: @Sendable (String) async throws -> Bool
+    private let preStartInjections: PreStartInjectionStore
+    private let adoptOwnedRootfs: @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void
+    private let currentContainer: @Sendable (String) async throws -> ContainerSnapshot
     private let rootfsWrites = RootfsWriteAdmission()
 
     private static let log = Logger(label: "socktainer.archive")
@@ -206,9 +211,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
     ///   - stagedFiles: files copied into a container before its first start, by container id.
-    ///   - adoptOwnedRootfs: recreates a never-started container on the rootfs a
-    ///     directory upload was written into. Injectable so tests need no apiserver.
-    ///   - isStopped: whether a container is stopped right now, by container id.
+    ///   - preStartInjections: holds the files copied into a container before its first start.
+    ///   - adoptOwnedRootfs: recreates a never-started container, still the one with the given
+    ///     Docker ID, on the rootfs a directory upload was written into. Injectable so tests
+    ///     need no apiserver.
+    ///   - currentContainer: the container holding a native id right now.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
@@ -218,8 +225,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
         stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
             try await PreStartInjectionStore.shared.pending(containerId: $0)
         },
-        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, Filesystem) async throws -> Void = ClientContainerService.adoptOwnedRootfs,
-        isStopped: @escaping @Sendable (String) async throws -> Bool = ClientContainerService.isStopped
+        preStartInjections: PreStartInjectionStore = .shared,
+        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void = ClientContainerService.adoptOwnedRootfs,
+        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = ClientContainerService.currentContainer
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
@@ -227,8 +235,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
         self.stagedFiles = stagedFiles
+        self.preStartInjections = preStartInjections
         self.adoptOwnedRootfs = adoptOwnedRootfs
-        self.isStopped = isStopped
+        self.currentContainer = currentContainer
     }
 
     func getRootfsPath(containerId: String) -> URL {
@@ -643,33 +652,37 @@ struct ClientArchiveService: ClientArchiveProtocol {
             return
         }
 
+        let hexId = DockerContainerID.hexId(for: container)
         try await rootfsWrites.withSlot(containerId: container.id) {
-            try await writeIntoRootfs(
-                container: container, destinationPath: normalizedPath, tarPath: tarPath,
-                noOverwriteDirNonDir: noOverwriteDirNonDir)
+            try await whileStartIsHeldBack(containerId: container.id, hexId: hexId) {
+                try await writeIntoRootfs(
+                    container: container, hexId: hexId, destinationPath: normalizedPath, tarPath: tarPath,
+                    noOverwriteDirNonDir: noOverwriteDirNonDir)
+            }
         }
     }
 
     /// Replacing an image a guest has open would lose the upload, and the container may have
-    /// started since the client's request came in.
-    private func whileStartIsHeldBack(containerId: String, _ write: () async throws -> Void) async throws {
+    /// started, or been replaced under the same name, since the client's request came in.
+    private func whileStartIsHeldBack(containerId: String, hexId: String, _ write: () async throws -> Void) async throws {
         await PendingCopyUps.shared.waitUntilFinished(containerId: containerId)
-        let started = ClientArchiveError.operationFailed(message: "container \(containerId) started while the copy was prepared")
-        guard PendingCopyUps.shared.beginUnlessStarting(containerId: containerId) else { throw started }
+        guard PendingCopyUps.shared.beginUnlessStarting(containerId: containerId) else {
+            throw ClientArchiveError.startedDuringCopy(containerId: containerId)
+        }
         defer { PendingCopyUps.shared.finish(containerId: containerId) }
-        guard try await isStopped(containerId) else { throw started }
+        try ClientContainerService.requireStillStopped(try await currentContainer(containerId), hexId: hexId)
         try await write()
     }
 
     private func writeIntoRootfs(
-        container: ContainerSnapshot, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+        container: ContainerSnapshot, hexId: String, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
     ) async throws {
         let rootfsPath = getRootfsPath(containerId: container.id)
 
         guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
             if container.startedDate == nil {
                 try await writeIntoNewOwnedRootfs(
-                    container: container, destinationPath: destinationPath, tarPath: tarPath,
+                    container: container, hexId: hexId, destinationPath: destinationPath, tarPath: tarPath,
                     noOverwriteDirNonDir: noOverwriteDirNonDir)
                 return
             }
@@ -678,29 +691,27 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
 
-        try await whileStartIsHeldBack(containerId: container.id) {
-            try await writeArchive(
-                intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
-                noOverwriteDirNonDir: noOverwriteDirNonDir)
-        }
+        try await writeArchive(
+            intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+            noOverwriteDirNonDir: noOverwriteDirNonDir)
     }
 
     /// Apple Container builds a container's rootfs only at first boot, so a directory or
     /// symlink copied before then goes into a clone of the image the container now owns.
     private func writeIntoNewOwnedRootfs(
-        container: ContainerSnapshot, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+        container: ContainerSnapshot, hexId: String, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
     ) async throws {
         let rootfs = ContainerRootfs(appSupport: appSupportPath)
         guard let imageSnapshot = rootfs.imageSnapshot(containerId: container.id) else {
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
         try await rootfs.withProvisionedRootfs(
-            containerId: container.id, cloning: imageSnapshot, readOnly: container.configuration.readOnly
+            hexId: hexId, cloning: imageSnapshot, readOnly: container.configuration.readOnly
         ) { owned in
             try await writeArchive(
                 intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
                 noOverwriteDirNonDir: noOverwriteDirNonDir)
-            try await adoptOwnedRootfs(container, owned)
+            try await adoptOwnedRootfs(container, hexId, owned)
         }
     }
 
@@ -766,7 +777,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 throw ClientArchiveError.operationFailed(
                     message: "archive entry missing after extraction: \(entry.relativePath)")
             }
-            try await PreStartInjectionStore.shared.stage(
+            try await preStartInjections.stage(
                 containerId: container.id, guestPath: entry.guestPath,
                 source: extracted, mode: entry.mode)
         }
