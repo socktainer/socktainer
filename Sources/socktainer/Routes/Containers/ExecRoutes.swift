@@ -29,10 +29,16 @@ actor ExecManager {
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    // Execs whose exit code is only `recordStall`'s provisional -1: their process
+    // has not been seen to exit, so they stay in their container's `ExecIDs`.
+    private var stalledIds: Set<String> = []
+    // Creation order, so a container's exec IDs are listed oldest first.
+    private var order: [String] = []
 
     func create(config: ExecConfig) -> String {
         let id = UUID().uuidString
         storage[id] = config
+        order.append(id)
         return id
     }
 
@@ -42,20 +48,36 @@ actor ExecManager {
 
     func remove(id: String) {
         storage.removeValue(forKey: id)
+        order.removeAll { $0 == id }
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
+        stalledIds.remove(id)
     }
 
-    // The execs recorded for one container instance.
+    // The execs recorded for one container instance, oldest first.
     func ids(forContainerHexId hexId: String) -> [String] {
-        storage.compactMap { $0.value.containerHexId == hexId ? $0.key : nil }
+        order.filter { storage[$0]?.containerHexId == hexId }
+    }
+
+    // The instance's execs that have not exited — created or running — oldest
+    // first: what Docker reports as a container's `ExecIDs` on inspect, moby
+    // dropping an exec from its container's list as soon as it exits (the exec
+    // itself stays inspectable through GET /exec/{id}/json).
+    func unexitedIds(forContainerHexId hexId: String) -> [String] {
+        ids(forContainerHexId: hexId).filter { exitCodes[$0] == nil || stalledIds.contains($0) }
     }
 
     // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
     func removeAll(forContainerHexId hexId: String) {
-        for id in ids(forContainerHexId: hexId) {
-            remove(id: id)
+        let removed = Set(ids(forContainerHexId: hexId))
+        guard !removed.isEmpty else { return }
+        for id in removed {
+            storage.removeValue(forKey: id)
+            exitCodes.removeValue(forKey: id)
+            startedIds.remove(id)
+            stalledIds.remove(id)
         }
+        order.removeAll { removed.contains($0) }
     }
 
     // Marks an exec as started. Returns false if it doesn't exist or was already
@@ -78,6 +100,17 @@ actor ExecManager {
     func setExitCode(id: String, code: Int32) {
         guard storage[id] != nil else { return }
         exitCodes[id] = code
+        stalledIds.remove(id)
+    }
+
+    // The process's exit has not been observed in time: GET /exec/{id}/json
+    // reads a provisional -1, but the exec stays in its container's `ExecIDs`
+    // until `setExitCode` records the real exit. Ignored once purged, like
+    // `setExitCode`.
+    func setStalled(id: String) {
+        guard storage[id] != nil else { return }
+        exitCodes[id] = -1
+        stalledIds.insert(id)
     }
 
     func exitCode(id: String) -> Int32? {
@@ -769,7 +802,7 @@ struct ExecRoute: RouteCollection {
                                 // the client's GET /exec/{id}/json a provisional -1, but keep the
                                 // process registered (resize/kill) and emit no exec_die until the
                                 // exit is observed and recordExit runs.
-                                await ExecManager.shared.setExitCode(id: execId, code: -1)
+                                await ExecManager.shared.setStalled(id: execId)
                             },
                             flush: { await ExecRoute.flushHijackedOutput(channel) },
                             close: { try? await channel.close() }

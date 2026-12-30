@@ -103,6 +103,10 @@ extension ContainerInspectRoute {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
 
+            // The execs created through this API and not exited yet, which clients
+            // look up one by one with GET /exec/{id}/json.
+            let execIDs = await ExecManager.shared.unexitedIds(forContainerHexId: DockerContainerID.hexId(for: container))
+
             // uniquingKeysWith rather than uniqueKeysWithValues: one container port published on several host ports
             // (`-p 27017:27017 -p 27018:27017`) repeats the key, and a duplicate would trap and take down the daemon.
             let exposedPorts = Dictionary(
@@ -268,7 +272,8 @@ extension ContainerInspectRoute {
                 MountLabel: "",
                 ProcessLabel: "",
                 AppArmorProfile: "",
-                ExecIDs: nil,
+                // Left out when there is none, as before.
+                ExecIDs: execIDs.isEmpty ? nil : execIDs,
                 HostConfig: hostConfig,
                 GraphDriver: ContainerDriverData(Name: "", Data: [:]),
                 SizeRw: nil,
