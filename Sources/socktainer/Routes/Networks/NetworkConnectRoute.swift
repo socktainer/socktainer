@@ -1,3 +1,5 @@
+import ContainerAPIClient
+import ContainerResource
 import Vapor
 
 struct RESTNetworkConnect: Content {
@@ -24,6 +26,13 @@ struct NetworkConnectRoute: RouteCollection {
             let body = try req.content.decode(RESTNetworkConnect.self)
             guard let container = try await client.getContainer(id: body.Container) else {
                 throw Abort(.notFound, reason: "No such container: \(body.Container)")
+            }
+
+            // Connecting stays a no-op below, but not where the container would have no network at all.
+            guard !container.hasNoNetwork || network == NetworkClient.noNetworkName else {
+                throw Abort(
+                    .badRequest,
+                    reason: "container cannot be connected to multiple networks with one of the networks in private (none) mode")
             }
 
             let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: container)

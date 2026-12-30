@@ -243,10 +243,11 @@ extension ContainerCreateRoute {
             var finalEnv = mergedEnv
             let envNetworkKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
             let isHostMode = body.HostConfig?.NetworkMode == "host"
+            let requestedNetworks = Self.requestedNetworks(body.NetworkingConfig, networkMode: body.HostConfig?.NetworkMode)
             // Compute once; both rewrite blocks share the same named-network context.
             let namedNet = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: envNetworkKeys,
-                networkMode: body.HostConfig?.NetworkMode
+                networkMode: requestedNetworks.isEmpty ? nil : body.HostConfig?.NetworkMode
             )
             if ContainerCreateRoute.shouldRewriteLoopback(labels: body.Labels),
                 let firstNet = namedNet,
@@ -284,8 +285,9 @@ extension ContainerCreateRoute {
 
             let publishedPorts: [PublishPort]
             do {
-                var portBindings = body.HostConfig?.PortBindings ?? [:]
-                if body.HostConfig?.PublishAllPorts == true {
+                // Without a network there is nothing to publish; moby drops the ports too.
+                var portBindings = requestedNetworks.isEmpty ? [:] : body.HostConfig?.PortBindings ?? [:]
+                if body.HostConfig?.PublishAllPorts == true, !requestedNetworks.isEmpty {
                     portBindings = publishAllPortBindings(
                         bindings: portBindings,
                         exposed: Array((rawImageConfig?.ExposedPorts ?? [:]).keys) + Array((body.ExposedPorts ?? [:]).keys)
@@ -395,53 +397,15 @@ extension ContainerCreateRoute {
             }
 
             // Handle networking configuration from request
-            if let networkingConfig = body.NetworkingConfig,
-                let endpointsConfig = networkingConfig.EndpointsConfig,
-                !endpointsConfig.isEmpty
-            {
-                // Use networking config from request if provided
-                containerConfiguration.networks = endpointsConfig.map { (networkName, settings) in
-                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
-                    return AttachmentConfiguration(network: networkName, options: options)
-                }
-            } else if let networkingConfig = body.NetworkingConfig,
-                let networks = networkingConfig.Networks,
-                !networks.isEmpty
-            {
-                // Fallback to Networks field for backward compatibility
-                containerConfiguration.networks = networks.map { (networkName, settings) in
-                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
-                    return AttachmentConfiguration(network: networkName, options: options)
-                }
-            } else if let hostConfig = body.HostConfig,
-                let networkMode = hostConfig.NetworkMode,
-                !networkMode.isEmpty
-            {
-                // Apple Container is VM-based and does not support Linux-only network modes.
-                // "host" and "none" have no equivalent; "bridge" is Docker's default bridge
-                // which maps to Apple Container's "default". All three are silently remapped
-                // to "default" so containers start instead of failing with "no network for id".
-                let resolvedMode: String
-                switch networkMode {
-                case "host", "none", "bridge":
-                    // Apple Container is VM-based: host/none/bridge have no equivalent.
-                    // All remap to "default". host-mode containers rely on fast DNS failure
-                    // (127.0.0.1 nameserver, see below) to avoid hanging on package downloads.
-                    if networkMode != "bridge" {
-                        req.logger.warning(
-                            "network_mode '\(networkMode)' is not supported by Apple Container — remapping to 'default'"
-                        )
-                    }
-                    resolvedMode = "default"
-                default:
-                    resolvedMode = networkMode
-                }
-                containerConfiguration.networks = [
-                    AttachmentConfiguration(network: resolvedMode, options: attachmentOptions(resolvedMode, []))
-                ]
-            } else {
-                // Fall back to default network if no networking config provided
-                containerConfiguration.networks = [AttachmentConfiguration(network: "default", options: attachmentOptions("default", []))]
+            if isHostMode, requestedNetworks.map(\.name) == ["default"] {
+                req.logger.warning("network_mode 'host' is not supported by Apple Container — remapping to 'default'")
+            }
+            containerConfiguration.networks = requestedNetworks.map { network in
+                AttachmentConfiguration(network: network.name, options: attachmentOptions(network.name, network.aliases))
+            }
+            if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
+                createWarnings.append(message)
+                req.logger.warning("\(message)")
             }
             if dropsSharedNames,
                 containerConfiguration.networks.contains(where: { !NetworkAliasDNS.isReservedNetwork($0.network) })
@@ -550,7 +514,7 @@ extension ContainerCreateRoute {
             )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
-                networkMode: body.HostConfig?.NetworkMode
+                networkMode: requestedNetworks.isEmpty ? nil : body.HostConfig?.NetworkMode
             )
             if isHostMode {
                 // host-mode containers get loopback (127.0.0.1) as their only nameserver.
@@ -923,6 +887,31 @@ extension ContainerCreateRoute {
             let httpResponse = try await createResponse.encodeResponse(for: req)
             httpResponse.status = .created
             return httpResponse
+        }
+    }
+
+    /// The create warning for a hostname requested without a network: Apple Container keeps
+    /// the hostname in the network attachment.
+    static func ignoredHostnameWarning(requested: String?, id: String) -> String? {
+        guard let requested, !requested.isEmpty else { return nil }
+        return "hostname \(requested) is ignored without a network; the container's hostname is \(ContainerNameUtility.guestHostname(id))"
+    }
+
+    /// The networks a create request attaches the container to; empty for `--network none`.
+    /// Endpoints win over the mode, as in moby.
+    static func requestedNetworks(_ config: ContainerNetworkSettings?, networkMode: String?) -> [(name: String, aliases: [String])] {
+        // Networks is the older field, kept for backward compatibility.
+        if let endpoints = [config?.EndpointsConfig, config?.Networks].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+            return endpoints.filter { $0.key != NetworkClient.noNetworkName }.map { (name: $0.key, aliases: $0.value.Aliases ?? []) }
+        }
+        switch networkMode {
+        case NetworkClient.noNetworkName: return []
+        // Apple Container is VM-based: "host" has no equivalent, and "bridge" is Docker's default
+        // bridge, Apple Container's "default". Both map to "default" so containers start instead of
+        // failing with "no network for id". host-mode containers rely on fast DNS failure
+        // (127.0.0.1 nameserver) to avoid hanging on package downloads.
+        case nil, "", "host", "bridge": return [(name: "default", aliases: [])]
+        case let mode?: return [(name: mode, aliases: [])]
         }
     }
 

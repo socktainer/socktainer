@@ -25,6 +25,12 @@ extension RuntimeStatus {
 }
 
 extension ContainerSnapshot {
+    /// Created with `--network none`: every other container is attached to a network.
+    var hasNoNetwork: Bool { configuration.networks.isEmpty && networks.isEmpty }
+
+    /// Docker's `HostConfig.NetworkMode` in container summaries.
+    var networkMode: String { hasNoNetwork ? NetworkClient.noNetworkName : networks.first?.network ?? "default" }
+
     /// True for a container that was created but has never booted.
     ///
     /// `RuntimeStatus` has no `created` case, so this has to be derived, and

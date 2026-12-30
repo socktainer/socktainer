@@ -80,6 +80,21 @@ struct NetworkConnectAliasesTests {
         #expect(dnsServer.listEntries()["elsewhere.example"] == nil)
     }
 
+    @Test("Connect of a container made with --network none is refused")
+    func connectWithoutNetwork() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "connect-none", networks: [], labels: [:], status: .running)
+        try await withNetworkRoutes(client: StaticSnapshotClientMock(snapshot: snapshot), dnsServer: SocktainerDNSServer()) { app in
+            for (network, status) in [(Self.network, HTTPStatus.badRequest), ("none", .ok)] {
+                try await app.testing().test(
+                    .POST, "/v1.51/networks/\(network)/connect",
+                    beforeRequest: { req in try req.content.encode(["Container": "connect-none"], as: .json) }
+                ) { res async in
+                    #expect(res.status == status)
+                }
+            }
+        }
+    }
+
     @Test("Connect for a container that doesn't exist answers 404")
     func connectMissingContainer() async throws {
         try await withNetworkRoutes(client: MissingContainerClient(), dnsServer: SocktainerDNSServer()) { app in
