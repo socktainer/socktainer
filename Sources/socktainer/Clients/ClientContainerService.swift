@@ -598,6 +598,18 @@ struct ClientContainerService: ClientContainerProtocol {
         }
     }
 
+    /// A create can fail for the caller after Apple Container recorded the container: its reply
+    /// was lost. Creating the container again would then give its rootfs a second owner.
+    static func create(
+        hexId: String, by nativeCreate: () async throws -> Void, lookup: () async throws -> ContainerSnapshot?
+    ) async throws {
+        do {
+            try await nativeCreate()
+        } catch {
+            guard let recorded = try? await lookup(), DockerContainerID.hexId(for: recorded) == hexId else { throw error }
+        }
+    }
+
     /// Read before the native delete: the override is recorded in the bundle it removes.
     private static func rebuildOptions(containerId: String) async -> ContainerCreateOptions {
         let recorded = await PreStartInjectionStore.shared.createOptions(containerId: containerId)
@@ -913,8 +925,12 @@ struct ClientContainerService: ClientContainerProtocol {
                 throw error
             }
             do {
-                try await self.containerClient.withClient {
-                    try await $0.create(configuration: renamed, options: options, kernel: kernel)
+                try await Self.create(hexId: DockerContainerID.hexId(for: container)) {
+                    try await self.containerClient.withClient {
+                        try await $0.create(configuration: renamed, options: options, kernel: kernel)
+                    }
+                } lookup: {
+                    try await self.getContainerWithoutPreparationWait(id: newId)
                 }
             } catch {
                 // Put the original back so a failed rename does not lose the container.

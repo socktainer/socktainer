@@ -17,6 +17,9 @@ enum ContainerAutoRemoveCleanup {
         return await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) != .taken
     }
 
+    /// The returned task removes the container's own rootfs. It waits for Apple Container to
+    /// delete the record, and an attach stream must not stay open for that long.
+    @discardableResult
     static func perform(
         hexId: String,
         nativeId: String,
@@ -28,7 +31,7 @@ enum ContainerAutoRemoveCleanup {
         removeVolumes: @Sendable ([String]) async -> Void = { names in
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
         }
-    ) async {
+    ) async -> Task<Void, Never> {
         let cached = await ContainerInfoCache.shared.get(id: hexId)
         let labels = cached?.labels ?? fallbackLabels
 
@@ -60,8 +63,6 @@ enum ContainerAutoRemoveCleanup {
         // die-event bookkeeping is released. It also refuses later claims: a second observer
         // still resolving the same exit would otherwise find no record and emit another `die`.
         await DieEventOwnership.shared.forget(id: cached?.nativeId ?? nativeId)
-        // Last, because it can wait: by then the name may belong to a new container, whose
-        // DNS aliases the steps above would remove.
-        await rootfs.releaseReaped(hexId: hexId)
+        return Task.detached(priority: .utility) { await rootfs.releaseReaped(hexId: hexId) }
     }
 }

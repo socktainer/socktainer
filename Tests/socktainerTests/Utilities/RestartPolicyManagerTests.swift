@@ -215,6 +215,32 @@ struct ContainerRestartStateTests {
         #expect(await state.currentGeneration(id: "c2") == 0)
     }
 
+    @Test("a run that ends after its name was started again leaves the new run's lifecycle alone")
+    func lateEndOfRunKeepsNewLifecycle() async {
+        let state = ContainerRestartState()
+        let reapedRun = await state.currentGeneration(id: "orders")
+        await state.reset(id: "orders")
+        let replacementRun = await state.currentGeneration(id: "orders")
+        await state.markPendingRestart(id: "orders")
+
+        await state.reset(id: "orders", unlessStartedSince: reapedRun)
+
+        #expect(await state.isCurrent(id: "orders", generation: replacementRun))
+        #expect(await state.isPendingRestart(id: "orders"))
+    }
+
+    @Test("a run that ends while its name is still its own resets the lifecycle")
+    func endOfRunResetsItsLifecycle() async {
+        let state = ContainerRestartState()
+        let run = await state.currentGeneration(id: "orders")
+        await state.markPendingRestart(id: "orders")
+
+        await state.reset(id: "orders", unlessStartedSince: run)
+
+        #expect(!(await state.isCurrent(id: "orders", generation: run)))
+        #expect(!(await state.isPendingRestart(id: "orders")))
+    }
+
     @Test("count reports the current attempt tally without mutating it")
     func countReportsWithoutMutating() async {
         let state = ContainerRestartState()

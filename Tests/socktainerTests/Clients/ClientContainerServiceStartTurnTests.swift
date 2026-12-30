@@ -92,6 +92,31 @@ struct ClientContainerServiceStartTurnTests {
         #expect(throws: ClientArchiveError.self) { try ClientContainerService.requireStillStopped(started, hexId: hexId) }
     }
 
+    @Test("a create whose reply was lost counts as done, so no second container gets the same rootfs")
+    func lostCreateReplyCountsAsCreated() async throws {
+        let created = try orders(createdAt: "1766500000.25")
+
+        try await ClientContainerService.create(hexId: DockerContainerID.hexId(for: created)) {
+            throw ReplyLost()
+        } lookup: {
+            created
+        }
+    }
+
+    @Test("a create that left no container, or found another one under its name, still fails")
+    func failedCreateIsReported() async throws {
+        let hexId = DockerContainerID.hexId(for: try orders(createdAt: "1766500000.25"))
+        let other = try orders(createdAt: "1766500042.75")
+
+        for lookup in [{ nil }, { other }, { throw ClientContainerError.notFound(id: "orders") }] as [@Sendable () async throws -> ContainerSnapshot?] {
+            await #expect(throws: ReplyLost.self) {
+                try await ClientContainerService.create(hexId: hexId, by: { throw ReplyLost() }, lookup: lookup)
+            }
+        }
+    }
+
+    private struct ReplyLost: Error {}
+
     private func startedAfterQueuing(
         _ requested: ContainerSnapshot, thenFinding found: ContainerSnapshot?, attaches: PendingAttachStart = PendingAttachStart()
     ) async throws -> ContainerSnapshot? {

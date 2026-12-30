@@ -626,13 +626,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     /// The mount would hide what is written beneath it once the container boots.
     private func refuseEntriesBeneathMounts(
-        _ entries: [ArchiveEntryPlan], of container: ContainerSnapshot, symlinks: RootfsSymlinks
+        landingAt landings: [String], of container: ContainerSnapshot, before: RootfsSymlinks, after: RootfsSymlinks
     ) throws {
         let mountPoints = container.configuration.mounts
-            .map { (try? symlinks.resolve($0.destination)) ?? DockerEnvFile.normalized($0.destination) }
+            .flatMap { mount in
+                [before, after].map { (try? $0.resolve(mount.destination)) ?? DockerEnvFile.normalized(mount.destination) }
+            }
             .filter { $0 != "/" }
-        for entry in entries {
-            let landing = try symlinks.landingPath(of: entry.guestPath, isDirectory: entry.isDirectory)
+        for landing in landings {
             if let mountPoint = mountPoints.first(where: { landing == $0 || landing.hasPrefix($0 + "/") }) {
                 throw ClientArchiveError.operationFailed(
                     message: "cannot copy a directory or symlink beneath the mount \(mountPoint) of \(container.id) before it starts")
@@ -732,18 +733,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
+        guard try !parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).isEmpty else { return }
         try validateArchiveEntries(
+            of: container,
             reader: reader,
+            symlinks: symlinks,
             tarPath: tarPath,
             destinationPath: destinationPath,
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
-
-        let entries = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
-        guard !entries.isEmpty else { return }
-        if hasNeverStarted(container) {
-            try refuseEntriesBeneathMounts(entries, of: container, symlinks: symlinks)
-        }
 
         try await putArchiveFallback(
             rootfsPath: rootfsPath,
@@ -796,10 +794,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let relativePath: String
         let guestPath: String
         let kind: Kind
-        var isDirectory: Bool {
-            if case .directory = kind { return true }
-            return false
-        }
         let mode: UInt32
         // Owner and mtime recorded in the tar, applied as Docker Engine does.
         var uid: UInt32? = nil
@@ -1618,11 +1612,13 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let tempDir = FileManager.default.temporaryDirectory
         let sessionId = UUID().uuidString
         let exportedTarPath = tempDir.appendingPathComponent("\(sessionId)-export.tar")
-        let newRootfsPath = tempDir.appendingPathComponent("\(sessionId)-rootfs.ext4")
+        let newRootfsDirectory = try FileManager.default.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: rootfsPath, create: true)
+        let newRootfsPath = newRootfsDirectory.appendingPathComponent("rootfs.ext4")
 
         defer {
             try? FileManager.default.removeItem(at: exportedTarPath)
-            try? FileManager.default.removeItem(at: newRootfsPath)
+            try? FileManager.default.removeItem(at: newRootfsDirectory)
         }
 
         // Step 1: Export existing filesystem to tar
@@ -1660,27 +1656,20 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // Step 6: Finalize the new filesystem
         try formatter.close()
 
-        // Step 7: Atomically replace the old rootfs with the new one
-        let backupPath = rootfsPath.appendingPathExtension("backup")
-        try? FileManager.default.removeItem(at: backupPath)
+        try Self.replaceRootfs(at: rootfsPath, with: newRootfsPath)
+    }
 
-        // Move old rootfs to backup
-        try FileManager.default.moveItem(at: rootfsPath, to: backupPath)
-
-        do {
-            // Move new rootfs into place
-            try FileManager.default.moveItem(at: newRootfsPath, to: rootfsPath)
-            // Remove backup on success
-            try? FileManager.default.removeItem(at: backupPath)
-        } catch {
-            // Restore backup on failure
-            try? FileManager.default.moveItem(at: backupPath, to: rootfsPath)
-            throw ClientArchiveError.operationFailed(message: "Failed to replace rootfs: \(error.localizedDescription)")
+    /// In one step, so a daemon that stops at any moment leaves the old rootfs or the new one.
+    static func replaceRootfs(at rootfs: URL, with newRootfs: URL) throws {
+        guard rename(newRootfs.path, rootfs.path) == 0 else {
+            throw ClientArchiveError.operationFailed(message: "Failed to replace rootfs: \(String(cString: strerror(errno)))")
         }
     }
 
     private func validateArchiveEntries(
+        of container: ContainerSnapshot,
         reader: EXT4.EXT4Reader,
+        symlinks originalSymlinks: RootfsSymlinks,
         tarPath: URL,
         destinationPath: String,
         noOverwriteDirNonDir: Bool
@@ -1691,10 +1680,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
             file: tarPath
         )
 
+        var symlinks = originalSymlinks
+        var landings: [String] = []
         for (entry, _) in archiveReader.makeStreamingIterator() {
-            guard let fullPath = ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
+            guard let requestedPath = ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
                 continue
             }
+            let fullPath = try symlinks.place(entry, at: requestedPath)
+            landings.append(fullPath)
 
             guard noOverwriteDirNonDir, reader.exists(FilePath(fullPath)) else {
                 continue
@@ -1712,6 +1705,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }  // A corrupt or truncated stream ends the iteration without throwing:
         // refuse it before the rootfs is rebuilt from a partial archive.
         try Self.throwIfCorrupt(archiveReader)
+        if hasNeverStarted(container) {
+            try refuseEntriesBeneathMounts(landingAt: landings, of: container, before: originalSymlinks, after: symlinks)
+        }
     }
 
     /// Extract a path from the ext4 filesystem to a local directory.

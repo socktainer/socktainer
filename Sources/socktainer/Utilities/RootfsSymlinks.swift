@@ -1,3 +1,4 @@
+import ContainerizationArchive
 import ContainerizationEXT4
 import Foundation
 import SystemPackage
@@ -29,16 +30,14 @@ struct RootfsSymlinks {
         }
     }
 
-    /// Where an uploaded entry lands. A directory merges into the one a symlink points to;
-    /// anything else replaces the symlink itself.
-    func landingPath(of path: String, isDirectory: Bool) throws -> String {
-        guard !isDirectory else { return try resolve(path) }
+    /// Where an uploaded entry lands, after the entries placed before it. A directory merges
+    /// into the one a symlink points to; anything else replaces the symlink itself.
+    mutating func place(_ entry: WriteEntry, at path: String) throws -> String {
+        guard entry.fileType != .directory else { return try resolve(path) }
         let parent = try resolve((path as NSString).deletingLastPathComponent)
-        return (parent as NSString).appendingPathComponent((path as NSString).lastPathComponent)
-    }
-
-    mutating func recordReplacement(at path: String, symlinkTarget: String?) {
-        replaced.updateValue(symlinkTarget, forKey: path)
+        let landing = (parent as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+        replaced.updateValue(entry.fileType == .symbolicLink ? entry.symlinkTarget : nil, forKey: landing)
+        return landing
     }
 
     /// The target of the symlink at `path`; nil when there is no symlink there.

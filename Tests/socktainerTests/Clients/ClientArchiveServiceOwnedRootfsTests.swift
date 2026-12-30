@@ -216,25 +216,95 @@ struct ClientArchiveServiceOwnedRootfsTests {
         let fixture = OwnedRootfsFixture()
         defer { fixture.cleanUp() }
         let container = try fixture.makeContainerOwningRootfs()
-        let upload = fixture.appSupport.appendingPathComponent("release.tar")
-        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: upload)
-        let link = WriteEntry()
-        link.path = "current"
-        link.fileType = .symbolicLink
-        link.symlinkTarget = "releases"
-        link.permissions = 0o777
-        try writer.writeEntry(entry: link, data: nil as UnsafeRawBufferPointer?)
-        let page = WriteEntry()
-        page.path = "current/index.html"
-        page.fileType = .regular
-        page.permissions = 0o644
-        page.size = 16
-        try writer.writeEntry(entry: page, data: Data("<h1>Orders</h1>\n".utf8))
-        try writer.finishEncoding()
+        let upload = try fixture.makeOrderedTar([
+            .symlink("current", target: "releases"), .file("current/index.html", contents: "<h1>Orders</h1>\n"),
+        ])
 
         try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
 
         #expect(try await fixture.service.statPath(container: container, path: "/srv/releases/index.html").size == 16)
+    }
+
+    @Test(
+        "an upload whose own symlinks lead beneath a volume is refused and changes nothing",
+        arguments: [
+            [.symlink("current", target: "/data"), .file("current/orders.sql", contents: "select 1;\n")],
+            [.file("releases/data/orders.sql", contents: "select 1;\n"), .symlink("app", target: "/srv/releases")],
+        ] as [[OwnedRootfsFixture.UploadedEntry]])
+    func uploadLinkedBeneathVolumeIsRefused(entries: [OwnedRootfsFixture.UploadedEntry]) async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let mounts = ["/data", "/srv/app/data"].map {
+            Filesystem.volume(name: "pgdata", format: "ext4", source: "/volumes/pgdata", destination: $0, options: [])
+        }
+        let container = try fixture.makeContainerOwningRootfs(mounts: mounts)
+        let rootfsBefore = try Data(contentsOf: fixture.service.getRootfsPath(containerId: container.id))
+        let upload = try fixture.makeOrderedTar(entries)
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        }
+
+        #expect(try Data(contentsOf: fixture.service.getRootfsPath(containerId: container.id)) == rootfsBefore)
+    }
+
+    @Test("an upload never replaces a directory it reaches through its own symlink")
+    func uploadKeepsDirectoryBehindItsOwnSymlink() async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs(files: ["/exports/reports/december.csv": "sku;price\n"])
+        let upload = try fixture.makeOrderedTar([
+            .symlink("current", target: "/exports"), .symlink("current/reports", target: "/tmp"),
+        ])
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        }
+
+        #expect(try await fixture.service.statPath(container: container, path: "/exports/reports/december.csv").size == 10)
+    }
+
+    @Test("a rootfs is there at every moment of its replacement, and nothing else is left beside it")
+    func rootfsIsReplacedInOneStep() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("rootfs-swap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let rootfs = directory.appendingPathComponent("rootfs.ext4")
+        try Data("release 0".utf8).write(to: rootfs)
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let watcher = Task.detached {
+            var missing = 0
+            while !finished.withLock({ $0 }) {
+                if access(rootfs.path, F_OK) != 0 { missing += 1 }
+            }
+            return missing
+        }
+
+        for release in 1...2000 {
+            let rebuilt = directory.appendingPathComponent("rebuilt.ext4")
+            try Data("release \(release)".utf8).write(to: rebuilt)
+            try ClientArchiveService.replaceRootfs(at: rootfs, with: rebuilt)
+        }
+        finished.withLock { $0 = true }
+
+        #expect(await watcher.value == 0)
+        #expect(try String(contentsOf: rootfs, encoding: .utf8) == "release 2000")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["rootfs.ext4"])
+    }
+
+    @Test("a rootfs that cannot be replaced stays as it was")
+    func failedReplacementKeepsRootfs() throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let rootfs = fixture.service.getRootfsPath(containerId: container.id)
+        let before = try Data(contentsOf: rootfs)
+
+        #expect(throws: ClientArchiveError.self) {
+            try ClientArchiveService.replaceRootfs(at: rootfs, with: fixture.appSupport.appendingPathComponent("never-built.ext4"))
+        }
+
+        #expect(try Data(contentsOf: rootfs) == before)
     }
 
     @Test("an upload through a symlink loop is refused and changes nothing")
@@ -618,6 +688,36 @@ struct OwnedRootfsFixture {
         try tar.run()
         tar.waitUntilExit()
         try FileManager.default.removeItem(at: staging)
+        return tarPath
+    }
+
+    enum UploadedEntry: Sendable {
+        case file(String, contents: String)
+        case symlink(String, target: String)
+    }
+
+    /// Entries in the given order, below the symlinks of the same tar too: `tar` never packs that.
+    func makeOrderedTar(_ entries: [UploadedEntry]) throws -> URL {
+        let tarPath = appSupport.appendingPathComponent("upload-\(UUID().uuidString).tar")
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+        for uploaded in entries {
+            let entry = WriteEntry()
+            switch uploaded {
+            case .file(let path, let contents):
+                entry.path = path
+                entry.fileType = .regular
+                entry.permissions = 0o644
+                entry.size = Int64(contents.utf8.count)
+                try writer.writeEntry(entry: entry, data: Data(contents.utf8))
+            case .symlink(let path, let target):
+                entry.path = path
+                entry.fileType = .symbolicLink
+                entry.symlinkTarget = target
+                entry.permissions = 0o777
+                try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
+            }
+        }
+        try writer.finishEncoding()
         return tarPath
     }
 

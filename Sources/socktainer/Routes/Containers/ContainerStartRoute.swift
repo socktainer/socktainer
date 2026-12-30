@@ -335,7 +335,7 @@ extension ContainerStartRoute {
                     dnsServer: dnsServer,
                     broadcaster: broadcaster
                 )
-                await ContainerRestartState.shared.reset(id: nativeId)
+                await ContainerRestartState.shared.reset(id: nativeId, unlessStartedSince: generation)
                 return
             }
 

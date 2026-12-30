@@ -145,7 +145,7 @@ struct ArchiveUtility {
             guard let requestedPath = destinationPath(for: entry.path, under: targetPath) else {
                 continue
             }
-            let fullPath = try symlinks.landingPath(of: requestedPath, isDirectory: entry.fileType == .directory)
+            let fullPath = try symlinks.place(entry, at: requestedPath)
 
             let filePath = FilePath(fullPath)
             let ts = FileTimestamps(
@@ -175,7 +175,6 @@ struct ArchiveUtility {
                     xattrs: entry.xattrs,
                     fileBuffer: reusableBuffer
                 )
-                symlinks.recordReplacement(at: fullPath, symlinkTarget: nil)
             case .symbolicLink:
                 let symlinkTarget = entry.symlinkTarget.map { FilePath($0) }
                 try formatter.create(
@@ -187,7 +186,6 @@ struct ArchiveUtility {
                     gid: entry.group,
                     xattrs: entry.xattrs
                 )
-                symlinks.recordReplacement(at: fullPath, symlinkTarget: entry.symlinkTarget)
             default:
                 continue
             }

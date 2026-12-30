@@ -246,13 +246,14 @@ struct ContainerRootfsTests {
 
         await ContainerAutoRemoveCleanup.perform(
             hexId: Self.webId, nativeId: "api", fallbackImage: "nginx:1.27", fallbackLabels: [:],
-            dnsServer: nil, broadcaster: nil, rootfs: fixture.rootfs, removeVolumes: { _ in })
+            dnsServer: nil, broadcaster: nil, rootfs: fixture.rootfs, removeVolumes: { _ in }
+        ).value
 
         #expect(!FileManager.default.fileExists(atPath: owned.source))
     }
 
-    @Test("--rm cleanup clears what is keyed by name before it waits for Apple to delete the record")
-    func nameKeyedCleanupComesBeforeTheWait() async throws {
+    @Test("--rm cleanup returns without waiting for Apple to delete the record, and the rootfs goes once it has")
+    func cleanupDoesNotWaitForTheRecord() async throws {
         let fixture = RootfsFixture()
         defer { fixture.cleanUp() }
         let nativeId = "web-\(UUID().uuidString.lowercased())"
@@ -262,14 +263,13 @@ struct ContainerRootfsTests {
         try fixture.recordCreate(containerId: nativeId, override: owned)
         await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "nginx:1.27", labels: [:])
 
-        async let cleanup: Void = ContainerAutoRemoveCleanup.perform(
+        let rootfsRelease = await ContainerAutoRemoveCleanup.perform(
             hexId: hexId, nativeId: nativeId, fallbackImage: "nginx:1.27", fallbackLabels: [:],
             dnsServer: nil, broadcaster: nil, rootfs: fixture.rootfs, removeVolumes: { _ in })
-        while await ContainerInfoCache.shared.get(id: hexId) != nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        #expect(await ContainerInfoCache.shared.get(id: hexId) == nil)
+        #expect(FileManager.default.fileExists(atPath: owned.source))
         try FileManager.default.removeItem(at: fixture.appSupport.appendingPathComponent("containers/\(nativeId)"))
-        await cleanup
+        await rootfsRelease.value
 
         #expect(!FileManager.default.fileExists(atPath: owned.source))
     }

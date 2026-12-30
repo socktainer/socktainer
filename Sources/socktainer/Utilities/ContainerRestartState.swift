@@ -74,4 +74,10 @@ actor ContainerRestartState {
         backoffMillis.removeValue(forKey: id)
         generation[id] = (generation[id] ?? 0) + 1
     }
+
+    /// For a run whose cleanup ends late: by then its name may have been started again.
+    func reset(id: String, unlessStartedSince generation: Int) {
+        guard isCurrent(id: id, generation: generation) else { return }
+        reset(id: id)
+    }
 }
