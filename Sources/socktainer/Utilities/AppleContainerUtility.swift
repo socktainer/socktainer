@@ -31,6 +31,28 @@ public struct AppleContainerVersionCheck {
         return nil
     }
 
+    /// Like `extractSemver`, but keeps a suffix such as the `-3-g1f2bfcf` that `git describe` gives source builds
+    static func extractVersion(from text: String) -> String? {
+        text.firstMatch(of: /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]*[0-9A-Za-z])?\b/).map { String($0.output) }
+    }
+
+    /// Whether `detected` is `required` or a newer patch release of it.
+    /// A version with a suffix is only compatible with itself.
+    static func isCompatible(detected: String, required: String) -> Bool {
+        if detected == required { return true }
+        guard let detected = releaseComponents(detected), let required = releaseComponents(required) else {
+            return false
+        }
+        return detected.prefix(2) == required.prefix(2) && detected[2] > required[2]
+    }
+
+    /// The numbers of a plain `X.Y.Z`, or `nil` for anything else
+    private static func releaseComponents(_ version: String) -> [Int]? {
+        let components = version.split(separator: ".")
+        let numbers = components.compactMap { Int($0) }
+        return components.count == 3 && numbers.count == 3 ? numbers : nil
+    }
+
     /// Error types for version checking
     public enum VersionCheckError: Error, LocalizedError, Equatable {
         case incompatibleVersion(detected: String, expected: String)
@@ -63,16 +85,16 @@ public struct AppleContainerVersionCheck {
         do {
             // Attempt to get version from Apple Container daemon
             let serverVersionFull = try await fetchAPIServerVersion()
-            let serverVersion = extractSemver(from: serverVersionFull) ?? serverVersionFull
+            let serverVersion = extractVersion(from: serverVersionFull) ?? serverVersionFull
 
             // Check if client and server versions are compatible
             let requiredVersion = getAppleContainerVersion()
-            if requiredVersion != serverVersion {
+            guard isCompatible(detected: serverVersion, required: requiredVersion) else {
                 throw VersionCheckError.incompatibleVersion(detected: serverVersion, expected: requiredVersion)
             }
 
             // Log the detected versions for debugging
-            print("✅ Apple Container versions match: client \(requiredVersion) == server \(serverVersion)")
+            print("✅ Apple Container server \(serverVersion) is compatible with client \(requiredVersion)")
 
         } catch let error as VersionCheckError {
             throw error

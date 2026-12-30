@@ -82,6 +82,44 @@ struct AppleContainerVersionCheckTests {
         #expect(error == .versionDetectionFailed("XPC connection interrupted"))
     }
 
+    @Test("a source build of the required version reports a mismatch with its full version")
+    func sourceBuild() async {
+        let version = "\(getAppleContainerVersion())-3-g1f2bfcf"
+        let error = await capturedError { version }
+
+        #expect(error == .incompatibleVersion(detected: version, expected: getAppleContainerVersion()))
+    }
+
+    @Test("the required version passes, bare or in a version banner")
+    func requiredVersion() async throws {
+        let version = getAppleContainerVersion()
+        try await AppleContainerVersionCheck.checkCompatibility { version }
+        try await AppleContainerVersionCheck.checkCompatibility {
+            "container-apiserver version \(version) (build: release, commit: 1f2bfcf)"
+        }
+    }
+
+    @Test(
+        "only the required version or a newer patch release of it is compatible",
+        arguments: [
+            ("1.6.0", "1.6.0", true),
+            ("1.6.1", "1.6.0", true),
+            ("1.6.10", "1.6.9", true),
+            ("1.6.0", "1.6.1", false),
+            ("1.6.9", "1.6.10", false),
+            ("1.7.1", "1.6.0", false),
+            ("2.6.1", "1.6.0", false),
+            ("1.6.0-3-g1f2bfcf", "1.6.0", false),
+            ("1.6.1-rc.1", "1.6.0", false),
+            ("1.6.1", "1.6.0-rc.1", false),
+            ("1.6.0-rc.1", "1.6.0-rc.1", true),
+            ("0.0.0", "1.6.0", false),
+            ("1f2bfcf", "1.6.0", false),
+        ])
+    func compatibility(detected: String, required: String, compatible: Bool) {
+        #expect(AppleContainerVersionCheck.isCompatible(detected: detected, required: required) == compatible)
+    }
+
     private func capturedError(
         fetchAPIServerVersion: @escaping @Sendable () async throws -> String
     ) async -> AppleContainerVersionCheck.VersionCheckError? {
