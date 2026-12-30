@@ -91,7 +91,7 @@ extension ContainerAttachWSRoute {
             return
         }
         guard
-            let process = await PendingAttachStart.awaitStart(
+            let started = await PendingAttachStart.awaitStart(
                 containerId: container.id, token: token, pipes: pipes,
                 clientGone: { try? await ws.onClose.get() })
         else {
@@ -99,6 +99,7 @@ extension ContainerAttachWSRoute {
             return
         }
 
+        let process = started.process
         // Joins the run `POST /start` opened for this start.
         let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
 
@@ -133,7 +134,8 @@ extension ContainerAttachWSRoute {
                     fallbackLabels: LabelNormalization.restore(container.configuration.labels),
                     dnsServer: req.application.storage[SocktainerDNSServerKey.self],
                     broadcaster: broadcaster,
-                    runEpoch: runEpoch
+                    runEpoch: runEpoch,
+                    codeGeneration: started.codeGeneration
                 )
 
                 try? await ws.close()

@@ -379,10 +379,11 @@ extension ContainerAttachRoute {
                 _ = writer.write(.buffer(sharedAllocator.buffer(capacity: 0)))
 
                 guard
-                    let process = await PendingAttachStart.awaitStart(
+                    let started = await PendingAttachStart.awaitStart(
                         containerId: container.id, token: token, pipes: pipes,
                         clientGone: { await untilWriteFails(writer, isTTY: isTTY) })
                 else { return }
+                let process = started.process
                 // Joins the run `POST /start` opened for this start.
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
                 await ProcessRegistry.shared.set(id: container.id, process: process)
@@ -398,7 +399,8 @@ extension ContainerAttachRoute {
                             fallbackLabels: LabelNormalization.restore(container.configuration.labels),
                             dnsServer: req.application.storage[SocktainerDNSServerKey.self],
                             broadcaster: req.application.storage[EventBroadcasterKey.self],
-                            runEpoch: runEpoch
+                            runEpoch: runEpoch,
+                            codeGeneration: started.codeGeneration
                         )
                     }
 
@@ -520,13 +522,14 @@ extension ContainerAttachRoute {
                 // Without an upgrade there is no cheap way to see the client leave before the
                 // start, so this waits for `/start` alone. The Docker CLI always upgrades.
                 guard
-                    let process = await PendingAttachStart.awaitStart(
+                    let started = await PendingAttachStart.awaitStart(
                         containerId: container.id, token: token, pipes: pipes,
                         clientGone: { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 1_000_000_000) } })
                 else {
                     streamContinuation.finish()
                     return
                 }
+                let process = started.process
                 // Joins the run `POST /start` opened for this start.
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
                 await ProcessRegistry.shared.set(id: container.id, process: process)
@@ -549,7 +552,8 @@ extension ContainerAttachRoute {
                             fallbackLabels: LabelNormalization.restore(container.configuration.labels),
                             dnsServer: req.application.storage[SocktainerDNSServerKey.self],
                             broadcaster: req.application.storage[EventBroadcasterKey.self],
-                            runEpoch: runEpoch
+                            runEpoch: runEpoch,
+                            codeGeneration: started.codeGeneration
                         )
                     }
 
@@ -635,13 +639,14 @@ extension ContainerAttachRoute {
         ) { channel, tcpHandler in
 
             guard
-                let process = await PendingAttachStart.awaitStart(
+                let started = await PendingAttachStart.awaitStart(
                     containerId: container.id, token: token, pipes: pipes,
                     clientGone: { try? await channel.closeFuture.get() })
             else {
                 _ = try? await channel.close()
                 return
             }
+            let process = started.process
             // Joins the run `POST /start` opened for this start.
             let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
             await ProcessRegistry.shared.set(id: container.id, process: process)
@@ -811,7 +816,8 @@ extension ContainerAttachRoute {
                         fallbackLabels: LabelNormalization.restore(container.configuration.labels),
                         dnsServer: req.application.storage[SocktainerDNSServerKey.self],
                         broadcaster: req.application.storage[EventBroadcasterKey.self],
-                        runEpoch: runEpoch
+                        runEpoch: runEpoch,
+                        codeGeneration: started.codeGeneration
                     )
 
                     // DockerTCPHandler owns pipes.stdin!.write after setStdinWriter(); it closes

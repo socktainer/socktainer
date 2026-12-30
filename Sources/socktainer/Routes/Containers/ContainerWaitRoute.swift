@@ -90,7 +90,7 @@ struct ContainerWaitRoute: RouteCollection {
                         }
                         result = RESTContainerWait(statusCode: statusCode)
                     } else if condition == .removed {
-                        result = try await client.wait(id: containerId, condition: condition)
+                        result = try await waitRemoved(containerId: containerId, nativeId: nativeId, client: client)
                     } else {
                         // Subscribe before returning so a die event fired during the wait is
                         // never missed by this listener.
@@ -125,6 +125,21 @@ extension ContainerWaitRoute {
     static let waitPollIntervalNs: UInt64 = 100_000_000
     /// How long the stopped-state watcher gives the recorder to publish an exit code.
     static let stoppedGraceNs: UInt64 = 750_000_000
+
+    /// `condition=removed`. A container removed since the preflight, e.g. an `--rm` one whose
+    /// start failed, returns its recorded exit code.
+    static func waitRemoved(containerId: String, nativeId: String, client: ClientContainerProtocol) async throws
+        -> RESTContainerWait
+    {
+        do {
+            return try await client.wait(id: containerId, condition: .removed)
+        } catch ClientContainerError.notFound(let id) {
+            guard let code = await ContainerExitCodeStore.shared.get(id: nativeId) else {
+                throw ClientContainerError.notFound(id: id)
+            }
+            return RESTContainerWait(statusCode: Int64(code))
+        }
+    }
 
     /// Resolves `condition=not-running` from whichever source answers first.
     ///

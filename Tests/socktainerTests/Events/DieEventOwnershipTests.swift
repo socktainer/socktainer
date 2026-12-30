@@ -309,6 +309,7 @@ struct ContainerProcessExitMonitorDieTests {
             dnsServer: nil,
             broadcaster: broadcaster,
             runEpoch: run,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: "monitor-die"),
             outputFlushGraceNs: 1_000_000
         )
 
@@ -337,6 +338,7 @@ struct ContainerProcessExitMonitorDieTests {
             dnsServer: nil,
             broadcaster: broadcaster,
             runEpoch: run,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: "monitor-owned"),
             outputFlushGraceNs: 1_000_000
         )
 
@@ -363,6 +365,7 @@ struct ContainerProcessExitMonitorDieTests {
             dnsServer: nil,
             broadcaster: broadcaster,
             runEpoch: run,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: "monitor-keeps"),
             outputFlushGraceNs: 1_000_000
         )
 
@@ -395,6 +398,7 @@ struct ContainerProcessExitMonitorDieTests {
             dnsServer: nil,
             broadcaster: broadcaster,
             runEpoch: run,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: "monitor-loses-rm"),
             outputFlushGraceNs: 1_000_000
         )
 
@@ -422,6 +426,7 @@ struct ContainerProcessExitMonitorDieTests {
             dnsServer: nil,
             broadcaster: nil,
             runEpoch: run,
+            codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: "no-broadcaster-rm"),
             outputFlushGraceNs: 1_000_000
         )
 
