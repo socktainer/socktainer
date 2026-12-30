@@ -129,11 +129,11 @@ enum OCILayoutPruner {
         }
     }
 
-    private static func isIndex(_ mediaType: String) -> Bool {
+    static func isIndex(_ mediaType: String) -> Bool {
         mediaType == MediaTypes.index || mediaType == MediaTypes.dockerManifestList
     }
 
-    private static func isManifest(_ mediaType: String) -> Bool {
+    static func isManifest(_ mediaType: String) -> Bool {
         mediaType == MediaTypes.imageManifest || mediaType == MediaTypes.dockerManifest
     }
 
