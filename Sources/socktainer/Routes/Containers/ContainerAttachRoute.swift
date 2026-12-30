@@ -293,7 +293,8 @@ extension ContainerAttachRoute {
     /// Parks `pipes` for the container's next start, or fails when another client is already
     /// attached and waiting for it: a container gets one set of stdio when it boots.
     static func parkForStart(container: ContainerSnapshot, pipes: StdioPipes) async throws -> UUID {
-        guard let token = await PendingAttachStart.shared.park(containerId: container.id, pipes: pipes) else {
+        let hexId = DockerContainerID.hexId(for: container)
+        guard let token = await PendingAttachStart.shared.park(containerId: container.id, hexId: hexId, pipes: pipes) else {
             pipes.closeAll()
             throw Abort(.conflict, reason: "Container \(container.id) already has a client attached and waiting for it to start")
         }

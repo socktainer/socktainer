@@ -76,6 +76,10 @@ enum ClientArchiveError: Error, LocalizedError {
 }
 
 extension ClientArchiveError {
+    static func startedDuringCopy(containerId: String) -> ClientArchiveError {
+        .operationFailed(message: "container \(containerId) started while the copy was prepared")
+    }
+
     /// The HTTP error for a failed `exportRootfs` (export and commit).
     func exportAbort(action: String, container: String) -> Abort {
         switch self {
@@ -183,6 +187,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
     private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
+    private let preStartInjections: PreStartInjectionStore
+    private let adoptOwnedRootfs: @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void
+    private let currentContainer: @Sendable (String) async throws -> ContainerSnapshot
+    private let rootfsWrites = RootfsWriteAdmission()
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -203,6 +211,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
     ///   - stagedFiles: files copied into a container before its first start, by container id.
+    ///   - preStartInjections: holds the files copied into a container before its first start.
+    ///   - adoptOwnedRootfs: recreates a never-started container, still the one with the given
+    ///     Docker ID, on the rootfs a directory upload was written into. Injectable so tests
+    ///     need no apiserver.
+    ///   - currentContainer: the container holding a native id right now.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
@@ -211,7 +224,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
         stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
             try await PreStartInjectionStore.shared.pending(containerId: $0)
-        }
+        },
+        preStartInjections: PreStartInjectionStore = .shared,
+        adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void = ClientContainerService.adoptOwnedRootfs,
+        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = ClientContainerService.currentContainer
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
@@ -219,14 +235,13 @@ struct ClientArchiveService: ClientArchiveProtocol {
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
         self.stagedFiles = stagedFiles
+        self.preStartInjections = preStartInjections
+        self.adoptOwnedRootfs = adoptOwnedRootfs
+        self.currentContainer = currentContainer
     }
 
-    /// Get the path to a container's rootfs.ext4 file
     func getRootfsPath(containerId: String) -> URL {
-        appSupportPath
-            .appendingPathComponent("containers")
-            .appendingPathComponent(containerId)
-            .appendingPathComponent("rootfs.ext4")
+        ContainerRootfs(appSupport: appSupportPath).writablePath(containerId: containerId)
     }
 
     /// Resolve the ext4 file backing a container's rootfs.
@@ -408,6 +423,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
         let existsInRootfs = reader.exists(FilePath(normalizedPath))
         // The rootfs reader cannot see volume and bind mounts; a running
         // container answers through an exec in its own mount namespace.
@@ -429,7 +445,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: try symlinks.target(of: normalizedPath) ?? ""
         )
     }
 
@@ -450,6 +466,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         // Open the ext4 filesystem
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
 
         // Check if path exists and get stat. Like moby's lstat-based path
         // resolution, a final-component symlink is reported as the symlink
@@ -481,7 +498,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: try symlinks.target(of: normalizedPath) ?? ""
         )
 
         // Create temporary directory for tar creation
@@ -503,7 +520,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
             // Extract the requested path to the staging directory
-            try extractPathToDirectory(reader: reader, sourcePath: normalizedPath, destDir: stagingDir)
+            try extractPathToDirectory(reader: reader, symlinks: symlinks, sourcePath: normalizedPath, destDir: stagingDir)
 
             // Create tar archive from the staging directory
             try ArchiveUtility.create(tarPath: tarPath, from: stagingDir)
@@ -521,7 +538,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             entry.group = inode.fullGid
             entry.modificationDate = Date(timeIntervalSince1970: TimeInterval(inode.mtime))
             if inode.isSymlink {
-                entry.symlinkTarget = readSymlinkTarget(reader: reader, path: normalizedPath)
+                entry.symlinkTarget = pathStat.linkTarget
             }
             let data = inode.isRegularFile ? try reader.readFile(at: FilePath(normalizedPath)) : nil
             if let data {
@@ -591,6 +608,39 @@ struct ClientArchiveService: ClientArchiveProtocol {
         return tarPath
     }
 
+    /// Staging is instant whatever the image size, while a rootfs write repacks the whole
+    /// ext4, so only what staging cannot carry (directories, symlinks) goes to the rootfs.
+    private func shouldStageNeverStartedUpload(
+        container: ContainerSnapshot, destinationPath: String, tarPath: URL
+    ) throws -> Bool {
+        guard hasNeverStarted(container) else { return false }
+        return try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).allSatisfy {
+            if case .file = $0.kind { return true }
+            return false
+        }
+    }
+
+    private func hasNeverStarted(_ container: ContainerSnapshot) -> Bool {
+        container.startedDate == nil && !ContainerRootfs(appSupport: appSupportPath).hasBooted(containerId: container.id)
+    }
+
+    /// The mount would hide what is written beneath it once the container boots.
+    private func refuseEntriesBeneathMounts(
+        landingAt landings: [String], of container: ContainerSnapshot, before: RootfsSymlinks, after: RootfsSymlinks
+    ) throws {
+        let mountPoints = container.configuration.mounts
+            .flatMap { mount in
+                [before, after].map { (try? $0.resolve(mount.destination)) ?? DockerEnvFile.normalized(mount.destination) }
+            }
+            .filter { $0 != "/" }
+        for landing in landings {
+            if let mountPoint = mountPoints.first(where: { landing == $0 || landing.hasPrefix($0 + "/") }) {
+                throw ClientArchiveError.operationFailed(
+                    message: "cannot copy a directory or symlink beneath the mount \(mountPoint) of \(container.id) before it starts")
+            }
+        }
+    }
+
     /// Extract a tar archive into a container's filesystem at the specified path
     func putArchive(container: ContainerSnapshot, path: String, tarPath: URL, noOverwriteDirNonDir: Bool) async throws {
         // Normalize the destination path
@@ -610,56 +660,103 @@ struct ClientArchiveService: ClientArchiveProtocol {
             return
         }
 
+        if try shouldStageNeverStartedUpload(container: container, destinationPath: normalizedPath, tarPath: tarPath) {
+            try await stagePreStartInjection(container: container, destinationPath: normalizedPath, tarPath: tarPath)
+            return
+        }
+
+        let hexId = DockerContainerID.hexId(for: container)
+        try await rootfsWrites.withSlot(containerId: container.id) {
+            try await whileStartIsHeldBack(containerId: container.id, hexId: hexId) {
+                try await writeIntoRootfs(
+                    container: container, hexId: hexId, destinationPath: normalizedPath, tarPath: tarPath,
+                    noOverwriteDirNonDir: noOverwriteDirNonDir)
+            }
+        }
+    }
+
+    /// Replacing an image a guest has open would lose the upload, and the container may have
+    /// started, or been replaced under the same name, since the client's request came in.
+    private func whileStartIsHeldBack(containerId: String, hexId: String, _ write: () async throws -> Void) async throws {
+        await PendingCopyUps.shared.waitUntilFinished(containerId: containerId)
+        guard PendingCopyUps.shared.beginUnlessStarting(containerId: containerId) else {
+            throw ClientArchiveError.startedDuringCopy(containerId: containerId)
+        }
+        defer { PendingCopyUps.shared.finish(containerId: containerId) }
+        try ClientContainerService.requireStillStopped(try await currentContainer(containerId), hexId: hexId)
+        try await write()
+    }
+
+    private func writeIntoRootfs(
+        container: ContainerSnapshot, hexId: String, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
         let rootfsPath = getRootfsPath(containerId: container.id)
 
         guard FileManager.default.fileExists(atPath: rootfsPath.path) else {
-            // Never booted: hold the files until the runtime builds the
-            // filesystem, rather than refuse a copy Docker would accept.
             if container.startedDate == nil {
-                try await stagePreStartInjection(
-                    container: container, destinationPath: normalizedPath, tarPath: tarPath)
+                try await writeIntoNewOwnedRootfs(
+                    container: container, hexId: hexId, destinationPath: destinationPath, tarPath: tarPath,
+                    noOverwriteDirNonDir: noOverwriteDirNonDir)
                 return
             }
-            // Booted before and the rootfs is gone: staging would quietly
+            // Booted before and the rootfs is gone: a new one would quietly
             // resurrect the container carrying only these files.
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
 
+        try await writeArchive(
+            of: container, intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+            noOverwriteDirNonDir: noOverwriteDirNonDir)
+    }
+
+    /// Apple Container builds a container's rootfs only at first boot, so a directory or
+    /// symlink copied before then goes into a clone of the image the container now owns.
+    private func writeIntoNewOwnedRootfs(
+        container: ContainerSnapshot, hexId: String, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
+        let rootfs = ContainerRootfs(appSupport: appSupportPath)
+        guard let imageSnapshot = rootfs.imageSnapshot(containerId: container.id) else {
+            throw ClientArchiveError.rootfsNotFound(id: container.id)
+        }
+        try await rootfs.withProvisionedRootfs(
+            hexId: hexId, cloning: imageSnapshot, readOnly: container.configuration.readOnly
+        ) { owned in
+            try await writeArchive(
+                of: container, intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
+                noOverwriteDirNonDir: noOverwriteDirNonDir)
+            try await adoptOwnedRootfs(container, hexId, owned)
+        }
+    }
+
+    private func writeArchive(
+        of container: ContainerSnapshot, intoRootfs rootfsPath: URL, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
+        guard try !parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).isEmpty else { return }
         try validateArchiveEntries(
+            of: container,
             reader: reader,
+            symlinks: symlinks,
             tarPath: tarPath,
-            destinationPath: normalizedPath,
+            destinationPath: destinationPath,
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
 
         try await putArchiveFallback(
             rootfsPath: rootfsPath,
-            destinationPath: normalizedPath,
+            reader: reader,
+            symlinks: symlinks,
+            destinationPath: destinationPath,
             inputTarPath: tarPath
         )
     }
 
-    /// Hold an archive uploaded before the container was ever started.
-    ///
-    /// Only regular files: a directory would need a whole-directory mount,
-    /// which hides what the image put there, and a symlink has no mount that
-    /// reproduces it. Both are refused while the copy can still be retried
-    /// after start.
+    /// Hold an archive of regular files uploaded before the container was ever started.
     private func stagePreStartInjection(
         container: ContainerSnapshot, destinationPath: String, tarPath: URL
     ) async throws {
         let plan = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
-        for entry in plan {
-            if case .symlink = entry.kind {
-                throw ClientArchiveError.operationFailed(
-                    message: "cannot copy a symlink into \(container.id) before it starts")
-            }
-            if case .directory = entry.kind {
-                throw ClientArchiveError.operationFailed(
-                    message: "cannot copy a directory into \(container.id) before it starts")
-            }
-        }
 
         // An empty tar carries nothing to stage, and `ArchiveReader.extractContents`
         // rejects an archive with no entries, so extracting it would turn a no-op
@@ -681,7 +778,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 throw ClientArchiveError.operationFailed(
                     message: "archive entry missing after extraction: \(entry.relativePath)")
             }
-            try await PreStartInjectionStore.shared.stage(
+            try await preStartInjections.stage(
                 containerId: container.id, guestPath: entry.guestPath,
                 source: extracted, mode: entry.mode)
         }
@@ -1506,6 +1603,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// Fallback PUT using full read-modify-write approach
     private func putArchiveFallback(
         rootfsPath: URL,
+        reader: EXT4.EXT4Reader,
+        symlinks: RootfsSymlinks,
         destinationPath: String,
         inputTarPath: URL
     ) async throws {
@@ -1513,15 +1612,16 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let tempDir = FileManager.default.temporaryDirectory
         let sessionId = UUID().uuidString
         let exportedTarPath = tempDir.appendingPathComponent("\(sessionId)-export.tar")
-        let newRootfsPath = tempDir.appendingPathComponent("\(sessionId)-rootfs.ext4")
+        let newRootfsDirectory = try FileManager.default.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: rootfsPath, create: true)
+        let newRootfsPath = newRootfsDirectory.appendingPathComponent("rootfs.ext4")
 
         defer {
             try? FileManager.default.removeItem(at: exportedTarPath)
-            try? FileManager.default.removeItem(at: newRootfsPath)
+            try? FileManager.default.removeItem(at: newRootfsDirectory)
         }
 
         // Step 1: Export existing filesystem to tar
-        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         try reader.export(archive: FilePath(exportedTarPath.path))
 
         // Step 2: Get the size of the existing rootfs to create a new one of similar size
@@ -1549,56 +1649,27 @@ struct ClientArchiveService: ClientArchiveProtocol {
         try ArchiveUtility.unpack(
             tarPath: inputTarPath,
             to: formatter,
-            destinationPath: destinationPath
+            destinationPath: destinationPath,
+            symlinks: symlinks
         )
 
         // Step 6: Finalize the new filesystem
         try formatter.close()
 
-        // Step 7: Atomically replace the old rootfs with the new one
-        let backupPath = rootfsPath.appendingPathExtension("backup")
-        try? FileManager.default.removeItem(at: backupPath)
-
-        // Move old rootfs to backup
-        try FileManager.default.moveItem(at: rootfsPath, to: backupPath)
-
-        do {
-            // Move new rootfs into place
-            try FileManager.default.moveItem(at: newRootfsPath, to: rootfsPath)
-            // Remove backup on success
-            try? FileManager.default.removeItem(at: backupPath)
-        } catch {
-            // Restore backup on failure
-            try? FileManager.default.moveItem(at: backupPath, to: rootfsPath)
-            throw ClientArchiveError.operationFailed(message: "Failed to replace rootfs: \(error.localizedDescription)")
-        }
+        try Self.replaceRootfs(at: rootfsPath, with: newRootfsPath)
     }
 
-    /// Read a symlink's target.
-    ///
-    /// EXT4.EXT4Reader has no public symlink API — `readFile(followSymlinks:
-    /// false)` rejects symlink inodes with `notAFile`, and `followSymlinks:
-    /// true` returns the *target file's* content. Fast symlinks (target < 60
-    /// bytes, the overwhelming majority in practice) store the target inline
-    /// in the inode block field, which is public; slow symlinks (>= 60 bytes)
-    /// are not readable through the public API and report nil.
-    private func readSymlinkTarget(reader: EXT4.EXT4Reader, path: String) -> String? {
-        guard
-            let inode = try? reader.stat(FilePath(path), followSymlinks: false).inode,
-            inode.isSymlink
-        else {
-            return nil
+    /// In one step, so a daemon that stops at any moment leaves the old rootfs or the new one.
+    static func replaceRootfs(at rootfs: URL, with newRootfs: URL) throws {
+        guard rename(newRootfs.path, rootfs.path) == 0 else {
+            throw ClientArchiveError.operationFailed(message: "Failed to replace rootfs: \(String(cString: strerror(errno)))")
         }
-        let targetLength = inode.size
-        guard targetLength > 0, targetLength < 60 else {
-            return nil
-        }
-        let blockBytes = Mirror(reflecting: inode.block).children.map { $0.value as! UInt8 }
-        return String(bytes: blockBytes.prefix(Int(targetLength)), encoding: .utf8)
     }
 
     private func validateArchiveEntries(
+        of container: ContainerSnapshot,
         reader: EXT4.EXT4Reader,
+        symlinks originalSymlinks: RootfsSymlinks,
         tarPath: URL,
         destinationPath: String,
         noOverwriteDirNonDir: Bool
@@ -1609,10 +1680,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
             file: tarPath
         )
 
+        var symlinks = originalSymlinks
+        var landings: [String] = []
         for (entry, _) in archiveReader.makeStreamingIterator() {
-            guard let fullPath = ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
+            guard let requestedPath = ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
                 continue
             }
+            let fullPath = try symlinks.place(entry, at: requestedPath)
+            landings.append(fullPath)
 
             guard noOverwriteDirNonDir, reader.exists(FilePath(fullPath)) else {
                 continue
@@ -1630,13 +1705,18 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }  // A corrupt or truncated stream ends the iteration without throwing:
         // refuse it before the rootfs is rebuilt from a partial archive.
         try Self.throwIfCorrupt(archiveReader)
+        if hasNeverStarted(container) {
+            try refuseEntriesBeneathMounts(landingAt: landings, of: container, before: originalSymlinks, after: symlinks)
+        }
     }
 
     /// Extract a path from the ext4 filesystem to a local directory.
     /// Symlinks are reported as symlinks (non-following stat, matching moby's
     /// lstat semantics) — recursive children are only listed for real
     /// directories, never followed through symlinks.
-    private func extractPathToDirectory(reader: EXT4.EXT4Reader, sourcePath: String, destDir: URL) throws {
+    private func extractPathToDirectory(
+        reader: EXT4.EXT4Reader, symlinks: RootfsSymlinks, sourcePath: String, destDir: URL
+    ) throws {
         let (_, inode) =
             try (try? reader.stat(FilePath(sourcePath), followSymlinks: false))
             ?? reader.stat(FilePath(sourcePath))
@@ -1659,7 +1739,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             let entries = try reader.listDirectory(FilePath(sourcePath))
             for entry in entries {
                 let childPath = sourcePath == "/" ? "/\(entry)" : "\(sourcePath)/\(entry)"
-                try extractPathToDirectory(reader: reader, sourcePath: childPath, destDir: dirDest)
+                try extractPathToDirectory(reader: reader, symlinks: symlinks, sourcePath: childPath, destDir: dirDest)
             }
         } else if inode.isRegularFile {
             // Read file contents
@@ -1681,15 +1761,12 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 ],
                 ofItemAtPath: fileDest.path
             )
-        } else if inode.isSymlink {
-            // Read symlink target
-            if let target = readSymlinkTarget(reader: reader, path: sourcePath) {
-                guard let baseName else {
-                    throw ClientArchiveError.invalidPath(path: sourcePath)
-                }
-                let linkDest = destDir.appendingPathComponent(baseName)
-                try FileManager.default.createSymbolicLink(atPath: linkDest.path, withDestinationPath: target)
+        } else if let target = try symlinks.target(of: sourcePath) {
+            guard let baseName else {
+                throw ClientArchiveError.invalidPath(path: sourcePath)
             }
+            let linkDest = destDir.appendingPathComponent(baseName)
+            try FileManager.default.createSymbolicLink(atPath: linkDest.path, withDestinationPath: target)
         }
         // Skip other file types (devices, fifos, sockets)
     }

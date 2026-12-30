@@ -67,6 +67,8 @@ extension ContainerStartRoute {
                     req.logger.debug("Started container \(id)")
                 }
 
+            } catch ClientContainerError.removedBeforeStart {
+                throw Abort(.notFound, reason: "No such container: \(id)")
             } catch {
                 // Started anyway: by another request that won the race, or despite the error
                 // (`handleFailedStart` finds the container running).
@@ -333,7 +335,7 @@ extension ContainerStartRoute {
                     dnsServer: dnsServer,
                     broadcaster: broadcaster
                 )
-                await ContainerRestartState.shared.reset(id: nativeId)
+                await ContainerRestartState.shared.reset(id: nativeId, unlessStartedSince: generation)
                 return
             }
 
@@ -358,13 +360,12 @@ extension ContainerStartRoute {
                 return
             }
 
-            await ContainerRestartState.shared.markPendingRestart(id: nativeId)
+            await ContainerRestartState.shared.markPendingRestart(id: nativeId, unlessStartedSince: generation)
             let backoffDelay = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(
                 id: nativeId, ranAtLeast10Seconds: executionDuration >= 10)
             try? await Task.sleep(nanoseconds: backoffDelay)
 
             guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting stale restart for \(nativeId) — a newer lifecycle has taken over")
                 return
             }
@@ -379,7 +380,7 @@ extension ContainerStartRoute {
                         hasBeenManuallyStopped: explicitlyStopped || stoppedDuringBackoff)
                 } ?? false
             guard stillWantsRestart else {
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
                 // It stays stopped after all, so its DNS goes as on any other exit (#579).
                 if await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
@@ -398,8 +399,12 @@ extension ContainerStartRoute {
                 // ended the previous run, whose observer keeps the claim it broadcast under, so
                 // this must not join it — every restart after the first would go unreported.
                 restartedEpoch = await DieEventOwnership.shared.beginRestartedRun(id: nativeId)
+            } catch ClientContainerError.removedBeforeStart {
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
+                logger.info("restart-policy: aborting restart for \(nativeId) — it was removed meanwhile")
+                return
             } catch {
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
                 // Its exit was reported above; staying stopped, it keeps no DNS aliases. A newer
                 // lifecycle (a manual start) that took over keeps them, which may be why this
@@ -414,7 +419,7 @@ extension ContainerStartRoute {
                 }
                 return
             }
-            await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+            await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
 
             let restartedSnapshot = await ContainerStartRoute.performPostStartSetup(
                 id: nativeId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger

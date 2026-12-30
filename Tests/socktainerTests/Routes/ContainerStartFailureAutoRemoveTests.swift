@@ -614,6 +614,29 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
 
+    @Test("a container replaced before its start is 404, and its --rm replacement is left alone", arguments: ["start", "restart"])
+    func replacedBeforeStart(action: String) async throws {
+        let container = try snapshot("replaced-before-\(action)")
+        let removed = ClientContainerError.removedBeforeStart(id: container.id)
+        let mock = StaticSnapshotClientMock(snapshot: container, startError: removed, restartError: removed)
+        await ContainerInfoCache.shared.markAutoRemove(hexId: "replacement-\(action)", nativeId: container.id)
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerStartRoute(client: mock))
+            try app.register(collection: ContainerRestartRoute(client: mock))
+            try await app.testing().test(.POST, "/v1.51/containers/\(container.id)/\(action)") { res async in
+                #expect(res.status == .notFound)
+            }
+        }
+
+        #expect(await mock.deleted.isEmpty)
+        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == nil)
+        #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: container.id))
+    }
+
     @Test("a start that threw but left the container running is not handled as failed")
     func threwButRuns() async throws {
         let container = try makeContainerSnapshot(

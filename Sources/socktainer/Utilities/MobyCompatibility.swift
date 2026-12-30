@@ -29,16 +29,13 @@ extension ContainerSnapshot {
     ///
     /// `RuntimeStatus` has no `created` case, so this has to be derived, and
     /// neither signal suffices alone: `startedDate` lives in the apiserver's
-    /// memory and is lost across `container system stop`, while `rootfs.ext4`
-    /// is provisioned at start and outlives the stop but can be removed
-    /// out-of-band. Requiring both keeps a container that ran before a daemon
-    /// restart out of the `created` bucket. Same check `rename` admits on.
+    /// memory and is lost across `container system stop`, while the bundle's
+    /// rootfs record is written at first boot and outlives the stop.
+    /// Requiring both keeps a container that ran before a daemon restart out
+    /// of the `created` bucket. Same check `rename` admits on.
     public var hasNeverStarted: Bool {
         guard status == .stopped, startedDate == nil else { return false }
-        let rootfs = AppleContainerTimestampResolver.appSupportURL
-            .appendingPathComponent("containers").appendingPathComponent(id)
-            .appendingPathComponent("rootfs.ext4")
-        return !FileManager.default.fileExists(atPath: rootfs.path)
+        return !ContainerRootfs.shared.hasBooted(containerId: id)
     }
 
     /// Docker's `State.Status` for this container.

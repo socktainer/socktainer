@@ -11,6 +11,7 @@ import Testing
 /// PendingAttachStart and `POST /start` boots the container with them.
 @Suite("PendingAttachStart")
 struct PendingAttachStartTests {
+    private static let dockerId = DockerContainerID.hexId(nativeId: "orders", createdAt: Date(timeIntervalSince1970: 1_766_500_000.25))
 
     private func makePipes() throws -> StdioPipes {
         try #require(StdioPipes.make(.all))
@@ -21,7 +22,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         #expect(await registry.claim(containerId: "c1") != nil)
@@ -36,7 +37,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         let waiter = Task { try await registry.waitForStart(containerId: "c1", token: token) }
@@ -52,7 +53,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         let waiter = Task { try await registry.waitForStart(containerId: "c1", token: token) }
@@ -68,7 +69,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
 
         let waiter = Task { try await registry.waitForStart(containerId: "c1", token: token) }
         try await Task.sleep(nanoseconds: 20_000_000)
@@ -83,7 +84,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         #expect(await registry.claim(containerId: "c1") != nil)
@@ -103,23 +104,23 @@ struct PendingAttachStartTests {
             second.closeAll()
         }
 
-        #expect(await registry.park(containerId: "c1", pipes: first) != nil)
-        #expect(await registry.park(containerId: "c1", pipes: second) == nil)
-        #expect(await registry.park(containerId: "c2", pipes: second) != nil, "other containers are unaffected")
+        #expect(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: first) != nil)
+        #expect(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: second) == nil)
+        #expect(await registry.park(containerId: "c2", hexId: Self.dockerId, pipes: second) != nil, "other containers are unaffected")
     }
 
     @Test("pipes whose stream never started are released, and the container can be attached again")
     func unadoptedEntryReleased() async throws {
         let registry = PendingAttachStart(adoptionTimeoutNs: 50_000_000)
         let pipes = try makePipes()
-        _ = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        _ = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
 
         try await Task.sleep(nanoseconds: 200_000_000)
 
         #expect(await registry.claim(containerId: "c1") == nil, "a start must not boot with pipes nobody reads")
         let again = try makePipes()
         defer { again.closeAll() }
-        #expect(await registry.park(containerId: "c1", pipes: again) != nil, "a new attach must not get 409")
+        #expect(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: again) != nil, "a new attach must not get 409")
     }
 
     @Test("a start that arrives before the stream adopts its pipes waits for it")
@@ -127,7 +128,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart()
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
 
         let claim = Task { await registry.claim(containerId: "c1") }
         try await Task.sleep(nanoseconds: 20_000_000)
@@ -140,7 +141,7 @@ struct PendingAttachStartTests {
     func claimGivesUpWhenUnadopted() async throws {
         let registry = PendingAttachStart(adoptionTimeoutNs: 50_000_000)
         let pipes = try makePipes()
-        _ = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        _ = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
 
         #expect(await registry.claim(containerId: "c1") == nil)
     }
@@ -150,7 +151,7 @@ struct PendingAttachStartTests {
         let registry = PendingAttachStart(adoptionTimeoutNs: 50_000_000)
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await registry.park(containerId: "c1", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: Self.dockerId, pipes: pipes))
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -167,7 +168,7 @@ struct PendingAttachStartTests {
     func awaitStartClientGone() async throws {
         let id = "pending-attach-gone-\(UUID().uuidString.lowercased())"
         let pipes = try makePipes()
-        let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
+        let token = try #require(await PendingAttachStart.shared.park(containerId: id, hexId: Self.dockerId, pipes: pipes))
 
         let process = await PendingAttachStart.awaitStart(containerId: id, token: token, pipes: pipes, clientGone: {})
 
@@ -181,7 +182,7 @@ struct PendingAttachStartTests {
         let id = "pending-attach-started-\(UUID().uuidString.lowercased())"
         let pipes = try makePipes()
         defer { pipes.closeAll() }
-        let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
+        let token = try #require(await PendingAttachStart.shared.park(containerId: id, hexId: Self.dockerId, pipes: pipes))
 
         let starter = Task {
             try await Task.sleep(nanoseconds: 20_000_000)

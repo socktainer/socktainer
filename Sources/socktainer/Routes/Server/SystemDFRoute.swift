@@ -25,7 +25,8 @@ protocol ContainerDiskUsageProviding: Sendable {
 
 struct ContainerClientDiskUsageProvider: ContainerDiskUsageProviding {
     func diskUsage(id: String) async throws -> UInt64 {
-        try await ContainerClient().diskUsage(id: id)
+        let bundleUsage = try await ContainerClient().diskUsage(id: id)
+        return bundleUsage + ContainerRootfs.shared.ownedAllocatedSize(containerId: id)
     }
 }
 

@@ -35,11 +35,14 @@ actor ContainerRestartState {
         attempts[id] = count
     }
 
-    func markPendingRestart(id: String) {
+    /// Set and cleared by the run that ended: by then its name may have been started again.
+    func markPendingRestart(id: String, unlessStartedSince generation: Int) {
+        guard isCurrent(id: id, generation: generation) else { return }
         pendingRestart.insert(id)
     }
 
-    func clearPendingRestart(id: String) {
+    func clearPendingRestart(id: String, unlessStartedSince generation: Int) {
+        guard isCurrent(id: id, generation: generation) else { return }
         pendingRestart.remove(id)
     }
 
@@ -73,5 +76,11 @@ actor ContainerRestartState {
         pendingRestart.remove(id)
         backoffMillis.removeValue(forKey: id)
         generation[id] = (generation[id] ?? 0) + 1
+    }
+
+    /// For a run whose cleanup ends late: by then its name may have been started again.
+    func reset(id: String, unlessStartedSince generation: Int) {
+        guard isCurrent(id: id, generation: generation) else { return }
+        reset(id: id)
     }
 }

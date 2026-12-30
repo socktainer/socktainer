@@ -849,7 +849,7 @@ extension ContainerCreateRoute {
                     let needsCopyUp = !copyUpCandidates.isEmpty
                     let containerId = containerConfiguration.id
                     // Registered before the container exists, so a start by name cannot slip in first.
-                    if needsCopyUp { PendingCopyUps.shared.begin(containerId: containerId) }
+                    if needsCopyUp { await PendingCopyUps.shared.begin(containerId: containerId) }
                     defer { if needsCopyUp { PendingCopyUps.shared.finish(containerId: containerId) } }
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then

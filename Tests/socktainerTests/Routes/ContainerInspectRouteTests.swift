@@ -518,7 +518,8 @@ struct ContainerInspectRouteRestartPolicyTests {
         let snapshot = makeSnapshot(nativeId: nativeId, restartPolicyLabel: encodedPolicy(name: "always"))
         let mock = InspectMock(snapshot: snapshot)
 
-        await ContainerRestartState.shared.markPendingRestart(id: nativeId)
+        let generation = await ContainerRestartState.shared.currentGeneration(id: nativeId)
+        await ContainerRestartState.shared.markPendingRestart(id: nativeId, unlessStartedSince: generation)
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)

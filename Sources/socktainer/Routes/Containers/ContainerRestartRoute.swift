@@ -43,7 +43,7 @@ extension ContainerRestartRoute {
 
             do {
                 try await client.restart(id: id, signal: signal, timeout: timeout)
-            } catch ClientContainerError.notFound {
+            } catch ClientContainerError.notFound, ClientContainerError.removedBeforeStart {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")

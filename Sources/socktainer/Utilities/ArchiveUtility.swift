@@ -127,8 +127,10 @@ struct ArchiveUtility {
     static func unpack(
         tarPath: URL,
         to formatter: EXT4.Formatter,
-        destinationPath targetPath: String
+        destinationPath targetPath: String,
+        symlinks: RootfsSymlinks
     ) throws {
+        var symlinks = symlinks
         let archiveReader = try ArchiveReader(
             format: .paxRestricted,
             filter: compressionFilter(of: tarPath),
@@ -140,9 +142,10 @@ struct ArchiveUtility {
         defer { reusableBuffer.deallocate() }
 
         for (entry, streamReader) in archiveReader.makeStreamingIterator() {
-            guard let fullPath = destinationPath(for: entry.path, under: targetPath) else {
+            guard let requestedPath = destinationPath(for: entry.path, under: targetPath) else {
                 continue
             }
+            let fullPath = try symlinks.place(entry, at: requestedPath)
 
             let filePath = FilePath(fullPath)
             let ts = FileTimestamps(
