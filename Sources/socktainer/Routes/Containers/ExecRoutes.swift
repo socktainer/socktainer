@@ -26,9 +26,23 @@ actor ExecManager {
         var containerHexId: String? = nil
     }
 
+    enum ExitCodeWaitOutcome: Sendable, Equatable {
+        case exited(Int32)
+        case purged
+        case timedOut
+        case cancelled
+    }
+
+    private struct ExitCodeWaiter {
+        let token: UUID
+        let continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>
+        let timer: Task<Void, Never>
+    }
+
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    private var exitCodeWaiters: [String: [ExitCodeWaiter]] = [:]
     // Execs whose exit code is only `recordStall`'s provisional -1: their process
     // has not been seen to exit, so they stay in their container's `ExecIDs`.
     private var stalledIds: Set<String> = []
@@ -52,6 +66,7 @@ actor ExecManager {
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
         stalledIds.remove(id)
+        resumeWaiters(for: id, outcome: .purged)
     }
 
     // The execs recorded for one container instance, oldest first.
@@ -67,7 +82,7 @@ actor ExecManager {
         ids(forContainerHexId: hexId).filter { exitCodes[$0] == nil || stalledIds.contains($0) }
     }
 
-    // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
+    // Drop every exec belonging to the removed instance, waking any concurrent waiter immediately.
     func removeAll(forContainerHexId hexId: String) {
         let removed = Set(ids(forContainerHexId: hexId))
         guard !removed.isEmpty else { return }
@@ -76,6 +91,7 @@ actor ExecManager {
             exitCodes.removeValue(forKey: id)
             startedIds.remove(id)
             stalledIds.remove(id)
+            resumeWaiters(for: id, outcome: .purged)
         }
         order.removeAll { removed.contains($0) }
     }
@@ -101,6 +117,7 @@ actor ExecManager {
         guard storage[id] != nil else { return }
         exitCodes[id] = code
         stalledIds.remove(id)
+        resumeWaiters(for: id, outcome: .exited(code))
     }
 
     // The process's exit has not been observed in time: GET /exec/{id}/json
@@ -111,6 +128,7 @@ actor ExecManager {
         guard storage[id] != nil else { return }
         exitCodes[id] = -1
         stalledIds.insert(id)
+        resumeWaiters(for: id, outcome: .exited(-1))
     }
 
     func exitCode(id: String) -> Int32? {
@@ -118,14 +136,71 @@ actor ExecManager {
     }
 
     // The Docker client reads the exit code with a single GET /exec/{id}/json
-    // right after the start stream closes. Wait for a code or the deadline while
-    // the exec exists. After a purge, setExitCode ignores all late writes.
-    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000, pollNanoseconds: UInt64 = 25_000_000) async -> Int32? {
-        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
-        while storage[id] != nil && exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: pollNanoseconds)
+    // right after the start stream closes. Wait for a code, a purge, or the
+    // deadline. After a purge, setExitCode ignores all late writes.
+    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000) async -> Int32? {
+        if case .exited(let code) = await waitForExitCodeOutcome(id: id, timeoutNanoseconds: timeoutNanoseconds) {
+            return code
         }
-        return exitCodes[id]
+        return nil
+    }
+
+    func waitForExitCodeOutcome(
+        id: String,
+        timeoutNanoseconds: UInt64 = 12_000_000_000,
+        onWaiterRegistered: (@Sendable () -> Void)? = nil
+    ) async -> ExitCodeWaitOutcome {
+        guard storage[id] != nil else { return .purged }
+        if let code = exitCodes[id] { return .exited(code) }
+        if Task.isCancelled { return .cancelled }
+        guard timeoutNanoseconds > 0 else { return .timedOut }
+
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>) in
+                guard storage[id] != nil else {
+                    continuation.resume(returning: .purged)
+                    return
+                }
+                if let code = exitCodes[id] {
+                    continuation.resume(returning: .exited(code))
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
+                let timer = Task.detached { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    guard !Task.isCancelled else { return }
+                    await self?.resolveWaiter(id: id, token: token, outcome: .timedOut)
+                }
+                exitCodeWaiters[id, default: []].append(ExitCodeWaiter(token: token, continuation: continuation, timer: timer))
+                onWaiterRegistered?()
+            }
+        } onCancel: {
+            Task { await self.resolveWaiter(id: id, token: token, outcome: .cancelled) }
+        }
+    }
+
+    private func resumeWaiters(for id: String, outcome: ExitCodeWaitOutcome) {
+        guard let waiters = exitCodeWaiters.removeValue(forKey: id) else { return }
+        for waiter in waiters {
+            waiter.timer.cancel()
+            waiter.continuation.resume(returning: outcome)
+        }
+    }
+
+    private func resolveWaiter(id: String, token: UUID, outcome: ExitCodeWaitOutcome) {
+        guard var waiters = exitCodeWaiters[id], let index = waiters.firstIndex(where: { $0.token == token }) else { return }
+        let waiter = waiters.remove(at: index)
+        if waiters.isEmpty {
+            exitCodeWaiters.removeValue(forKey: id)
+        } else {
+            exitCodeWaiters[id] = waiters
+        }
+        waiter.timer.cancel()
+        waiter.continuation.resume(returning: outcome)
     }
 }
 
