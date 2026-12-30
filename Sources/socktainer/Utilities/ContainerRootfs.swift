@@ -137,9 +137,16 @@ struct ContainerRootfs: Sendable {
         do {
             try await adopt(override)
         } catch {
-            try? FileManager.default.removeItem(atPath: override.source)
+            removeUnlessReferenced(URL(fileURLWithPath: override.source))
             throw error
         }
+    }
+
+    /// A create can fail for the caller after Apple Container recorded the container: its
+    /// reply was lost. The startup sweep removes a file kept here that nothing references.
+    private func removeUnlessReferenced(_ file: URL) {
+        guard unreferencedOwnedFiles().contains(where: { $0.lastPathComponent == file.lastPathComponent }) else { return }
+        try? FileManager.default.removeItem(at: file)
     }
 
     /// Resolved before the native delete: the record naming the file goes with the bundle.

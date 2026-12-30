@@ -423,6 +423,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
         let existsInRootfs = reader.exists(FilePath(normalizedPath))
         // The rootfs reader cannot see volume and bind mounts; a running
         // container answers through an exec in its own mount namespace.
@@ -444,7 +445,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: try symlinks.target(of: normalizedPath) ?? ""
         )
     }
 
@@ -465,6 +466,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         // Open the ext4 filesystem
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
 
         // Check if path exists and get stat. Like moby's lstat-based path
         // resolution, a final-component symlink is reported as the symlink
@@ -496,7 +498,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: try symlinks.target(of: normalizedPath) ?? ""
         )
 
         // Create temporary directory for tar creation
@@ -518,7 +520,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
             // Extract the requested path to the staging directory
-            try extractPathToDirectory(reader: reader, sourcePath: normalizedPath, destDir: stagingDir)
+            try extractPathToDirectory(reader: reader, symlinks: symlinks, sourcePath: normalizedPath, destDir: stagingDir)
 
             // Create tar archive from the staging directory
             try ArchiveUtility.create(tarPath: tarPath, from: stagingDir)
@@ -536,7 +538,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             entry.group = inode.fullGid
             entry.modificationDate = Date(timeIntervalSince1970: TimeInterval(inode.mtime))
             if inode.isSymlink {
-                entry.symlinkTarget = readSymlinkTarget(reader: reader, path: normalizedPath)
+                entry.symlinkTarget = pathStat.linkTarget
             }
             let data = inode.isRegularFile ? try reader.readFile(at: FilePath(normalizedPath)) : nil
             if let data {
@@ -608,24 +610,34 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     /// Staging is instant whatever the image size, while a rootfs write repacks the whole
     /// ext4, so only what staging cannot carry (directories, symlinks) goes to the rootfs.
-    /// A write beneath a mount point would also be hidden by the mount once the container
-    /// boots; the staged per-file mounts land on top of it instead.
     private func shouldStageNeverStartedUpload(
         container: ContainerSnapshot, destinationPath: String, tarPath: URL
     ) throws -> Bool {
-        guard container.startedDate == nil, !ContainerRootfs(appSupport: appSupportPath).hasBooted(containerId: container.id) else {
-            return false
-        }
-        let entries = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
-        let mountPoints = container.configuration.mounts.map(\.destination).filter { $0 != "/" }
-        let landsUnderMount = entries.contains { entry in
-            mountPoints.contains { entry.guestPath == $0 || entry.guestPath.hasPrefix($0 + "/") }
-        }
-        let carriesOnlyPlainFiles = entries.allSatisfy {
+        guard hasNeverStarted(container) else { return false }
+        return try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).allSatisfy {
             if case .file = $0.kind { return true }
             return false
         }
-        return landsUnderMount || carriesOnlyPlainFiles
+    }
+
+    private func hasNeverStarted(_ container: ContainerSnapshot) -> Bool {
+        container.startedDate == nil && !ContainerRootfs(appSupport: appSupportPath).hasBooted(containerId: container.id)
+    }
+
+    /// The mount would hide what is written beneath it once the container boots.
+    private func refuseEntriesBeneathMounts(
+        _ entries: [ArchiveEntryPlan], of container: ContainerSnapshot, symlinks: RootfsSymlinks
+    ) throws {
+        let mountPoints = container.configuration.mounts
+            .map { (try? symlinks.resolve($0.destination)) ?? DockerEnvFile.normalized($0.destination) }
+            .filter { $0 != "/" }
+        for entry in entries {
+            let landing = try symlinks.landingPath(of: entry.guestPath, isDirectory: entry.isDirectory)
+            if let mountPoint = mountPoints.first(where: { landing == $0 || landing.hasPrefix($0 + "/") }) {
+                throw ClientArchiveError.operationFailed(
+                    message: "cannot copy a directory or symlink beneath the mount \(mountPoint) of \(container.id) before it starts")
+            }
+        }
     }
 
     /// Extract a tar archive into a container's filesystem at the specified path
@@ -692,7 +704,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         try await writeArchive(
-            intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+            of: container, intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
             noOverwriteDirNonDir: noOverwriteDirNonDir)
     }
 
@@ -709,16 +721,17 @@ struct ClientArchiveService: ClientArchiveProtocol {
             hexId: hexId, cloning: imageSnapshot, readOnly: container.configuration.readOnly
         ) { owned in
             try await writeArchive(
-                intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
+                of: container, intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
                 noOverwriteDirNonDir: noOverwriteDirNonDir)
             try await adoptOwnedRootfs(container, hexId, owned)
         }
     }
 
     private func writeArchive(
-        intoRootfs rootfsPath: URL, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+        of container: ContainerSnapshot, intoRootfs rootfsPath: URL, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
     ) async throws {
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let symlinks = RootfsSymlinks(rootfs: rootfsPath, reader: reader)
         try validateArchiveEntries(
             reader: reader,
             tarPath: tarPath,
@@ -726,36 +739,26 @@ struct ClientArchiveService: ClientArchiveProtocol {
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
 
-        let archiveCarriesNothing = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath).isEmpty
-        guard !archiveCarriesNothing else { return }
+        let entries = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
+        guard !entries.isEmpty else { return }
+        if hasNeverStarted(container) {
+            try refuseEntriesBeneathMounts(entries, of: container, symlinks: symlinks)
+        }
 
         try await putArchiveFallback(
             rootfsPath: rootfsPath,
+            reader: reader,
+            symlinks: symlinks,
             destinationPath: destinationPath,
             inputTarPath: tarPath
         )
     }
 
-    /// Hold an archive uploaded before the container was ever started.
-    ///
-    /// Only regular files: a directory would need a whole-directory mount,
-    /// which hides what the image put there, and a symlink has no mount that
-    /// reproduces it. Both are refused while the copy can still be retried
-    /// after start.
+    /// Hold an archive of regular files uploaded before the container was ever started.
     private func stagePreStartInjection(
         container: ContainerSnapshot, destinationPath: String, tarPath: URL
     ) async throws {
         let plan = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
-        for entry in plan {
-            if case .symlink = entry.kind {
-                throw ClientArchiveError.operationFailed(
-                    message: "cannot copy a symlink into \(container.id) before it starts")
-            }
-            if case .directory = entry.kind {
-                throw ClientArchiveError.operationFailed(
-                    message: "cannot copy a directory into \(container.id) before it starts")
-            }
-        }
 
         // An empty tar carries nothing to stage, and `ArchiveReader.extractContents`
         // rejects an archive with no entries, so extracting it would turn a no-op
@@ -793,6 +796,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let relativePath: String
         let guestPath: String
         let kind: Kind
+        var isDirectory: Bool {
+            if case .directory = kind { return true }
+            return false
+        }
         let mode: UInt32
         // Owner and mtime recorded in the tar, applied as Docker Engine does.
         var uid: UInt32? = nil
@@ -1602,6 +1609,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// Fallback PUT using full read-modify-write approach
     private func putArchiveFallback(
         rootfsPath: URL,
+        reader: EXT4.EXT4Reader,
+        symlinks: RootfsSymlinks,
         destinationPath: String,
         inputTarPath: URL
     ) async throws {
@@ -1617,7 +1626,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         // Step 1: Export existing filesystem to tar
-        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         try reader.export(archive: FilePath(exportedTarPath.path))
 
         // Step 2: Get the size of the existing rootfs to create a new one of similar size
@@ -1645,7 +1653,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
         try ArchiveUtility.unpack(
             tarPath: inputTarPath,
             to: formatter,
-            destinationPath: destinationPath
+            destinationPath: destinationPath,
+            symlinks: symlinks
         )
 
         // Step 6: Finalize the new filesystem
@@ -1668,29 +1677,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
             try? FileManager.default.moveItem(at: backupPath, to: rootfsPath)
             throw ClientArchiveError.operationFailed(message: "Failed to replace rootfs: \(error.localizedDescription)")
         }
-    }
-
-    /// Read a symlink's target.
-    ///
-    /// EXT4.EXT4Reader has no public symlink API — `readFile(followSymlinks:
-    /// false)` rejects symlink inodes with `notAFile`, and `followSymlinks:
-    /// true` returns the *target file's* content. Fast symlinks (target < 60
-    /// bytes, the overwhelming majority in practice) store the target inline
-    /// in the inode block field, which is public; slow symlinks (>= 60 bytes)
-    /// are not readable through the public API and report nil.
-    private func readSymlinkTarget(reader: EXT4.EXT4Reader, path: String) -> String? {
-        guard
-            let inode = try? reader.stat(FilePath(path), followSymlinks: false).inode,
-            inode.isSymlink
-        else {
-            return nil
-        }
-        let targetLength = inode.size
-        guard targetLength > 0, targetLength < 60 else {
-            return nil
-        }
-        let blockBytes = Mirror(reflecting: inode.block).children.map { $0.value as! UInt8 }
-        return String(bytes: blockBytes.prefix(Int(targetLength)), encoding: .utf8)
     }
 
     private func validateArchiveEntries(
@@ -1732,7 +1718,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// Symlinks are reported as symlinks (non-following stat, matching moby's
     /// lstat semantics) — recursive children are only listed for real
     /// directories, never followed through symlinks.
-    private func extractPathToDirectory(reader: EXT4.EXT4Reader, sourcePath: String, destDir: URL) throws {
+    private func extractPathToDirectory(
+        reader: EXT4.EXT4Reader, symlinks: RootfsSymlinks, sourcePath: String, destDir: URL
+    ) throws {
         let (_, inode) =
             try (try? reader.stat(FilePath(sourcePath), followSymlinks: false))
             ?? reader.stat(FilePath(sourcePath))
@@ -1755,7 +1743,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             let entries = try reader.listDirectory(FilePath(sourcePath))
             for entry in entries {
                 let childPath = sourcePath == "/" ? "/\(entry)" : "\(sourcePath)/\(entry)"
-                try extractPathToDirectory(reader: reader, sourcePath: childPath, destDir: dirDest)
+                try extractPathToDirectory(reader: reader, symlinks: symlinks, sourcePath: childPath, destDir: dirDest)
             }
         } else if inode.isRegularFile {
             // Read file contents
@@ -1777,15 +1765,12 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 ],
                 ofItemAtPath: fileDest.path
             )
-        } else if inode.isSymlink {
-            // Read symlink target
-            if let target = readSymlinkTarget(reader: reader, path: sourcePath) {
-                guard let baseName else {
-                    throw ClientArchiveError.invalidPath(path: sourcePath)
-                }
-                let linkDest = destDir.appendingPathComponent(baseName)
-                try FileManager.default.createSymbolicLink(atPath: linkDest.path, withDestinationPath: target)
+        } else if let target = try symlinks.target(of: sourcePath) {
+            guard let baseName else {
+                throw ClientArchiveError.invalidPath(path: sourcePath)
             }
+            let linkDest = destDir.appendingPathComponent(baseName)
+            try FileManager.default.createSymbolicLink(atPath: linkDest.path, withDestinationPath: target)
         }
         // Skip other file types (devices, fifos, sockets)
     }

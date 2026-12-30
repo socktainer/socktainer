@@ -568,14 +568,15 @@ struct ClientContainerService: ClientContainerProtocol {
     static func adoptOwnedRootfs(container: ContainerSnapshot, hexId: String, rootfs: Filesystem) async throws {
         let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
         try await preStartInjectionAdmission.withSlot {
+            let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
+            let kernel = try await ClientKernel.getDefaultKernel(for: .current)
+            // Checked right before the delete, which goes by name and would take a replacement.
             let current = try await client.withClient { try await $0.get(id: container.id) }
             try requireStillStopped(current, hexId: hexId)
             guard current.startedDate == nil else {
                 throw ClientArchiveError.startedDuringCopy(containerId: container.id)
             }
             let configuration = pinningCreation(current)
-            let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
-            let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             try await client.withClient { try await $0.delete(id: container.id, force: true) }
             do {
                 try await client.withClient {

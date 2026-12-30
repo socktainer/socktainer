@@ -34,7 +34,6 @@ enum ContainerAutoRemoveCleanup {
 
         await removeVolumes(ContainerAnonymousVolumes.names(labels: labels))
         ExtraHostsFile.remove(labels: labels)
-        await rootfs.releaseReaped(hexId: hexId)
 
         if let dnsServer {
             ContainerAliasCleanup.unregisterAllAliases(
@@ -61,5 +60,8 @@ enum ContainerAutoRemoveCleanup {
         // die-event bookkeeping is released. It also refuses later claims: a second observer
         // still resolving the same exit would otherwise find no record and emit another `die`.
         await DieEventOwnership.shared.forget(id: cached?.nativeId ?? nativeId)
+        // Last, because it can wait: by then the name may belong to a new container, whose
+        // DNS aliases the steps above would remove.
+        await rootfs.releaseReaped(hexId: hexId)
     }
 }

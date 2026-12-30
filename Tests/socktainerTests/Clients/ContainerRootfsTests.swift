@@ -251,6 +251,29 @@ struct ContainerRootfsTests {
         #expect(!FileManager.default.fileExists(atPath: owned.source))
     }
 
+    @Test("--rm cleanup clears what is keyed by name before it waits for Apple to delete the record")
+    func nameKeyedCleanupComesBeforeTheWait() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let nativeId = "web-\(UUID().uuidString.lowercased())"
+        let hexId = DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 1_766_500_000))
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.rootfs.provision(hexId: hexId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: nativeId, override: owned)
+        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "nginx:1.27", labels: [:])
+
+        async let cleanup: Void = ContainerAutoRemoveCleanup.perform(
+            hexId: hexId, nativeId: nativeId, fallbackImage: "nginx:1.27", fallbackLabels: [:],
+            dnsServer: nil, broadcaster: nil, rootfs: fixture.rootfs, removeVolumes: { _ in })
+        while await ContainerInfoCache.shared.get(id: hexId) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try FileManager.default.removeItem(at: fixture.appSupport.appendingPathComponent("containers/\(nativeId)"))
+        await cleanup
+
+        #expect(!FileManager.default.fileExists(atPath: owned.source))
+    }
+
     @Test("a --rm container's rootfs goes once Apple deletes its record")
     func releaseWaitsForAppleToDeleteTheRecord() async throws {
         let fixture = RootfsFixture()
