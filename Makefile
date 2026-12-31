@@ -75,7 +75,7 @@ help:
 
 .PHONY: test
 test: lint-pipes
-	@$(SWIFT) test -c $(BUILD_CONFIGURATION)
+	@$(if $(TEST_TIME_LIMIT),bash scripts/test-with-time-limit.sh) $(SWIFT) test -c $(BUILD_CONFIGURATION)
 
 # Prevent Foundation's Pipe() from being used when passing fds to Apple Container
 # APIs (createProcess/bootstrap). Apple closes those fds immediately after duping
