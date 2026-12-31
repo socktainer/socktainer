@@ -261,7 +261,8 @@ struct StagedCopyArchiveTests {
             var errors: [String] = []
         }
         let failures = Failures()
-        DispatchQueue.concurrentPerform(iterations: 64) { i in
+        // Many: an lstat fails only at the moment another merge changes the ACL.
+        DispatchQueue.concurrentPerform(iterations: 512) { i in
             do {
                 try StagedCopyArchive.merge(
                     rootfsTar: rootfs, staged: staged, into: dir.appendingPathComponent("merged-\(i).tar"))

@@ -12,8 +12,8 @@ import Logging
 enum StagedCopyArchive {
     private static let chunkSize = 1 << 20
     private static let log = Logger(label: "socktainer.archive")
-    /// Serializes snapshots: concurrent exports of one container would otherwise
-    /// restore each other's ACL grants, and a copy of a file whose ACL changes fails.
+    /// Serializes snapshots and `status`: concurrent exports of one container would otherwise
+    /// restore each other's ACL grants, and a copy or lstat of a file whose ACL changes fails.
     private static let snapshotLock = NSLock()
 
     /// One entry to add, with its path relative to the rootfs root.
@@ -162,11 +162,7 @@ enum StagedCopyArchive {
     /// Owned by root, as `docker cp` leaves a copy without `-a`. Nil for a socket,
     /// which moby's tar leaves out, and a device, whose numbers ArchiveWriter cannot write.
     private static func entry(path: String, host: URL) throws -> Entry? {
-        // Not FileManager's attributes: they read the ACL, which a concurrent export may be changing.
-        var info = stat()
-        guard lstat(host.path, &info) == 0 else {
-            throw ArchiveUtilityError.entryReadFailed("\(host.path): \(String(cString: strerror(errno)))")
-        }
+        let info = try status(host.path)
         let date = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9)
         let kind: Entry.Kind
         switch info.st_mode & S_IFMT {
@@ -181,10 +177,20 @@ enum StagedCopyArchive {
         return Entry(path: path, kind: kind, permissions: info.st_mode & 0o7777, modificationDate: date)
     }
 
+    /// `lstat`, which fails with ERANGE while a concurrent export changes the file's ACL.
+    private static func status(_ path: String) throws -> stat {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            throw ArchiveUtilityError.entryReadFailed("\(path): \(String(cString: strerror(errno)))")
+        }
+        return info
+    }
+
     /// `path`'s `S_IFMT` bits, without following a final symlink; nil when it is gone.
     private static func fileType(_ path: String) -> mode_t? {
-        var info = stat()
-        return lstat(path, &info) == 0 ? info.st_mode & S_IFMT : nil
+        (try? status(path)).map { $0.st_mode & S_IFMT }
     }
 
     private static func write(
