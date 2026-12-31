@@ -598,9 +598,22 @@ struct ClientContainerService: ClientContainerProtocol {
         return configuration
     }
 
+    /// The mounts to rebuild `container` with, or nil to leave it as it is. One that ran is left
+    /// alone: a rebuild would discard its rootfs. Files are staged only before the first start,
+    /// so they are an earlier container's, or came while that start was under way.
+    static func mountsForRebuild(of container: ContainerSnapshot, staged: [Filesystem]) -> [Filesystem]? {
+        guard let mounts = mountsWithPreStartInjections(container.configuration.mounts, staged: staged) else { return nil }
+        guard container.hasNeverStarted else {
+            Logger(label: "socktainer.prestart").warning(
+                "files copied into \(container.id) before its first start are left out: it has run since")
+            return nil
+        }
+        return mounts
+    }
+
     private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
         var configuration = Self.pinningCreation(container)
-        guard let mounts = Self.mountsWithPreStartInjections(configuration.mounts, staged: staged) else { return }
+        guard let mounts = Self.mountsForRebuild(of: container, staged: staged) else { return }
         configuration.mounts = mounts
         let rebuilt = configuration
 
@@ -934,13 +947,14 @@ struct ClientContainerService: ClientContainerProtocol {
         guard let container = try await getContainer(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
-        try await Self.removeInstance(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) {
+        let hexId = DockerContainerID.hexId(for: container)
+        try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
             try await containerClient.withClient { try await $0.delete(id: container.id) }
         }
         // After the delete, and by the native id: the reference a client holds may
         // be a derived Docker id, and a delete that failed leaves a container that
         // still needs its uploads.
-        try await PreStartInjectionStore.shared.clear(containerId: container.id)
+        try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
         ExtraHostsFile.remove(labels: container.configuration.labels)
     }
 
@@ -1186,13 +1200,14 @@ struct ClientContainerService: ClientContainerProtocol {
 
         for container in containersToDelete {
             do {
-                try await Self.removeInstance(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) {
+                let hexId = DockerContainerID.hexId(for: container)
+                try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
                     try await containerClient.withClient { try await $0.delete(id: container.id) }
                 }
                 // Pruning reclaims a container, so it reclaims what was staged for
                 // it too: those files are whatever a client uploaded, secrets
                 // included.
-                try await PreStartInjectionStore.shared.clear(containerId: container.id)
+                try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
                 ExtraHostsFile.remove(labels: container.configuration.labels)
                 deletedIds.append(container.id)
             } catch {

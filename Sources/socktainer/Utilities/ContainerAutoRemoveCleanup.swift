@@ -17,6 +17,8 @@ enum ContainerAutoRemoveCleanup {
         return await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) != .taken
     }
 
+    /// `exited`: false when the wait for the exit failed, so the container may still run with
+    /// its staged files mounted; they are kept.
     static func perform(
         hexId: String,
         nativeId: String,
@@ -24,6 +26,7 @@ enum ContainerAutoRemoveCleanup {
         fallbackLabels: [String: String],
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?,
+        exited: Bool = true,
         removeVolumes: @Sendable ([String]) async -> Void = { names in
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
         }
@@ -52,6 +55,7 @@ enum ContainerAutoRemoveCleanup {
                     labels: labels
                 ))
         }
+        if exited { try? await PreStartInjectionStore.shared.clear(containerId: nativeId, hexId: hexId) }
         await ContainerInfoCache.shared.remove(id: hexId)
         await RestartPolicyOverrideStore.shared.remove(id: hexId)
         await ExecManager.shared.removeAll(forContainerHexId: hexId)

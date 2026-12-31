@@ -33,7 +33,7 @@ private actor FailingTogetherClient: ClientContainerProtocol {
         await until { started == starts }
         throw ContainerStartFailureAutoRemoveTests.StartFailed()
     }
-    func delete(id: String) async throws { deleted.append(id) }
+    func delete(id: String) async throws { deleted.append(id == DockerContainerID.hexId(for: snapshot) ? snapshot.id : id) }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
@@ -202,6 +202,110 @@ struct ContainerStartFailureAutoRemoveTests {
         await ContainerInfoCache.shared.remove(id: container.id)
     }
 
+    private func created(_ nativeId: String, _ time: String) throws -> ContainerSnapshot {
+        try makeContainerSnapshot(
+            nativeId: nativeId, networks: [], labels: [AppleContainerTimestampResolver.legacyCreationTimestampLabel: time])
+    }
+
+    /// `confirmed`: the new container's create has recorded its options already. `reported`: an
+    /// exit observer or DELETE has reported the failed one's removal and taken its mark.
+    @Test(
+        "a failed start leaves a --rm container re-created under the name alone",
+        arguments: [(confirmed: true, reported: true), (true, false), (false, false)])
+    func leavesReCreatedContainer(confirmed: Bool, reported: Bool) async throws {
+        let failed = try created("rm-recreated-start-fails-\(confirmed)-\(reported)", "1")
+        let recreated = try created(failed.id, "2")
+        let (failedHex, recreatedHex) = (DockerContainerID.hexId(for: failed), DockerContainerID.hexId(for: recreated))
+        let store = PreStartInjectionStore.shared
+        await store.confirm(try await store.claimCreateOptions(containerId: failed.id, hexId: failedHex, autoRemove: true))
+        if !reported { await ContainerInfoCache.shared.markAutoRemove(hexId: failedHex, nativeId: failed.id) }
+        let claim = try await store.claimCreateOptions(containerId: failed.id, hexId: recreatedHex, autoRemove: true)
+        if confirmed {
+            await store.confirm(claim)
+            await ContainerInfoCache.shared.markAutoRemove(hexId: recreatedHex, nativeId: failed.id)
+        }
+        let mock = StaticSnapshotClientMock(snapshot: recreated)
+        let broadcaster = EventBroadcaster()
+
+        await ContainerStartRoute.handleFailedStart(
+            container: failed, codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: failed.id), client: mock,
+            logger: Logger(label: "test"), dnsServer: nil, broadcaster: broadcaster)
+
+        #expect(await mock.deleted.isEmpty)
+        #expect(await broadcaster.emittedRecently(id: failedHex, action: "destroy", within: 60) == !reported)
+        if confirmed {
+            #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: recreatedHex))
+        } else {
+            await store.confirm(claim)
+        }
+        #expect(await store.claimAutoRemove(containerId: failed.id, hexId: recreatedHex) == .claimed)
+        try await store.clear(containerId: failed.id)
+        await ContainerExitCodeStore.shared.remove(id: failed.id)
+    }
+
+    /// `launched`: the restart that is cleaned up failed to launch, rather than being given up before.
+    @Test("cleaning up a failed or abandoned restart waits for a start in progress, whose DNS names stay", arguments: [true, false])
+    func cleanupWaitsForStart(launched: Bool) async throws {
+        let container = try snapshot("restart-fails-start-wins-\(launched)")
+        let hexId = DockerContainerID.hexId(for: container)
+        let ip = "192.168.65.84"
+        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: container.id, image: "alpine", labels: [:], ip: ip)
+        let dnsServer = SocktainerDNSServer()
+        dnsServer.register(hostname: container.id, ip: ip)
+        let codeGeneration = await ContainerExitCodeStore.shared.beginLaunch(id: container.id, hexId: hexId)
+        let run = await ContainerRestartState.shared.newRun(id: container.id)
+        let (held, hold) = AsyncStream.makeStream(of: Void.self)
+        let (released, release) = AsyncStream.makeStream(of: Void.self)
+        let start = Task {
+            await ContainerLifecycleGate.shared.serialized(id: container.id) {
+                hold.finish()
+                for await _ in released {}
+                _ = await ContainerExitCodeStore.shared.beginLaunch(id: container.id, hexId: hexId)
+                _ = await ContainerRestartState.shared.newRun(id: container.id)
+            }
+        }
+        for await _ in held {}
+        let cleanup = Task {
+            if launched {
+                await ContainerStartRoute.handleFailedStart(
+                    container: container, codeGeneration: codeGeneration, client: StaticSnapshotClientMock(snapshot: container),
+                    stoppedRun: true, logger: Logger(label: "test"), dnsServer: dnsServer, broadcaster: nil)
+            } else {
+                await ContainerStartRoute.unregisterDNS(ifCurrent: run, nativeId: container.id, labels: [:], dnsServer: dnsServer)
+            }
+        }
+        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerLifecycleGate.shared.waiting(id: container.id) == 1 })
+        release.finish()
+        await start.value
+
+        await cleanup.value
+        #expect(dnsServer.listEntries()[container.id] == ip)
+        await ContainerInfoCache.shared.remove(id: hexId)
+        await ContainerExitCodeStore.shared.forget(id: container.id)
+    }
+
+    @Test("a restart that is given up drops the DNS names of the stopped container")
+    func abandonedRestart() async throws {
+        let id = "restart-abandoned"
+        let ip = "192.168.65.85"
+        await ContainerInfoCache.shared.set(hexId: "\(id)-hex", nativeId: id, image: "alpine", labels: [:], ip: ip)
+        let dnsServer = SocktainerDNSServer()
+        dnsServer.register(hostname: id, ip: ip)
+        let run = await ContainerRestartState.shared.newRun(id: id)
+        await ContainerStartRoute.unregisterDNS(ifCurrent: run, nativeId: id, labels: [:], dnsServer: dnsServer)
+        #expect(dnsServer.listEntries()[id] == nil, "a stopped container must not keep resolving")
+        await ContainerInfoCache.shared.remove(id: id)
+    }
+
+    @Test("the Docker ID recorded before a create is the container's, also with a renamed container's labels")
+    func createdId() throws {
+        for labels in [[:], [DockerContainerID.idSeedLabel: "earlier-name"]] {
+            var container = try created("created-id", "3")
+            container.configuration.labels.merge(labels) { $1 }
+            #expect(DockerContainerID.hexId(creating: container.configuration) == DockerContainerID.hexId(for: container))
+        }
+    }
+
     @Test("a removed wait whose container a failed start deleted returns the recorded code")
     func removedWaitAfterDelete() async throws {
         let container = try snapshot("rm-wait-removed-start-fails")
@@ -255,7 +359,7 @@ struct ContainerStartFailureAutoRemoveTests {
         let newHex = DockerContainerID.hexId(for: container)
         await ContainerInfoCache.shared.markAutoRemove(hexId: oldHex, nativeId: nativeId)
         // Re-created under the name with --rm before the old run's observer got to its exit.
-        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, autoRemove: true)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, hexId: newHex, autoRemove: true)
         await PreStartInjectionStore.shared.confirm(claim)
         await ContainerInfoCache.shared.markAutoRemove(hexId: newHex, nativeId: nativeId)
         let generation = await ContainerRestartState.shared.currentGeneration(id: nativeId)
@@ -517,27 +621,6 @@ struct ContainerStartFailureAutoRemoveTests {
             expectedStatus: .notFound)
         await ContainerExitCodeStore.shared.remove(id: container.id)
     }
-
-    @Test("a restart-policy restart that could not look the container up only unregisters its DNS names")
-    func unknownState() async throws {
-        let container = try snapshot("restart-unknown-state")
-        let hexId = DockerContainerID.hexId(for: container)
-        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: container.id, image: "", labels: [:], ip: "192.168.65.83")
-        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id)
-        await ContainerExitCodeStore.shared.set(id: container.id, code: 0)
-        let dnsServer = SocktainerDNSServer()
-        dnsServer.register(hostname: container.id, ip: "192.168.65.83")
-        let mock = StaticSnapshotClientMock(snapshot: container)
-        await ContainerStartRoute.handleFailedStart(
-            container: container, codeGeneration: nil, client: mock, stoppedRun: true,
-            logger: Logger(label: "test"), dnsServer: dnsServer, broadcaster: nil)
-        #expect(dnsServer.listEntries()[container.id] == nil, "a stopped container must not keep resolving")
-        #expect(await ContainerExitCodeStore.shared.get(id: container.id) == 0, "no 128")
-        #expect(await mock.deleted.isEmpty)
-        #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: container.id))
-        await ContainerExitCodeStore.shared.remove(id: container.id)
-    }
-
 }
 
 @Suite("ContainerExitCodeStore — failed start")

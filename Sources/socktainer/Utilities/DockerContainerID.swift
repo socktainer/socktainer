@@ -25,6 +25,13 @@ enum DockerContainerID {
             createdAt: AppleContainerTimestampResolver.containerCreationDate(container))
     }
 
+    /// The ID a container created with `configuration`, stamped with its creation time, will have.
+    static func hexId(creating configuration: ContainerConfiguration) -> String {
+        hexId(
+            nativeId: configuration.labels[idSeedLabel] ?? configuration.id,
+            createdAt: AppleContainerTimestampResolver.legacyLabelCreationDate(from: configuration.labels))
+    }
+
     static func hexId(nativeId: String, createdAt: Date?) -> String {
         var input = nativeId
         if let createdAt {

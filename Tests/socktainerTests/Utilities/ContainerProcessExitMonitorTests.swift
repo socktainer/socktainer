@@ -129,15 +129,20 @@ struct ContainerProcessExitMonitorTests {
         await ContainerExitCodeStore.shared.remove(id: hexId)
     }
 
-    @Test("a --rm container marked for auto-remove is cleaned up after exit")
-    func autoRemoveMarkedContainerIsCleanedUp() async {
+    @Test("a --rm container marked for auto-remove is cleaned up after exit; its staged files only if it surely exited", arguments: [true, false])
+    func autoRemoveMarkedContainerIsCleanedUp(exited: Bool) async throws {
         let hexId = "hex-\(Int.random(in: 100000...999999))"
         let nativeId = "native-\(Int.random(in: 100000...999999))"
         await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "alpine:latest", labels: [:], ip: nil)
         await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: nativeId)
+        let store = PreStartInjectionStore.shared
+        await store.confirm(try await store.claimCreateOptions(containerId: nativeId, hexId: hexId, autoRemove: true))
 
         _ = await ContainerProcessExitMonitor.run(
-            wait: { 0 },
+            wait: {
+                guard exited else { throw TransientWaitError() }
+                return 0
+            },
             hexId: hexId,
             nativeId: nativeId,
             fallbackImage: "alpine:latest",
@@ -151,7 +156,10 @@ struct ContainerProcessExitMonitorTests {
         )
 
         #expect(await ContainerInfoCache.shared.get(id: nativeId) == nil, "the cache entry must be cleared once auto-remove cleanup runs")
+        // `clear` drops the staged files along with this record.
+        #expect(await store.createOptions(containerId: nativeId).autoRemove == !exited)
 
+        try await store.clear(containerId: nativeId)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
         await ContainerExitCodeStore.shared.remove(id: hexId)
     }
@@ -211,7 +219,7 @@ struct ContainerProcessExitMonitorTests {
         let nativeId = "native-\(Int.random(in: 100000...999999))"
         await ContainerInfoCache.shared.markAutoRemove(hexId: oldHex, nativeId: nativeId)
         // Created again under the name while the reaped one's monitor was in its flush grace.
-        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, autoRemove: true)
+        let claim = try await PreStartInjectionStore.shared.claimCreateOptions(containerId: nativeId, hexId: newHex, autoRemove: true)
         await PreStartInjectionStore.shared.confirm(claim)
         await ContainerInfoCache.shared.markAutoRemove(hexId: newHex, nativeId: nativeId)
 

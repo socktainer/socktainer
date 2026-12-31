@@ -1,3 +1,4 @@
+import ContainerResource
 import Foundation
 import Logging
 import Testing
@@ -83,6 +84,73 @@ struct PreStartInjectionStoreTests {
         await #expect(throws: PreStartInjectionError.self) {
             _ = try await store.mounts(containerId: "c1")
         }
+    }
+
+    @Test("clearing an earlier container keeps what a newer one has under the name, which gets none of its files")
+    func clearKeepsNewerContainer() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+
+        await store.confirm(try await store.claimCreateOptions(containerId: "old-name", hexId: "old", autoRemove: false))
+        try await store.stage(containerId: "old-name", guestPath: "/etc/old", source: source, mode: 0o600)
+        try await store.move(from: "old-name", to: "web")
+        await store.confirm(try await store.claimCreateOptions(containerId: "web", hexId: "new", autoRemove: true))
+        #expect(try await store.mounts(containerId: "web").isEmpty)
+        try await store.stage(containerId: "web", guestPath: "/etc/new", source: source, mode: 0o600)
+
+        #expect(await store.claimAutoRemove(containerId: "web", hexId: "old") == .nameReused)
+        try await store.clear(containerId: "web", hexId: "old")
+        #expect(try await store.mounts(containerId: "web").map(\.destination) == ["/etc/new"])
+        #expect(await store.createOptions(containerId: "web").autoRemove)
+        try await store.clear(containerId: "web", hexId: "new")
+        #expect(try await store.mounts(containerId: "web").isEmpty)
+        #expect(await store.createOptions(containerId: "web").autoRemove == false)
+    }
+
+    @Test("a file copied into a re-created container before its create is confirmed stays, the earlier one's go")
+    func keepsUploadBeforeConfirm() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        await store.confirm(try await store.claimCreateOptions(containerId: "web", hexId: "old", autoRemove: true))
+        try await store.stage(containerId: "web", hexId: "old", guestPath: "/etc/old", source: source, mode: 0o600)
+
+        // Removed outside socktainer, then created again.
+        let claim = try await store.claimCreateOptions(containerId: "web", hexId: "new", autoRemove: false)
+        try await store.stage(containerId: "web", hexId: "new", guestPath: "/etc/new", source: source, mode: 0o600)
+        #expect(await store.createOptions(containerId: "web").autoRemove == false)
+        await store.confirm(claim)
+        #expect(try await store.pending(containerId: "web").map(\.guestPath) == ["/etc/new"])
+    }
+
+    @Test("a container renamed without staged files doesn't get those an earlier one left under the name")
+    func moveDropsStaleFiles() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "web", guestPath: "/etc/k", source: source, mode: 0o600)
+
+        try await store.move(from: "app", to: "web")
+        #expect(try await store.pending(containerId: "web").isEmpty)
+    }
+
+    @Test("a container that ran is not rebuilt for staged files, which would discard its rootfs")
+    func keepsContainerThatRan() throws {
+        var container = try makeContainerSnapshot(nativeId: "staged-\(UUID().uuidString)", networks: [], labels: [:])
+        let staged = [Filesystem.virtiofs(source: "/tmp/staged/k", destination: "/etc/k", options: [])]
+        #expect(ClientContainerService.mountsForRebuild(of: container, staged: staged)?.map(\.destination) == ["/etc/k"])
+        container.startedDate = Date()
+        #expect(ClientContainerService.mountsForRebuild(of: container, staged: staged) == nil)
     }
 
     @Test("moving a container's staged files carries them and its create options to the new name")

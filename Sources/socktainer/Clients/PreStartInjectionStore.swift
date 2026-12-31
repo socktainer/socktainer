@@ -43,12 +43,15 @@ actor PreStartInjectionStore {
     struct CreateClaim: Sendable {
         let containerId: String
         fileprivate let token = UUID()
+        fileprivate let hexId: String?
         fileprivate let autoRemove: Bool
     }
 
     private var stagingRoot: URL?
     /// Options of the containers that were created.
     private var autoRemove: [String: Bool] = [:]
+    /// Docker ids of the containers created since socktainer started, by name.
+    private var owners: [String: String] = [:]
     /// Options of the creates still in flight, by name, oldest first.
     private var claims: [String: [CreateClaim]] = [:]
     private var autoRemoveURL: URL?
@@ -78,8 +81,8 @@ actor PreStartInjectionStore {
     /// a claim the create then confirms or withdraws: a create that fails, on a name
     /// already taken above all, must not take away the options of the container
     /// holding that name.
-    func claimCreateOptions(containerId: String, autoRemove remove: Bool) throws -> CreateClaim {
-        let claim = CreateClaim(containerId: containerId, autoRemove: remove)
+    func claimCreateOptions(containerId: String, hexId: String? = nil, autoRemove remove: Bool) throws -> CreateClaim {
+        let claim = CreateClaim(containerId: containerId, hexId: hexId, autoRemove: remove)
         claims[containerId, default: []].append(claim)
         do {
             try persistCreateOptions()
@@ -90,9 +93,12 @@ actor PreStartInjectionStore {
         return claim
     }
 
-    /// The create made the container: its options are the container's.
+    /// The create made the container: its options are the container's. What an earlier container
+    /// known to have had the name left staged goes.
     func confirm(_ claim: CreateClaim) {
         drop(claim)
+        if !isOwner(claim.hexId, of: claim.containerId) { removeStagedFiles(claim.containerId) }
+        owners[claim.containerId] = claim.hexId
         autoRemove[claim.containerId] = claim.autoRemove
         persistAfterCreate()
     }
@@ -110,17 +116,24 @@ actor PreStartInjectionStore {
         }
     }
 
-    enum AutoRemoveClaim { case claimed, taken, notRecorded }
+    enum AutoRemoveClaim { case claimed, taken, notRecorded, nameReused }
 
     /// `claimed` for one caller only when the container was created with `autoRemove`, so
     /// concurrent failed starts and exit observers (`claimForExit`) remove it once.
     /// `hexId`: the Docker id of the creation being removed. Stays `taken` after the claimer's
-    /// delete clears the recorded option.
+    /// delete clears the recorded option. `nameReused`: the option is that of a newer container.
     func claimAutoRemove(containerId: String, hexId: String) -> AutoRemoveClaim {
         if autoRemoveClaimed.contains(hexId) { return .taken }
+        guard isOwner(hexId, of: containerId) else { return .nameReused }
         guard autoRemove[containerId] == true else { return .notRecorded }
         autoRemoveClaimed.insert(hexId)
         return .claimed
+    }
+
+    /// Whether what is recorded under the name may be that of the container created as `hexId`.
+    private func isOwner(_ hexId: String?, of containerId: String) -> Bool {
+        guard let hexId, let owner = owners[containerId] else { return true }
+        return owner == hexId
     }
 
     func releaseAutoRemoveClaim(hexId: String) {
@@ -185,9 +198,14 @@ actor PreStartInjectionStore {
     }
 
     /// Hold one uploaded file until the container is started. The staged copy
-    /// mirrors the guest path, so two files never collide.
-    func stage(containerId: String, guestPath: String, source: URL, mode: UInt32) throws {
+    /// mirrors the guest path, so two files never collide. `hexId`: the container's Docker id. If
+    /// its create is not confirmed yet, what an earlier container left goes now, not this file then.
+    func stage(containerId: String, hexId: String? = nil, guestPath: String, source: URL, mode: UInt32) throws {
         guard let root = containerRoot(containerId) else { return }
+        if !isOwner(hexId, of: containerId), claims[containerId]?.contains(where: { $0.hexId == hexId }) == true {
+            try clear(containerId: containerId)
+            owners[containerId] = hexId
+        }
         let destination = stagedFileURL(root: root, guestPath: guestPath)
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -222,24 +240,27 @@ actor PreStartInjectionStore {
     /// on a throw, both are still under the old name. A record left under the new
     /// name by a container gone since is replaced, so moving back undoes a move.
     func move(from oldId: String, to newId: String) throws {
-        let previous = autoRemove
+        let previous = (autoRemove, owners)
         autoRemove[newId] = autoRemove.removeValue(forKey: oldId)
+        owners[newId] = owners.removeValue(forKey: oldId)
         do {
-            if autoRemove != previous {
+            if autoRemove != previous.0 {
                 try persistCreateOptions()
             }
             try moveStagedFiles(from: oldId, to: newId)
         } catch {
-            autoRemove = previous
+            (autoRemove, owners) = previous
             try? persistCreateOptions()
             throw error
         }
     }
 
     private func moveStagedFiles(from oldId: String, to newId: String) throws {
-        guard let oldRoot = containerRoot(oldId), let newRoot = containerRoot(newId),
-            FileManager.default.fileExists(atPath: oldRoot.path)
-        else { return }
+        guard let oldRoot = containerRoot(oldId), let newRoot = containerRoot(newId) else { return }
+        guard FileManager.default.fileExists(atPath: oldRoot.path) else {
+            // Left by a container gone since: the renamed one would start with them.
+            return removeStagedFiles(newId)
+        }
         let files = try pending(containerId: oldId)
         try? FileManager.default.removeItem(at: newRoot)
         try FileManager.default.moveItem(at: oldRoot, to: newRoot)
@@ -258,15 +279,22 @@ actor PreStartInjectionStore {
         }
     }
 
-    func clear(containerId: String) throws {
+    /// `hexId`: the container removed; what a newer one has recorded under the name stays.
+    func clear(containerId: String, hexId: String? = nil) throws {
+        guard isOwner(hexId, of: containerId) else { return }
+        removeStagedFiles(containerId)
+        owners[containerId] = nil
+        if autoRemove.removeValue(forKey: containerId) != nil {
+            try persistCreateOptions()
+        }
+    }
+
+    private func removeStagedFiles(_ containerId: String) {
         if let root = containerRoot(containerId) {
             // Cleanup only: a staging directory that outlives its container is
             // reclaimed on the next stage, and refusing the delete over it would
             // strand the container instead.
             try? FileManager.default.removeItem(at: root)
-        }
-        if autoRemove.removeValue(forKey: containerId) != nil {
-            try persistCreateOptions()
         }
     }
 }

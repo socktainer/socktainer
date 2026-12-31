@@ -820,7 +820,9 @@ extension ContainerCreateRoute {
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
                     let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
-                        containerId: containerConfiguration.id, autoRemove: options.autoRemove)
+                        containerId: containerConfiguration.id,
+                        hexId: DockerContainerID.hexId(creating: containerConfiguration),
+                        autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
                         if !extraHosts.isEmpty,
