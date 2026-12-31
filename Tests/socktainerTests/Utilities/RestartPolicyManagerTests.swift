@@ -215,6 +215,29 @@ struct ContainerRestartStateTests {
         #expect(await state.currentGeneration(id: "c2") == 0)
     }
 
+    @Test("a launch counts what its reason says, and only an automatic one can be stale")
+    func launchAttempts() async {
+        let state = ContainerRestartState()
+        #expect(await state.beginLaunch(id: "c1", reason: .user) == 0)
+        let run = await state.newRun(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: .restartPolicy(after: run)) == 1)
+        #expect(await state.isCurrent(id: "c1", generation: run), "until it launched")
+        let restarted = await state.newRun(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: .restartPolicy(after: run)) == nil, "a stale observer restarts nothing")
+        #expect(await state.count(id: "c1") == 1)
+        #expect(await state.beginLaunch(id: "c1", reason: .recovery(after: restarted, attempts: 4)) == 4)
+        #expect(await state.count(id: "c1") == 4)
+    }
+
+    @Test("an explicit stop supersedes automatic starts, not a user's", arguments: [true, false])
+    func stopSupersedesAutomaticStarts(recovery: Bool) async {
+        let state = ContainerRestartState()
+        await state.markExplicitlyStopped(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: recovery ? .recovery(after: 0, attempts: 1) : .restartPolicy(after: 0)) == nil)
+        #expect(await state.beginLaunch(id: "c1", reason: .user) == 0)
+        #expect(await !state.consumeExplicitlyStopped(id: "c1"))
+    }
+
     @Test("count reports the current attempt tally without mutating it")
     func countReportsWithoutMutating() async {
         let state = ContainerRestartState()

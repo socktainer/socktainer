@@ -88,12 +88,12 @@ actor DieEventOwnership {
     }
 
     /// Declares that a start-route observer of `generation` will emit this run's `die`.
-    /// Supersedes an older generation's reservation, so a redundant `/start` moves the
-    /// obligation to the observer that will actually pass its generation check.
+    /// The newest generation's reservation wins, whichever comes first: only its observer will
+    /// pass its generation check.
     func reserveForStart(id: String, epoch: Int, generation: Int) {
         let key = RunKey(id: id, epoch: epoch)
         guard var run = runs[key] else { return }
-        run.reservedGeneration = generation
+        run.reservedGeneration = max(run.reservedGeneration ?? generation, generation)
         runs[key] = run
     }
 
