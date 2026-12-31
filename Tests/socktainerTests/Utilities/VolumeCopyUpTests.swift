@@ -373,6 +373,63 @@ final class VolumeCopyUpTests {
         #expect(try reader.stat(FilePath("/")).inode.fullUid == (copyData ? 0 : 70))
     }
 
+    @Test("only the image's filesystem is kept open, never a nocopy volume's own")
+    func noCopyVolumeIsNotCached() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+        }
+        let volumes = try fixture.makeVolumes(count: 2)
+        let opened = OpenedPaths()
+        let readers = FileReaderCache<EXT4.EXT4Reader>(capacity: 4, idleTimeout: .seconds(300)) { path in
+            opened.append(path)
+            return try EXT4.EXT4Reader(blockDevice: FilePath(path))
+        }
+
+        ContainerCreateRoute.copyUpBlocking(
+            [
+                (source: volumes[0].path, destination: "/data", copyData: false),
+                (source: volumes[1].path, destination: "/data", copyData: true),
+            ],
+            fromRootfs: fixture.rootfs, logger: logger, readers: readers)
+
+        #expect(opened.paths == [fixture.rootfs.path])
+        for volume in volumes {
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(volume.path))
+            #expect(try reader.listDirectory(FilePath("/")).contains("lost+found") == false)
+        }
+    }
+
+    @Test("a volume another container set up while this copy-up waited is left alone", arguments: [true, false])
+    func keepsVolumeSetUpWhileWaiting(otherContainerWroteData: Bool) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed.txt", "from the image\n", mode: 0o644)
+        }
+        try fixture.makeVolume()
+        var volumeOfOtherContainer: FileIdentity?
+        let readers = FileReaderCache<EXT4.EXT4Reader>(capacity: 4, idleTimeout: .seconds(300)) { path in
+            try FileManager.default.removeItem(at: fixture.volume)
+            if otherContainerWroteData {
+                try fixture.makeVolume(holding: "16\n", at: "/PG_VERSION")
+            } else {
+                try fixture.makeVolume()
+            }
+            volumeOfOtherContainer = try FileIdentity(path: fixture.volume.path)
+            return try EXT4.EXT4Reader(blockDevice: FilePath(path))
+        }
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data", copyData: true)],
+            fromRootfs: fixture.rootfs, logger: logger, readers: readers)
+
+        #expect(volumeOfOtherContainer != nil)
+        #expect(try FileIdentity(path: fixture.volume.path) == volumeOfOtherContainer)
+    }
+
     @Test("a nocopy volume that is not new is left alone", arguments: [true, false])
     func noCopyLeavesUsedVolume(recoveredFile: Bool) throws {
         let fixture = CopyUpFixture()
@@ -467,6 +524,57 @@ final class VolumeCopyUpTests {
         }
     }
 
+    @Test("repeated copy-ups from one image open its filesystem once")
+    func opensRootfsOncePerImage() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/seed.txt", "hello\n", mode: 0o644)
+        }
+        let opens = ReadCounter()
+        let readers = FileReaderCache<EXT4.EXT4Reader>(capacity: 4, idleTimeout: .seconds(300)) { path in
+            opens.increment()
+            return try EXT4.EXT4Reader(blockDevice: FilePath(path))
+        }
+
+        for volume in try fixture.makeVolumes(count: 3) {
+            try VolumeCopyUp.populate(
+                volumeImagePath: volume.path, fromRootfs: fixture.rootfs.path,
+                sourcePath: "/data", logger: logger, readers: readers)
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(volume.path))
+            #expect(try reader.readFile(at: FilePath("/seed.txt")) == Data("hello\n".utf8))
+        }
+
+        #expect(opens.count == 1)
+    }
+
+    @Test("parallel copy-ups from one image each get the full contents")
+    func parallelCopyUpsShareTheReaderSafely() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let payload = blockDistinctBytes(count: 2 * 1024 * 1024 + 4097)
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/state.db", payload, mode: 0o644)
+        }
+        let volumes = try fixture.makeVolumes(count: 6)
+        let readers = FileReaderCache<EXT4.EXT4Reader>(capacity: 4, idleTimeout: .seconds(300)) { path in
+            try EXT4.EXT4Reader(blockDevice: FilePath(path))
+        }
+        let logger = self.logger
+
+        DispatchQueue.concurrentPerform(iterations: volumes.count) { index in
+            try? VolumeCopyUp.populate(
+                volumeImagePath: volumes[index].path, fromRootfs: fixture.rootfs.path,
+                sourcePath: "/data", logger: logger, readers: readers)
+        }
+
+        for volume in volumes {
+            let reader = try EXT4.EXT4Reader(blockDevice: FilePath(volume.path))
+            #expect(try reader.readFile(at: FilePath("/state.db")) == payload)
+        }
+    }
 }
 
 // MARK: - Fixture
@@ -491,6 +599,14 @@ private struct CopyUpFixture {
     /// A volume as Apple Container hands it over: empty apart from /lost+found.
     func makeVolume(size: UInt64 = 8 * 1024 * 1024, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
         try Self.formatEmptyVolume(at: volume, size: size, journal: journal, rootUid: rootUid)
+    }
+
+    func makeVolumes(count: Int) throws -> [URL] {
+        try (0..<count).map { index in
+            let url = directory.appendingPathComponent("volume-\(index).img")
+            try Self.formatEmptyVolume(at: url, size: 16 * 1024 * 1024)
+            return url
+        }
     }
 
     private static func formatEmptyVolume(at url: URL, size: UInt64, journal: EXT4.JournalConfig? = nil, rootUid: UInt32 = 0) throws {
@@ -592,6 +708,17 @@ private final class ReadCounter: @unchecked Sendable {
 
     func increment() {
         lock.withLock { value += 1 }
+    }
+}
+
+private final class OpenedPaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+
+    var paths: [String] { lock.withLock { recorded } }
+
+    func append(_ path: String) {
+        lock.withLock { recorded.append(path) }
     }
 }
 
