@@ -389,14 +389,15 @@ struct ContainerInspectRouteNetworkSettingsTests {
         }
     }
 
-    @Test("No configured networks at all is reported as network-disabled")
-    func noNetworksIsDisabled() async throws {
+    @Test("No configured networks at all is reported as network mode none")
+    func noNetworksIsModeNone() async throws {
         let container = makeSnapshot(id: "c1", status: .stopped, configuredNetworks: [], liveNetworks: [])
         try await withRoute(container: container) { app in
             try await app.testing().test(.GET, "/v1.51/containers/c1/json") { res async throws in
                 let inspect = try res.content.decode(RESTContainerInspect.self)
                 #expect(inspect.NetworkSettings.Networks?.isEmpty ?? true)
-                #expect(inspect.Config.NetworkDisabled == true)
+                #expect(inspect.Config.NetworkDisabled == false)
+                #expect(inspect.HostConfig.NetworkMode == "none")
             }
         }
     }
