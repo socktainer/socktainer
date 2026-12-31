@@ -89,7 +89,8 @@ enum ContainerProcessExitMonitor {
                 fallbackImage: fallbackImage,
                 fallbackLabels: fallbackLabels,
                 dnsServer: dnsServer,
-                broadcaster: broadcaster
+                broadcaster: broadcaster,
+                exited: code != ContainerExitCodeStore.waitFailureSentinel
             )
         }
         return code

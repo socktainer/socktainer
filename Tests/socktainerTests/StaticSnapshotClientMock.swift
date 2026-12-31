@@ -12,7 +12,7 @@ import ContainerResource
 ///   `ContainerExitCodeStore.shared.set(...)` starts fresh;
 /// - `startRun`, which returns `startOutcome`, without starting, if set;
 /// - `restart`, which throws `restartError`;
-/// - `delete`, which throws `deleteError` or records the id;
+/// - `delete`, which throws `deleteError`, or `notFound` for another container's id, or records the native id;
 /// - `wait`, which throws `waitError`.
 actor StaticSnapshotClientMock: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot?
@@ -77,7 +77,8 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
     func kill(id: String, signal: String?) async throws {}
     func delete(id: String) async throws {
         if let deleteError { throw deleteError }
-        deleted.append(id)
+        guard let snapshot, id == snapshot.id || id == DockerContainerID.hexId(for: snapshot) else { throw ClientContainerError.notFound(id: id) }
+        deleted.append(snapshot.id)
     }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
         if let waitError { throw waitError }

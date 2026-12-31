@@ -682,7 +682,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                     message: "archive entry missing after extraction: \(entry.relativePath)")
             }
             try await PreStartInjectionStore.shared.stage(
-                containerId: container.id, guestPath: entry.guestPath,
+                containerId: container.id, hexId: DockerContainerID.hexId(for: container), guestPath: entry.guestPath,
                 source: extracted, mode: entry.mode)
         }
     }

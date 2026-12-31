@@ -77,8 +77,10 @@ extension ContainerStartRoute {
                 // lost by a failed pre-start rebuild), or something it needs, such as its
                 // network or the default kernel. Checked before an AutoRemove cleanup.
                 let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
-                await ContainerStartRoute.handleFailedStart(
-                    container: container, codeGeneration: codeGeneration, client: client, req: req)
+                if let codeGeneration {
+                    await ContainerStartRoute.handleFailedStart(
+                        container: container, codeGeneration: codeGeneration, client: client, req: req)
+                }
                 if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
                 throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
             }
@@ -371,9 +373,7 @@ extension ContainerStartRoute {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
                 // It stays stopped after all, so its DNS goes as on any other exit (#579).
-                if await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
-                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
-                }
+                await unregisterDNS(ifCurrent: generation, nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 return
             }
             let restartedEpoch: Int
@@ -395,8 +395,8 @@ extension ContainerStartRoute {
                     await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                     logger.info("restart-policy: not restarting \(nativeId) — \(outcome.map { "\($0)" } ?? "")")
                     // An explicit stop leaves it stopped, without DNS as on any other exit (#579).
-                    if outcome == .superseded, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
-                        await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                    if outcome == .superseded {
+                        await unregisterDNS(ifCurrent: generation, nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                     }
                     return
                 }
@@ -413,12 +413,12 @@ extension ContainerStartRoute {
                 // lifecycle (a manual start) that took over keeps them, which may be why this
                 // start failed (#579).
                 let current = await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation)
-                if let exitSnapshot {
+                if let exitSnapshot, let codeGeneration {
                     await handleFailedStart(
                         container: exitSnapshot, codeGeneration: codeGeneration, client: client, stoppedRun: current,
                         logger: logger, dnsServer: dnsServer, broadcaster: broadcaster)
-                } else if current {
-                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                } else {
+                    await unregisterDNS(ifCurrent: generation, nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 }
                 return
             }
@@ -466,47 +466,56 @@ extension ContainerStartRoute {
     /// restart), whose exit code the launch recorded: remove an `AutoRemove` container. Apple
     /// Container removes one only after it ran, so `docker run --rm` would wait forever.
     ///
-    /// `codeGeneration`: the exit-code generation the launch opened; nil when the start tried
-    /// nothing, so there is nothing to remove. `stoppedRun`: the start followed a run's end
+    /// `codeGeneration`: the exit-code generation the launch opened. `stoppedRun`: the start followed a run's end
     /// (`/restart`, restart policy), so this path drops its aliases. Returns false if a newer
-    /// start took over.
+    /// start took over. Holds the container's gate, so that none does meanwhile.
     @discardableResult
     static func handleFailedStart(
         container: ContainerSnapshot,
-        codeGeneration: Int?,
+        codeGeneration: Int,
         client: ClientContainerProtocol,
         stoppedRun: Bool = false,
         logger: Logger,
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?
     ) async -> Bool {
+        await ContainerLifecycleGate.shared.serialized(id: container.id) {
+            await cleanUpFailedStart(
+                container: container, codeGeneration: codeGeneration, client: client, stoppedRun: stoppedRun, logger: logger,
+                dnsServer: dnsServer, broadcaster: broadcaster)
+        }
+    }
+
+    private static func cleanUpFailedStart(
+        container: ContainerSnapshot, codeGeneration: Int, client: ClientContainerProtocol, stoppedRun: Bool, logger: Logger,
+        dnsServer: SocktainerDNSServer?, broadcaster: EventBroadcaster?
+    ) async -> Bool {
         let hexId = DockerContainerID.hexId(for: container)
         let labels = LabelNormalization.restore(container.configuration.labels)
-        if let codeGeneration, await ContainerExitCodeStore.shared.currentGeneration(id: container.id) != codeGeneration {
+        if await ContainerExitCodeStore.shared.currentGeneration(id: container.id) != codeGeneration {
             // A newer start owns the container, its aliases and its --rm mark.
             return false
         }
         // It stays stopped, so it keeps no DNS aliases.
         if stoppedRun { await unregisterDNSAfterExit(nativeId: container.id, labels: labels, dnsServer: dnsServer) }
-        if codeGeneration == nil { return true }
         // No exit observer was armed for a start that failed, so this path owns the mark. The
         // recorded option decides when there is one, so only one request removes it and emits
         // `destroy`; the cache mark goes too, so exit observers leave it alone.
         let claim = await PreStartInjectionStore.shared.claimAutoRemove(containerId: container.id, hexId: hexId)
         if claim == .taken { return true }
-        // A mark another creation under the name left behind is dropped, not acted on.
-        let marked =
-            await ContainerInfoCache.shared.consumeAutoRemove(id: container.id, nativeId: container.id) == hexId
+        // A mark an earlier creation under the name left behind is dropped, not acted on.
+        let markId = claim == .nameReused ? hexId : container.id
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: markId, nativeId: container.id) == hexId
         let recorded = claim == .claimed
         guard marked || recorded else { return true }
         do {
-            try await client.delete(id: container.id)
+            // By its Docker ID: another container may have the name by now.
+            try await client.delete(id: hexId)
         } catch ClientContainerError.notFound {
             // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
-            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
         } catch {
             // The native delete may have succeeded before a later cleanup step threw.
-            if await Self.lookup(container.id, client: client) != .gone {
+            if await Self.lookup(hexId, client: client) != .gone {
                 logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
                 // Give the claims back: its exit observers claim it later. The mark too when an
                 // observer took it while this path held the claim. The claim first, so an observer
@@ -517,10 +526,8 @@ extension ContainerStartRoute {
             }
         }
         // It was not running. Keeps the code the launch recorded, if any.
-        if let codeGeneration {
-            _ = await ContainerExitCodeStore.shared.recordFailedStart(
-                id: container.id, code: unknownExitCode, generation: codeGeneration, alias: hexId)
-        }
+        _ = await ContainerExitCodeStore.shared.recordFailedStart(
+            id: container.id, code: unknownExitCode, generation: codeGeneration, alias: hexId)
         await ContainerAutoRemoveCleanup.perform(
             hexId: hexId,
             nativeId: container.id,
@@ -534,7 +541,7 @@ extension ContainerStartRoute {
 
     @discardableResult
     static func handleFailedStart(
-        container: ContainerSnapshot, codeGeneration: Int?, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
+        container: ContainerSnapshot, codeGeneration: Int, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
     ) async -> Bool {
         await handleFailedStart(
             container: container, codeGeneration: codeGeneration, client: client, stoppedRun: stoppedRun, logger: req.logger,
@@ -756,6 +763,17 @@ extension ContainerStartRoute {
         guard !cidrs.isEmpty else { return }
         registerDNSNames(container: container, dnsServer: dnsServer, logger: logger)
         logger.info("[dns] re-registered '\(container.id)' → \(cidrs.joined(separator: ", ")) on resume")
+    }
+
+    /// `unregisterDNSAfterExit`, unless a newer run than `generation` began. Holds the container's
+    /// gate, so that none registers its names meanwhile.
+    static func unregisterDNS(
+        ifCurrent generation: Int, nativeId: String, labels: [String: String], dnsServer: SocktainerDNSServer?
+    ) async {
+        await ContainerLifecycleGate.shared.serialized(id: nativeId) {
+            guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else { return }
+            await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+        }
     }
 
     /// Unregisters a container's DNS names once it is staying stopped. Moby tears down a

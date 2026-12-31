@@ -115,6 +115,9 @@ actor ContainerLifecycleGate {
     private var stops: [String: Int] = [:]
     private var stopWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
+    /// How many wait for the gate of `id`.
+    func waiting(id: String) -> Int { waiters[id]?.count ?? 0 }
+
     /// Runs `body` once no other body for `id` is running.
     func serialized<T: Sendable>(id: String, _ body: @Sendable () async throws -> T) async rethrows -> T {
         if waiters[id] == nil {
