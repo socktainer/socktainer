@@ -74,14 +74,19 @@ public struct AppleContainerVersionCheck {
 
     }
 
-    /// Checks if the installed Apple Container version is compatible
-    public static func checkCompatibility() async throws {
-        try await checkCompatibility {
-            try await ClientHealthCheck.ping(timeout: .seconds(2)).apiServerVersion
-        }
+    /// Checks if the installed Apple Container version is compatible.
+    /// Returns the version the Apple Container service reported.
+    @discardableResult
+    public static func checkCompatibility() async throws -> String {
+        try await checkCompatibility(fetchAPIServerVersion: pingAPIServerVersion)
     }
 
-    static func checkCompatibility(fetchAPIServerVersion: @Sendable () async throws -> String) async throws {
+    private static func pingAPIServerVersion() async throws -> String {
+        try await ClientHealthCheck.ping(timeout: .seconds(2)).apiServerVersion
+    }
+
+    @discardableResult
+    static func checkCompatibility(fetchAPIServerVersion: @Sendable () async throws -> String) async throws -> String {
         do {
             // Attempt to get version from Apple Container daemon
             let serverVersionFull = try await fetchAPIServerVersion()
@@ -93,8 +98,7 @@ public struct AppleContainerVersionCheck {
                 throw VersionCheckError.incompatibleVersion(detected: serverVersion, expected: requiredVersion)
             }
 
-            // Log the detected versions for debugging
-            print("✅ Apple Container server \(serverVersion) is compatible with client \(requiredVersion)")
+            return serverVersion
 
         } catch let error as VersionCheckError {
             throw error
@@ -140,7 +144,8 @@ public struct AppleContainerVersionCheck {
     /// Performs compatibility check with user-friendly output and exit if it fails
     public static func performCompatibilityCheck() async {
         do {
-            try await checkCompatibility()
+            let serverVersion = try await checkCompatibility()
+            print("✅ Apple Container server \(serverVersion) is compatible with client \(getAppleContainerVersion())")
             print("✅ Apple Container compatibility check passed")
         } catch let error as VersionCheckError {
             switch compatibilityAction(for: error) {
@@ -153,6 +158,64 @@ public struct AppleContainerVersionCheck {
         } catch {
             print("⚠️  Warning: Could not verify Apple Container compatibility: \(error)")
         }
+    }
+
+    /// Exit statuses for `--check-compatibility-only`.
+    enum CheckOnlyExitCode {
+        static let compatible: Int32 = 0
+        static let incompatible: Int32 = 1
+        static let unavailable: Int32 = 69  // EX_UNAVAILABLE
+    }
+
+    /// The report and exit status of a standalone `--check-compatibility-only` run.
+    struct CheckOnlyOutcome: Equatable {
+        let message: String
+        let exitCode: Int32
+    }
+
+    static func checkOnlyOutcome(
+        fetchAPIServerVersion: @Sendable () async throws -> String
+    ) async -> CheckOnlyOutcome {
+        let requiredVersion = getAppleContainerVersion()
+        do {
+            // An empty version is unreadable (exit 69), not a mismatch (exit 1).
+            let serverVersion = try await checkCompatibility(fetchAPIServerVersion: {
+                let version = try await fetchAPIServerVersion()
+                guard !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw VersionCheckError.versionDetectionFailed("the service reported an empty version")
+                }
+                return version
+            })
+            return CheckOnlyOutcome(
+                message:
+                    "✅ Apple Container is compatible: socktainer requires \(requiredVersion), service reports \(serverVersion)",
+                exitCode: CheckOnlyExitCode.compatible
+            )
+        } catch VersionCheckError.incompatibleVersion(let detected, let expected) {
+            return CheckOnlyOutcome(
+                message:
+                    "❌ Apple Container is not compatible: socktainer requires \(expected), service reports \(detected)",
+                exitCode: CheckOnlyExitCode.incompatible
+            )
+        } catch {
+            return CheckOnlyOutcome(
+                message:
+                    "❌ Could not check Apple Container compatibility (socktainer requires \(requiredVersion)): \(error.localizedDescription)",
+                exitCode: CheckOnlyExitCode.unavailable
+            )
+        }
+    }
+
+    /// Runs the check without starting anything and returns the process exit status.
+    /// Compatible results go to stdout, failures to stderr.
+    public static func runCompatibilityCheckOnly() async -> Int32 {
+        let outcome = await checkOnlyOutcome(fetchAPIServerVersion: pingAPIServerVersion)
+        if outcome.exitCode == CheckOnlyExitCode.compatible {
+            print(outcome.message)
+        } else {
+            FileHandle.standardError.write(Data((outcome.message + "\n").utf8))
+        }
+        return outcome.exitCode
     }
 
 }
