@@ -3,6 +3,7 @@ import ContainerResource
 import ContainerizationError
 import ContainerizationOS
 import Foundation
+import Logging
 import Testing
 import Vapor
 import VaporTesting
@@ -374,6 +375,42 @@ struct ContainerLifecycleTests {
         await container.stop()
     }
 
+    @Test("a start or restart waits for the rebuild of its volume without a VM slot, then launches", arguments: [true, false])
+    func waitsForVolumeRebuild(restart: Bool) async throws {
+        let id = "gate-volume-rebuild-\(restart)"
+        let image = "/volumes/\(id)/volume.img"
+        let container = try FakeAppleContainer(id)
+        var steps = container.steps()
+        steps.lookup = {
+            var snapshot = await container.get()
+            snapshot.configuration.mounts = [.volume(name: id, format: "ext4", source: image, destination: "/data", options: [])]
+            return snapshot
+        }
+        steps.admission = VMLifecycleAdmission(limit: 1)
+        let limited = steps
+        let copied = Latch()
+        let rebuilding = Task {
+            await VolumeImageGate.shared.rebuild(image, logger: Logger(label: "test"), listContainers: { [] }) { await copied.wait() }
+        }
+        try await reachable(copied)
+        let starting = Task {
+            if restart {
+                _ = try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: limited) { _ in }
+            } else {
+                try await start(id, limited)
+            }
+        }
+        try #require(try await pollUntil(timeoutSeconds: 30) { await VolumeImageGate.shared.waiting(for: image) == 1 })
+        #expect(await container.launches == 0)
+        let slot = Task { (try? await limited.admission.withSlot { true }) == true }
+        #expect(try await boundedValue(slot) == true, "it takes no VM slot meanwhile")
+        await copied.open()
+        await rebuilding.value
+        try await starting.value
+        #expect(await container.launches == 1)
+        await container.stop()
+    }
+
     @Test("a stop that begins while a start waits for a VM slot keeps its explicit stop")
     func stopDuringSlotWait() async throws {
         let id = "gate-stop-during-slot-wait"
@@ -446,7 +483,7 @@ struct ContainerLifecycleTests {
         await slot.open()
         try await holding.value
         let adopted = try generation(try await starting.value)
-        #expect(await lookups.values.count == 3, "or it took the run for the earlier one, exiting")
+        #expect(await lookups.values.count == 4, "or it took the run for the earlier one, exiting")
         #expect(await restarts.isCurrent(id: id, generation: adopted))
         #expect(await bootstraps.values.isEmpty)
         await #expect(throws: StartRaceLostError.self) {
@@ -621,29 +658,84 @@ struct ContainerLifecycleTests {
         #expect(await codes.waitForCode(id: id) == (fails ? 143 : 7))
     }
 
-    @Test("a start looks the container up again after its waits, before it launches")
+    @Test("a start looks the container up again once it has its slot, before it launches")
     func removedDuringWait() async throws {
         let id = "gate-removed-during-wait"
         let container = try FakeAppleContainer(id)
-        let late = Latch()
-        try await start(id, container.steps(onExit: { await late.wait() }))
-        await container.stop()
-        try await reachable(late)
         let removed = Latch()
+        let slot = Latch()
         var steps = container.steps()
-        steps.lookup = {
-            if await removed.reached { return nil }
-            // `docker rm`, while the start waits.
-            Task { await removed.wait() }
-            return await container.get()
-        }
-        let looking = steps
-        let starting = Task { try await start(id, looking) }
-        try await reachable(removed)
-        await late.open()
-        await #expect(throws: ClientContainerError.self) { try await starting.value }
-        #expect(await container.launches == 1)
+        steps.lookup = { await removed.reached ? nil : await container.get() }
+        steps.admission = VMLifecycleAdmission(limit: 1)
+        let limited = steps
+        let holding = Task { try await limited.admission.withSlot { await slot.wait() } }
+        try await reachable(slot)
+        let starting = Task { try await start(id, limited) }
+        try #require(try await pollUntil(timeoutSeconds: 30) { await limited.admission.queued == 1 })
+        // `docker rm`, while the start waits.
         await removed.open()
+        await removed.wait()
+        await slot.open()
+        try await holding.value
+        await #expect(throws: ClientContainerError.self) { try await starting.value }
+        #expect(await container.launches == 0)
+    }
+
+    @Test("copied files are not put into a container that took the name while the start waited", arguments: [true, false])
+    func replacedDuringRebuildWait(replaced: Bool) async throws {
+        func created(_ time: String) throws -> ContainerSnapshot {
+            try makeContainerSnapshot(
+                nativeId: "web", networks: [], labels: [AppleContainerTimestampResolver.legacyCreationTimestampLabel: time])
+        }
+        let original = try created("1")
+        let other = try created("2")
+        let replacement = Latch()
+        let slot = Latch()
+        let rebuilt = Recorded<String>()
+        let admission = VMLifecycleAdmission(limit: 1)
+        let holding = Task { try await admission.withSlot { await slot.wait() } }
+        try await reachable(slot)
+        let rebuilding = Task {
+            try await ClientContainerService.withStoppedContainer(
+                id: "web", hexId: DockerContainerID.hexId(for: original), admission: admission,
+                lookup: { await replacement.reached ? other : original }
+            ) { await rebuilt.add(DockerContainerID.hexId(for: $0)) }
+        }
+        try #require(try await pollUntil(timeoutSeconds: 30) { await admission.queued == 1 })
+        if replaced {
+            await replacement.open()
+            await replacement.wait()
+        }
+        await slot.open()
+        try await holding.value
+        if replaced {
+            await #expect(throws: ClientContainerError.self) { try await rebuilding.value }
+        } else {
+            try await rebuilding.value
+        }
+        #expect(await rebuilt.values == (replaced ? [] : [DockerContainerID.hexId(for: original)]))
+    }
+
+    @Test("a restart launches nothing if the container was removed while it was being stopped")
+    func removedDuringRestartStop() async throws {
+        let id = "gate-removed-during-restart-stop"
+        let container = try FakeAppleContainer(id, status: .running)
+        let removed = Latch()
+        await removed.open()
+        var steps = container.steps()
+        steps.lookup = { await removed.reached ? nil : await container.get() }
+        let looking = steps
+        let error = await #expect(throws: ClientContainerError.self) {
+            try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: looking) { _ in
+                await container.stop()
+                await removed.wait()
+            }
+        }
+        guard case .startFailed(ClientContainerError.notFound, stopped: true, _) = error else {
+            Issue.record("\(String(describing: error))")
+            return
+        }
+        #expect(await container.launches == 0)
     }
 
     @Test("a restart looks the container up once it has its slot, before it stops anything")
