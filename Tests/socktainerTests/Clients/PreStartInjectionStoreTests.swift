@@ -42,6 +42,31 @@ struct PreStartInjectionStoreTests {
         #expect(mounts.first?.destination == "/etc/keys/service.key")
     }
 
+    @Test("Staged files are kept owner-only in a state directory open to others", arguments: [true, false])
+    func stagingIsOwnerOnly(alreadyExists: Bool) async throws {
+        let storage = temporaryStorage()
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: storage.path)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let staging = storage.appendingPathComponent("socktainer-prestart")
+        func mode(_ url: URL) throws -> Int? {
+            (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        }
+        if alreadyExists {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        }
+        let source = storage.appendingPathComponent("source")
+        try Data("secret".utf8).write(to: source)
+
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        if alreadyExists { #expect(try mode(staging) == 0o700) }
+        try await store.stage(containerId: "c1", guestPath: "/etc/k", source: source, mode: 0o644)
+
+        #expect(try mode(staging) == 0o700)
+        #expect(try mode(storage) == 0o755)
+    }
+
     @Test("staging the same path again replaces it and keeps one entry")
     func restagingReplacesInPlace() async throws {
         let storage = temporaryStorage()

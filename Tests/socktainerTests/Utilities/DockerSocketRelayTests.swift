@@ -86,4 +86,18 @@ struct DockerSocketRelayControlSocketPathTests {
     func nilHomeDirectoryReturnsNil() {
         #expect(DockerSocketRelay.controlSocketPath(homeDirectory: nil) == nil)
     }
+
+    @Test("The socket the server is bound to wins over the default one")
+    func boundSocketWins() {
+        #expect(
+            DockerSocketRelay.controlSocketPath(bound: "/tmp/skt-private/api.sock", homeDirectory: "/Users/test")
+                == "/tmp/skt-private/api.sock")
+    }
+
+    @Test("With no bound socket, falls back to the default one")
+    func noBoundSocketFallsBack() {
+        #expect(
+            DockerSocketRelay.controlSocketPath(bound: nil, homeDirectory: "/Users/test")
+                == "/Users/test/.socktainer/container.sock")
+    }
 }

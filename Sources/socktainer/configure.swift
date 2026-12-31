@@ -8,7 +8,7 @@ struct AppleContainerAppSupportUrlKey: StorageKey {
     typealias Value = URL
 }
 
-func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
+func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: Int? = nil) async throws {
 
     // Docker container-create payloads (large env / config — e.g. Supabase's
     // edge-runtime + storage-api) exceed Vapor's 16 KB default collected-body
@@ -53,8 +53,12 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     }
 
     let containerClient = ClientContainerService()
-    try await RestartPolicyOverrideStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
-    await PreStartInjectionStore.shared.configure(storageDirectory: appleContainerAppSupportUrl, logger: app.logger)
+    // socktainer's own state, apart from Apple Container's data when --state-dir says so.
+    let stateDirectory = app.stateDirectory
+    try await RestartPolicyOverrideStore.shared.configure(
+        storageDirectory: stateDirectory, enforcesPolicies: app.enforcesRestartPolicies)
+    await PreStartInjectionStore.shared.configure(storageDirectory: stateDirectory, logger: app.logger)
+    ExtraHostsFile.configure(stateDirectory: stateDirectory)
     let imageClient = ClientImageService(containerSystemConfig: systemConfig)
     let healthCheckClient = ClientHealthCheckService()
     let networkClient = ClientNetworkService()
@@ -218,13 +222,15 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     // storage read below is nil there — no call site needs to gate on the mode.
     let dnsManager: NetworkDNSManager?
     if app.dnsMode == .socktainerDNS {
-        // Port is read from SOCKTAINER_DNS_PORT (default 2054). If the preferred port
+        // Port precedence: --dns-port > SOCKTAINER_DNS_PORT > 2054. If the preferred port
         // is taken, Socktainer auto-increments until a free port is found.
-        let preferredDNSPort =
-            ProcessInfo.processInfo.environment["SOCKTAINER_DNS_PORT"]
-            .flatMap(Int.init) ?? 2054
+        let dnsPortResolution = DNSPort.resolve(flag: dnsPortCLI)
+        let preferredDNSPort = dnsPortResolution.port
         let dnsServer = SocktainerDNSServer()
         let logger = app.logger
+        if let warning = dnsPortResolution.warning {
+            logger.warning("\(warning)")
+        }
         // Upstream precedence: --dns-upstream > SOCKTAINER_DNS_UPSTREAM > default-network gateway.
         let upstreamResolution = DNSUpstream.resolve(cliValue: dnsUpstreamCLI, environment: ProcessInfo.processInfo.environment)
         if let warning = upstreamResolution.warning {
@@ -420,6 +426,7 @@ private func restoreContainerLifecycles(_ app: Application, client: any ClientCo
         broadcaster: broadcaster,
         dnsServer: app.storage[SocktainerDNSServerKey.self],
         healthManager: app.storage[HealthCheckManagerKey.self],
+        enforcePolicies: app.enforcesRestartPolicies,
         logger: app.logger
     )
     app.lifecycle.use(RestartRecoveryShutdown(waiters: report.waitTasks))

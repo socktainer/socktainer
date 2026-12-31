@@ -163,7 +163,9 @@ extension ContainerCreateRoute {
                 req.logger.info("[docker-sock] relaying \(dockerSockRelay.guestPath) → socktainer's own API")
             }
 
-            if let restartPolicyError = RestartPolicyManager.validate(hostConfig: body.HostConfig) {
+            if let restartPolicyError = RestartPolicyManager.validate(
+                hostConfig: body.HostConfig, supported: req.application.enforcesRestartPolicies)
+            {
                 throw Abort(.badRequest, reason: restartPolicyError)
             }
 
@@ -741,7 +743,9 @@ extension ContainerCreateRoute {
                 }
 
                 if let dockerSockRelay {
-                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(homeDirectory: ProcessInfo.processInfo.environment["HOME"]) {
+                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(
+                        bound: req.application.controlSocketPath, homeDirectory: ProcessInfo.processInfo.environment["HOME"])
+                    {
                         resolvedMounts.append(.virtiofs(source: controlSocketPath, destination: dockerSockRelay.guestPath, options: []))
                     } else {
                         req.logger.warning("[docker-sock] relay requested for \(dockerSockRelay.guestPath) but $HOME is unavailable — mount skipped")

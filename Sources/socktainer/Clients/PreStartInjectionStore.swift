@@ -63,7 +63,15 @@ actor PreStartInjectionStore {
 
     func configure(storageDirectory: URL, logger: Logger) {
         self.logger = logger
-        stagingRoot = storageDirectory.appendingPathComponent("socktainer-prestart")
+        let staging = storageDirectory.appendingPathComponent("socktainer-prestart")
+        stagingRoot = staging
+        if FileManager.default.fileExists(atPath: staging.path) {
+            do {
+                try restrictDirectoryToOwner(at: staging.path)
+            } catch {
+                logger.error("Could not make \(staging.path) owner-only: \(error)")
+            }
+        }
         let url = storageDirectory.appendingPathComponent("socktainer-prestart-create-options.json")
         autoRemoveURL = url
         guard FileManager.default.fileExists(atPath: url.path) else { return }
@@ -201,7 +209,10 @@ actor PreStartInjectionStore {
     /// mirrors the guest path, so two files never collide. `hexId`: the container's Docker id. If
     /// its create is not confirmed yet, what an earlier container left goes now, not this file then.
     func stage(containerId: String, hexId: String? = nil, guestPath: String, source: URL, mode: UInt32) throws {
-        guard let root = containerRoot(containerId) else { return }
+        guard let stagingRoot, let root = containerRoot(containerId) else { return }
+        // The uploads may be secrets and keep the modes clients gave them, while the state
+        // directory may be open to other users.
+        try restrictDirectoryToOwner(at: stagingRoot.path)
         if !isOwner(hexId, of: containerId), claims[containerId]?.contains(where: { $0.hexId == hexId }) == true {
             try clear(containerId: containerId)
             owners[containerId] = hexId

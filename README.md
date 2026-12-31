@@ -230,6 +230,73 @@ Download from socktainer [releases](https://github.com/socktainer/socktainer/rel
 
 Refer to **Quick Start** above for immediate usage examples.
 
+### Socket path
+
+The Docker API is served on `$HOME/.socktainer/container.sock` by default. To serve it
+elsewhere, pass an absolute path:
+
+```bash
+socktainer --socket-path "$HOME/.mytool/socktainer/api.sock"
+SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer
+```
+
+This moves the socket only. To run a second instance beside the one your Docker context
+points at, give it a state directory of its own too: see
+[Running a second, private instance](#running-a-second-private-instance).
+
+The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to all
+users (the docker.sock relay needs it), so its directory is what keeps other users out:
+a missing directory is created owner-only (`0700`), and an existing one open to group or
+other users, through its mode or an access control list, is refused rather than changed.
+Anything but a socket at the path is refused too, and so is a socket another instance or
+process serves on (an instance holds a lock beside its socket, `api.sock.lock` here).
+Give the socket a directory of its own.
+Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
+socket.
+
+### State directory
+
+socktainer persists some state of its own: restart-policy overrides and container
+lifecycle records, files staged for containers not started yet, and the generated
+`/etc/hosts` files of containers created with `--add-host`. It keeps them in Apple
+Container's application support directory by default
+(`~/Library/Application Support/com.apple.container`). `--state-dir` (or
+`SOCKTAINER_STATE_DIR`, the flag winning) moves them to an absolute directory of your
+choosing, created owner-only (`0700`) when missing.
+
+Each instance rewrites these files whole from what it holds in memory, so two instances
+cannot share a state directory: socktainer locks it while it runs (`socktainer.lock`), and
+refuses to start when another instance holds it.
+
+### Running a second, private instance
+
+A tool can run a socktainer of its own beside the one your Docker context points at by
+giving it its own socket, state directory and DNS port:
+
+```bash
+socktainer \
+  --socket-path "$HOME/.mytool/socktainer/api.sock" \
+  --state-dir "$HOME/.mytool/socktainer/state" \
+  --dns-port 2154 \
+  --no-docker-context
+```
+
+The DNS server (`socktainer-dns` mode) is first tried on port 2054, or the one
+`--dns-port` / `SOCKTAINER_DNS_PORT` names (the flag winning), and moves up to the next
+free port when that one is taken.
+
+Only the default instance supports restart policies: one with a state directory of its own
+refuses to create containers with `--restart` (or `restart:` in a Compose file), and restarts
+none.
+
+Both instances still drive the same Apple Container service, so each one lists every
+container and image, whichever instance created it. Keep to one instance per container: only
+the instance a container was created through knows its exec instances, and the default
+instance takes a stop of its containers made through the other one for a crash, so it may
+restart them. In `socktainer-dns` mode, each named network's DNS forwarder container is named
+after the network, so two instances should not both attach containers to the same named
+network.
+
 ### Volume sync mode
 
 Named volumes default to `nosync` — guest `fsync()` calls are not flushed to the

@@ -41,7 +41,13 @@ enum DockerSocketRelay {
         return (source: parts[0], target: parts[1])
     }
 
-    /// Mirrors the path `SocketUtility.prepareUnixSocket` binds the server to.
+    /// The socket the server is bound to (`Application.controlSocketPath`, which
+    /// `--socket-path` may have moved), else the default one under `homeDirectory`.
+    static func controlSocketPath(bound: String?, homeDirectory: String?) -> String? {
+        bound ?? controlSocketPath(homeDirectory: homeDirectory)
+    }
+
+    /// The default path `SocketUtility.prepareUnixSocket` binds the server to.
     static func controlSocketPath(homeDirectory: String?) -> String? {
         guard let homeDirectory else { return nil }
         return "\(homeDirectory)/.socktainer/container.sock"

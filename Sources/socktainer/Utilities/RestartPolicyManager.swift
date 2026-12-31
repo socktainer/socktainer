@@ -9,7 +9,8 @@ enum RestartPolicyManager {
     }
 
     /// Mirrors moby's `RestartPolicy.ValidateRestartPolicy` (api/types/container/hostconfig.go, v28.5.2).
-    static func validate(hostConfig: HostConfig?) -> String? {
+    /// `supported` is false for an instance that enforces no policies (`Application.enforcesRestartPolicies`).
+    static func validate(hostConfig: HostConfig?, supported: Bool = true) -> String? {
         guard let policy = hostConfig?.RestartPolicy else { return nil }
         let isNone = policy.Name == "no" || policy.Name == ""
 
@@ -17,10 +18,19 @@ enum RestartPolicyManager {
             return "can't create 'AutoRemove' container with restart policy"
         }
 
-        return validatePolicy(policy)
+        return validatePolicy(policy, supported: supported)
     }
 
-    static func validatePolicy(_ policy: RestartPolicy) -> String? {
+    static func validatePolicy(_ policy: RestartPolicy, supported: Bool = true) -> String? {
+        if let error = validateSyntax(policy) { return error }
+        guard supported || policy.Name == "no" || policy.Name == "" else {
+            return "restart policy '\(policy.Name)' is not supported: this socktainer instance has its own state directory (--state-dir), "
+                + "and only the default one enforces restart policies"
+        }
+        return nil
+    }
+
+    private static func validateSyntax(_ policy: RestartPolicy) -> String? {
         switch policy.Name {
         case "always", "unless-stopped", "no":
             if let maxRetryCount = policy.MaximumRetryCount, maxRetryCount != 0 {

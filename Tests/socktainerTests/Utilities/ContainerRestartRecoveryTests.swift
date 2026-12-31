@@ -203,6 +203,33 @@ struct ContainerRestartRecoveryTests {
         #expect(unmanagedReport.waitTasks.isEmpty)
     }
 
+    @Test("Without policy enforcement, another instance's containers are left alone", arguments: [RuntimeStatus.running, .stopped])
+    func withoutEnforcementLeavesOthersAlone(status: RuntimeStatus) async throws {
+        let snapshot = try recoverySnapshot(policy: "always", status: status)
+        let client = RecoveryClient(snapshot: snapshot)
+
+        let report = await recover(client: client, store: RestartPolicyOverrideStore(), enforcePolicies: false)
+        for task in report.waitTasks { await task.value }
+
+        #expect(report.skipped.first?.reason == .unmanaged)
+        #expect(await client.startCount == 0)
+        await cleanUpRecovery(snapshot)
+    }
+
+    @Test("Without policy enforcement, a stopped container started here before is not restored")
+    func withoutEnforcementRestoresNothing() async throws {
+        let snapshot = try recoverySnapshot(policy: "always")
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: DockerContainerID.hexId(for: snapshot))
+        let client = RecoveryClient(snapshot: snapshot)
+
+        let report = await recover(client: client, store: store, enforcePolicies: false)
+
+        #expect(report.skipped.first?.reason == .policyDoesNotRestore)
+        #expect(await client.startCount == 0)
+        await cleanUpRecovery(snapshot)
+    }
+
     @Test("Wait failures remain unknown exits and cannot trigger on-failure")
     func waitFailureDoesNotBecomeSuccessOrRestart() async throws {
         let snapshot = try recoverySnapshot(policy: "on-failure", status: .running)
@@ -664,10 +691,11 @@ private func inspectExitCodeViaRoute(client: any ClientContainerProtocol, id: St
 private func recover(
     client: any ClientContainerProtocol, store: RestartPolicyOverrideStore,
     broadcaster: EventBroadcaster = EventBroadcaster(),
+    enforcePolicies: Bool = true,
     waitForExit: @escaping ContainerRestartRecovery.ExitWaiter = { _ in throw RecoveryTestError.unexpectedWait }
 ) async -> ContainerRestartRecovery.Report {
     await ContainerRestartRecovery.recover(
-        client: client, store: store, broadcaster: broadcaster,
+        client: client, store: store, broadcaster: broadcaster, enforcePolicies: enforcePolicies,
         logger: Logger(label: "restart-recovery-test"), waitForExit: waitForExit
     )
 }

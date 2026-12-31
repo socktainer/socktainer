@@ -104,6 +104,21 @@ struct SocktainerDNSServerTests {
 
     // MARK: - Port selection
 
+    @Test("The search for a free port stops at 65535")
+    func stopsAtLastPort() throws {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(65535).bigEndian
+        // Fails when something else holds the port, which does as well.
+        _ = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        #expect(SocktainerDNSServer().start(preferredPort: 65535) == nil)
+    }
+
     @Test("start() returns the resolved port")
     func startReturnsPort() {
         let server = SocktainerDNSServer()

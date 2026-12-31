@@ -14,8 +14,26 @@ enum ExtraHostsFile {
     static let guestPath = "/etc/hosts"
     static let hostGateway = "host-gateway"
 
-    static let root = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/com.apple.container/socktainer-hosts")
+    /// Where the generated files live: `socktainer-hosts` under the state directory (see
+    /// `StateDirectory`), set once at startup by `configure(stateDirectory:)`.
+    static var root: URL { rootHolder.get() }
+
+    static func configure(stateDirectory: URL) {
+        rootHolder.set(stateDirectory.appendingPathComponent("socktainer-hosts"))
+    }
+
+    private static let rootHolder = RootHolder(
+        StateDirectory.appleContainerAppSupport.appendingPathComponent("socktainer-hosts"))
+
+    private final class RootHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var url: URL
+
+        init(_ url: URL) { self.url = url }
+
+        func get() -> URL { lock.withLock { url } }
+        func set(_ newValue: URL) { lock.withLock { url = newValue } }
+    }
 
     /// Same rules as moby's `ParseExtraHost`: `host=ip`, or the legacy `host:ip` split on
     /// the first colon (so `host:::1` is IPv6). Brackets around an IPv6 address are dropped.

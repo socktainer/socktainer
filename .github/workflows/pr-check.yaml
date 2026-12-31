@@ -358,8 +358,11 @@ jobs:
           set -euo pipefail
           DOMAIN=$DNS_TEST_DOMAIN
           RESOLVER="/etc/resolver/containerization.$DOMAIN"
+          # The default instance started above still runs: use a private one beside it.
+          DIR=/var/root/.socktainer-apple-dns
+          PRIVATE="--socket-path $DIR/api.sock --state-dir $DIR/state --no-docker-context"
 
-          if sudo -H env SOCKTAINER_DNS_MODE=apple-dns ./socktainer > daemon.log 2>&1; then
+          if sudo -H env SOCKTAINER_DNS_MODE=apple-dns ./socktainer $PRIVATE > daemon.log 2>&1; then
             echo "Error: the daemon started without a resolver entry"
             exit 1
           fi
@@ -373,11 +376,11 @@ jobs:
           sudo container system dns create "$DOMAIN" || [ -f "$RESOLVER" ] \
             || { echo "Error: could not create $RESOLVER"; exit 1; }
 
-          sudo -H env SOCKTAINER_DNS_MODE=apple-dns ./socktainer > daemon.log 2>&1 &
+          sudo -H env SOCKTAINER_DNS_MODE=apple-dns ./socktainer $PRIVATE > daemon.log 2>&1 &
           DAEMON_PID=$!
           UP=
           for _ in $(seq 1 60); do
-            if sudo curl -sf --unix-socket /var/root/.socktainer/container.sock http://localhost/_ping > /dev/null; then
+            if sudo curl -sf --unix-socket "$DIR/api.sock" http://localhost/_ping > /dev/null; then
               UP=1
               break
             fi

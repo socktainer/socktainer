@@ -135,6 +135,34 @@ struct ContainerUnknownExitCodeRestartTests {
         await ContainerExitCodeStore.shared.remove(id: nativeId)
     }
 
+    @Test("An instance with its own state directory does not restart a container it started")
+    func privateInstanceDoesNotRestart() async throws {
+        let nativeId = "restart-private-instance-ctr"
+        let mock = UnknownExitMock(
+            snapshot: try unknownExitSnapshot(
+                nativeId: nativeId, ip: "192.168.65.97", network: "myapp_default", restartPolicyName: "always"))
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            app.storage[StateDirectoryKey.self] = URL(fileURLWithPath: "/tmp/skt-private-state")
+            try app.register(collection: ContainerStartRoute(client: mock))
+
+            try await app.testing().test(.POST, "/v1.51/containers/\(nativeId)/start") { res async in
+                #expect(res.status == .noContent)
+            }
+        }
+
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 17)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        #expect(await mock.startCallCount() == 1)
+
+        await ContainerRestartState.shared.reset(id: nativeId)
+        await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
     @Test("A stopped container still runs DNS and --rm cleanup when its exit code is unknown")
     func unknownExitCodeCleansUpConfirmedStoppedContainer() async throws {
         let nativeId = "restart-unknown-exit-stopped-cleanup-ctr"

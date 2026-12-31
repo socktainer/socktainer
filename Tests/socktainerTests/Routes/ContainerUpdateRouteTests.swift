@@ -80,6 +80,26 @@ struct ContainerUpdateRouteTests {
         await RestartPolicyOverrideStore.shared.remove(id: DockerContainerID.hexId(for: snapshot))
     }
 
+    @Test("an instance with its own state directory refuses a restart policy")
+    func privateInstanceRefusesPolicy() async throws {
+        let id = "update-private-\(UUID().uuidString.prefix(8))"
+        let snapshot = makeSnapshot(id: id)
+        try await withUpdateApp(snapshot) { app in
+            app.storage[StateDirectoryKey.self] = URL(fileURLWithPath: "/tmp/skt-private-state")
+            try await app.testing().test(
+                .POST, "/v1.51/containers/\(id)/update",
+                beforeRequest: { req in
+                    try req.content.encode(["RestartPolicy": RestartPolicy(Name: "always", MaximumRetryCount: nil)])
+                }
+            ) { res async throws in
+                #expect(res.status == .badRequest)
+                let body = try res.content.decode(UpdateErrorBody.self)
+                #expect(body.reason.contains("--state-dir"))
+            }
+        }
+        #expect(await RestartPolicyOverrideStore.shared.get(id: DockerContainerID.hexId(for: snapshot)) == nil)
+    }
+
     @Test("the override wins over the create-time label; a recreated instance gets a fresh key")
     func overridePrecedence() async throws {
         let labels = [RestartPolicyManager.label: #"{"Name":"always"}"#]

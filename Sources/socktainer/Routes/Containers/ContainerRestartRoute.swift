@@ -95,7 +95,8 @@ extension ContainerRestartRoute {
                 labels: LabelNormalization.restore(restarted.configuration.labels),
                 ip: ContainerStartRoute.dnsAttachmentIP(in: restartedSnapshot),
                 refreshCache: restartedSnapshot != nil,
-                restartPolicy: RestartPolicyManager.decode(from: restarted.configuration.labels),
+                // The container may be the default instance's, whose policy is not this one's to enforce.
+                restartPolicy: req.application.enforcesRestartPolicies ? RestartPolicyManager.decode(from: restarted.configuration.labels) : nil,
                 generation: generation,
                 runEpoch: runEpoch,
                 broadcaster: broadcaster,

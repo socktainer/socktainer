@@ -66,11 +66,15 @@ actor RestartPolicyOverrideStore {
 
     private var document = Document()
     private var fileURL: URL?
+    private var enforcesPolicies = true
     private var configurationError: (any Error)?
     private let log = Logger(label: "socktainer.restart-policy-overrides")
 
     /// Loads persisted policy overrides and container lifecycle records from `storageDirectory`.
-    func configure(storageDirectory: URL) throws {
+    /// Without `enforcesPolicies` (see `Application.enforcesRestartPolicies`), `get` returns no
+    /// override: the file may have been copied from an instance that recorded some.
+    func configure(storageDirectory: URL, enforcesPolicies: Bool = true) throws {
+        self.enforcesPolicies = enforcesPolicies
         let url = storageDirectory.appendingPathComponent("socktainer-restart-policy-overrides.json")
         fileURL = url
         do {
@@ -109,7 +113,7 @@ actor RestartPolicyOverrideStore {
 
     /// Returns the persisted restart policy override for `id`, if any.
     func get(id: String) -> RestartPolicy? {
-        document.overrides[id]
+        enforcesPolicies ? document.overrides[id] : nil
     }
 
     /// Returns the persisted lifecycle record for `id`, if any.
