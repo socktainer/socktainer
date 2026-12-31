@@ -120,6 +120,8 @@ jobs:
           fi
 
       - name: Execute test
+        env:
+          TEST_TIME_LIMIT: 300 # seconds
         run: make test
 
   integration-test:

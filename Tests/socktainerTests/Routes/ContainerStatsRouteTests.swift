@@ -185,7 +185,7 @@ struct ContainerStatsRouteTests {
                 let port = try #require(app.http.server.shared.localAddress?.port)
                 let conn = try RawHTTPConnection(port: port)
                 try conn.send("GET /v1.51/containers/web/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                _ = try await Task.detached { try conn.read(until: "}\n", timeout: 3) }.value
+                _ = try await blockingTask { try conn.read(until: "}\n", timeout: 3) }.value
                 conn.close()
 
                 // Once the handler sees a failed write it stops, so the count holds still.

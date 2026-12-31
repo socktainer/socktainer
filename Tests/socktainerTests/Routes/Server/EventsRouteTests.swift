@@ -43,13 +43,13 @@ struct EventsRouteTests {
                 try conn.send("GET /v1.51/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
 
                 // No event has been broadcast yet.
-                let head = try await Task.detached { try conn.read(until: "\r\n\r\n", timeout: 3) }.value
+                let head = try await blockingTask { try conn.read(until: "\r\n\r\n", timeout: 3) }.value
                 #expect(head.hasPrefix("HTTP/1.1 200"))
                 #expect(head.lowercased().contains("content-type: application/json"))
 
                 // The early flush must not have ended the stream.
                 await broadcaster.broadcast(Self.event("start"))
-                let body = try await Task.detached { try conn.read(until: "}\n", timeout: 3) }.value
+                let body = try await blockingTask { try conn.read(until: "}\n", timeout: 3) }.value
                 #expect(body.contains(#""Action":"start""#))
                 outcome = .success(())
             } catch {

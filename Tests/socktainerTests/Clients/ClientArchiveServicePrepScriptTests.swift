@@ -99,7 +99,7 @@ struct ClientArchiveServicePrepScriptTests {
         _ count: Int, from reader: FileHandle, into state: ReaderState
     ) -> DispatchSemaphore {
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             var received = Data()
             while received.count < count,
                 let chunk = try? reader.read(upToCount: min(64 * 1024, count - received.count)),
@@ -182,7 +182,7 @@ struct ClientArchiveServicePrepScriptTests {
         let returned = DispatchSemaphore(value: 0)
         let readerState = ReaderState()
         let readerDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let gateOpened = returned.wait(timeout: .now() + Self.watchdog) == .success
             var received = Data()
             while received.count < payload.count,
@@ -268,7 +268,7 @@ struct ClientArchiveServicePrepScriptTests {
             let writer = stdin.write
             stuckReaders.append(stdin.read)
             stuck.enter()
-            DispatchQueue.global().async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 ClientArchiveService.feedStdin(writer: writer, data: payload) { _ in stuck.leave() }
                 queued.signal()
             }
@@ -318,7 +318,7 @@ struct ClientArchiveServicePrepScriptTests {
         let writeResult = WriteResult()
         let completed = DispatchSemaphore(value: 0)
         let returned = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             ClientArchiveService.feedStdin(writer: writer, data: payload) { error in
                 writeResult.set(error)
                 completed.signal()

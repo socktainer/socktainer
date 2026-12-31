@@ -143,7 +143,7 @@ struct DockerTCPHandlerTests {
         // Flush in background — will block when the pipe buffer fills
         let flushTask = Task.detached { handler.setStdinWriter(pipe.fileHandleForWriting) }
         // Reader runs concurrently, draining the pipe so flush can progress
-        let readTask = Task.detached { pipe.fileHandleForReading.readDataToEndOfFile() }
+        let readTask = blockingTask { pipe.fileHandleForReading.readDataToEndOfFile() }
 
         // Give the flush time to block
         try await Task.sleep(nanoseconds: 10_000_000)
@@ -152,7 +152,7 @@ struct DockerTCPHandlerTests {
         handler.simulateInputClosed()
 
         await flushTask.value
-        let received = await readTask.value
+        let received = try await readTask.value
 
         #expect(received.count == abovePipeBuffer.count + sentinel.count)
         #expect(received.last == 0xFF)
@@ -187,12 +187,12 @@ struct DockerTCPHandlerTests {
         #expect(handler.readPausedForTesting)
         #expect(handler.pendingDataSizeForTesting == 3 * chunkSize)
 
-        let readTask = Task.detached { pipe.fileHandleForReading.readDataToEndOfFile() }
+        let readTask = blockingTask { pipe.fileHandleForReading.readDataToEndOfFile() }
         handler.setStdinWriter(pipe.fileHandleForWriting)
         #expect(handler.readPausedForTesting == false)
         handler.simulateInputClosed()
 
-        let received = await readTask.value
+        let received = try await readTask.value
         #expect(received == chunks.reduce(Data(), +))
     }
 
@@ -221,13 +221,13 @@ struct DockerTCPHandlerTests {
         #expect(handler.pendingDataSizeForTesting < 4 * chunkSize)
 
         let pipe = Pipe()
-        let reader = Task.detached { pipe.fileHandleForReading.readDataToEndOfFile() }
+        let reader = blockingTask { pipe.fileHandleForReading.readDataToEndOfFile() }
         handler.setStdinWriter(pipe.fileHandleForWriting)
         try #require(await waitUntil { try await child.getOption(ChannelOptions.autoRead).get() })
 
         try await client.writeAndFlush(ByteBuffer(bytes: [0xFF])).get()
         try await client.close(mode: .output).get()
-        let received = await reader.value
+        let received = try await reader.value
         #expect(received == chunks.reduce(Data(), +) + Data([0xFF]))
 
         try await client.close()
