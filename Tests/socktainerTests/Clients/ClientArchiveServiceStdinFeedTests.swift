@@ -32,11 +32,11 @@ struct ClientArchiveServiceStdinFeedTests {
         defer { try? FileManager.default.removeItem(at: source) }
         let pipe = Pipe()
         let reader = pipe.fileHandleForReading
-        let received = Task.detached { () -> Data in reader.readDataToEndOfFile() }
+        let received = blockingTask { reader.readDataToEndOfFile() }
 
         try await ClientArchiveService.streamFileToStdin(writer: pipe.fileHandleForWriting, source: source)
 
-        #expect(await received.value == (try Data(contentsOf: source)), "EOF must follow the last byte")
+        #expect(try await received.value == Data(contentsOf: source), "EOF must follow the last byte")
     }
 
     @Test("a guest's stderr is drained to EOF and kept only up to the cap")
@@ -48,8 +48,10 @@ struct ClientArchiveServiceStdinFeedTests {
         let collected = GuestCommand.drainCapped(pipe.fileHandleForReading, limit: 16 * 1024)
 
         // A reader that stopped at the cap would close its end and fail this write.
-        try writer.write(contentsOf: chatter)
-        try writer.close()
+        try await blockingTask {
+            try writer.write(contentsOf: chatter)
+            try writer.close()
+        }.value
 
         let kept = await collected.value.count
         #expect(kept >= 16 * 1024, "the first bytes up to the cap are kept")
