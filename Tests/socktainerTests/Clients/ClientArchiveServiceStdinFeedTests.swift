@@ -45,7 +45,7 @@ struct ClientArchiveServiceStdinFeedTests {
         let writer = pipe.fileHandleForWriting
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         let chatter = Data(repeating: 0x61, count: 256 * 1024)
-        let collected = ClientArchiveService.drainCapped(pipe.fileHandleForReading, limit: 16 * 1024)
+        let collected = GuestCommand.drainCapped(pipe.fileHandleForReading, limit: 16 * 1024)
 
         // A reader that stopped at the cap would close its end and fail this write.
         try writer.write(contentsOf: chatter)
