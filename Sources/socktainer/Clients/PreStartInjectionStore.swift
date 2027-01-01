@@ -10,6 +10,7 @@ import Logging
 enum PreStartInjectionError: Error, CustomStringConvertible {
     case unreadableManifest(containerId: String, underlying: Error)
     case unrecordedCreateOptions(underlying: Error)
+    case outsideStaging(path: String)
 
     var description: String {
         switch self {
@@ -17,6 +18,8 @@ enum PreStartInjectionError: Error, CustomStringConvertible {
             return "Staged files for container \(id) could not be read: \(underlying)"
         case .unrecordedCreateOptions(let underlying):
             return "Container create options could not be recorded: \(underlying)"
+        case .outsideStaging(let path):
+            return "Can't stage a file at \(path)"
         }
     }
 }
@@ -181,8 +184,10 @@ actor PreStartInjectionStore {
         }
     }
 
+    /// Nil if not configured, or if `id` is not a plain folder name.
     private func containerRoot(_ id: String) -> URL? {
-        stagingRoot?.appendingPathComponent(id)
+        guard let stagingRoot, !id.utf8.contains(0), ArchiveUtility.resolvedNames(id).names == [Substring(id)] else { return nil }
+        return stagingRoot.appendingPathComponent(id)
     }
 
     private func manifestURL(_ id: String) -> URL? {
@@ -209,7 +214,9 @@ actor PreStartInjectionStore {
     /// mirrors the guest path, so two files never collide. `hexId`: the container's Docker id. If
     /// its create is not confirmed yet, what an earlier container left goes now, not this file then.
     func stage(containerId: String, hexId: String? = nil, guestPath: String, source: URL, mode: UInt32) throws {
-        guard let stagingRoot, let root = containerRoot(containerId) else { return }
+        guard let stagingRoot else { return }
+        guard let root = containerRoot(containerId) else { throw PreStartInjectionError.outsideStaging(path: containerId) }
+        let destination = try stagedFileURL(root: root, guestPath: guestPath)
         // The uploads may be secrets and keep the modes clients gave them, while the state
         // directory may be open to other users.
         try restrictDirectoryToOwner(at: stagingRoot.path)
@@ -217,7 +224,6 @@ actor PreStartInjectionStore {
             try clear(containerId: containerId)
             owners[containerId] = hexId
         }
-        let destination = stagedFileURL(root: root, guestPath: guestPath)
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Staged into place only once the copy is on disk: removing the previous
@@ -241,10 +247,15 @@ actor PreStartInjectionStore {
         }
     }
 
-    /// Where a staged file is kept: under the container's root, at its guest path.
-    private func stagedFileURL(root: URL, guestPath: String) -> URL {
-        let relative = guestPath.hasPrefix("/") ? String(guestPath.dropFirst()) : guestPath
-        return root.appendingPathComponent("files").appendingPathComponent(relative)
+    /// Where a staged file is kept: under the container's root, at its guest path. Throws for a
+    /// path that would be elsewhere.
+    private func stagedFileURL(root: URL, guestPath: String) throws -> URL {
+        // Not refused for any `..`: earlier versions recorded paths as the client gave them.
+        let (names, leavesRoot) = ArchiveUtility.resolvedNames(guestPath)
+        guard !guestPath.utf8.contains(0), !names.isEmpty, !leavesRoot else {
+            throw PreStartInjectionError.outsideStaging(path: guestPath)
+        }
+        return root.appendingPathComponent("files").appendingPathComponent(names.joined(separator: "/"))
     }
 
     /// Carry staged files and create options over to a new name, all or nothing:
@@ -272,14 +283,13 @@ actor PreStartInjectionStore {
             // Left by a container gone since: the renamed one would start with them.
             return removeStagedFiles(newId)
         }
-        let files = try pending(containerId: oldId)
-        try? FileManager.default.removeItem(at: newRoot)
-        try FileManager.default.moveItem(at: oldRoot, to: newRoot)
         // Derived from the guest path rather than the old host path, so the paths
         // stay right whatever state an earlier move left the manifest in.
-        let moved = files.map {
-            StagedFile(guestPath: $0.guestPath, hostPath: stagedFileURL(root: newRoot, guestPath: $0.guestPath).path)
+        let moved = try pending(containerId: oldId).map {
+            StagedFile(guestPath: $0.guestPath, hostPath: try stagedFileURL(root: newRoot, guestPath: $0.guestPath).path)
         }
+        try? FileManager.default.removeItem(at: newRoot)
+        try FileManager.default.moveItem(at: oldRoot, to: newRoot)
         do {
             if let manifest = manifestURL(newId) {
                 try JSONEncoder().encode(moved).write(to: manifest)

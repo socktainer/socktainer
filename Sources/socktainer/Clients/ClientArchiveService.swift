@@ -183,6 +183,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
     private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
+    private let injectionStore: PreStartInjectionStore
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -202,23 +203,24 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     this service share it; the server creates one service for its lifetime
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
-    ///   - stagedFiles: files copied into a container before its first start, by container id.
+    ///   - injectionStore: files copied into a container before its first start.
+    ///   - stagedFiles: reads those of a container id; from `injectionStore` by default.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
         flushDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         flushGuest: @escaping @Sendable (ContainerSnapshot) async throws -> Void = ClientArchiveService.syncGuest,
         flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
-        stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
-            try await PreStartInjectionStore.shared.pending(containerId: $0)
-        }
+        injectionStore: PreStartInjectionStore = .shared,
+        stagedFiles: (@Sendable (String) async throws -> [PreStartInjectionStore.StagedFile])? = nil
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
         self.flushDeadline = flushDeadline
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
-        self.stagedFiles = stagedFiles
+        self.stagedFiles = stagedFiles ?? { try await injectionStore.pending(containerId: $0) }
+        self.injectionStore = injectionStore
     }
 
     /// Get the path to a container's rootfs.ext4 file
@@ -406,7 +408,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
 
-        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let normalizedPath = try ArchiveUtility.cleanedForReading(path)
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         let existsInRootfs = reader.exists(FilePath(normalizedPath))
         // The rootfs reader cannot see volume and bind mounts; a running
@@ -446,7 +448,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         // Normalize the path
-        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let normalizedPath = try ArchiveUtility.cleanedForReading(path)
 
         // Open the ext4 filesystem
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
@@ -594,7 +596,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// Extract a tar archive into a container's filesystem at the specified path
     func putArchive(container: ContainerSnapshot, path: String, tarPath: URL, noOverwriteDirNonDir: Bool) async throws {
         // Normalize the destination path
-        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard !path.utf8.contains(0) else { throw ClientArchiveError.invalidPath(path: path) }
+        let normalizedPath = ArchiveUtility.cleaned(path)
 
         // A running container's VM holds rootfs.ext4 open as its block device:
         // rewriting and swapping the file on the host is never seen by the guest
@@ -676,12 +679,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         for entry in plan {
             guard case .file = entry.kind else { continue }
-            let extracted = stagingDir.appendingPathComponent(entry.relativePath)
-            guard FileManager.default.fileExists(atPath: extracted.path) else {
-                throw ClientArchiveError.operationFailed(
-                    message: "archive entry missing after extraction: \(entry.relativePath)")
-            }
-            try await PreStartInjectionStore.shared.stage(
+            let extracted = try ArchiveUtility.extractedFile(entry.relativePath, in: stagingDir)
+            try await injectionStore.stage(
                 containerId: container.id, hexId: DockerContainerID.hexId(for: container), guestPath: entry.guestPath,
                 source: extracted, mode: entry.mode)
         }
@@ -751,10 +750,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // volume is the motivating case). An exec runs in the container's own
         // mount namespace, so the write lands where the container reads it.
         for file in files {
-            let stagedURL = stagingDir.appendingPathComponent(file.relativePath)
-            guard FileManager.default.fileExists(atPath: stagedURL.path) else {
-                throw ClientArchiveError.operationFailed(message: "archive entry missing after extraction: \(file.relativePath)")
-            }
+            let stagedURL = try ArchiveUtility.extractedFile(file.relativePath, in: stagingDir)
             try await writeFileViaGuestShell(
                 container: container,
                 file: file,
@@ -904,7 +900,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         var plan: [ArchiveEntryPlan] = []
         for (entry, _) in archiveReader.makeStreamingIterator() {
             guard let entryPath = entry.path,
-                let guestPath = ArchiveUtility.destinationPath(for: entryPath, under: destinationPath),
+                let guestPath = try ArchiveUtility.destinationPath(for: entryPath, under: destinationPath),
                 guestPath != destinationPath
             else {
                 continue
@@ -1540,7 +1536,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         )
 
         for (entry, _) in archiveReader.makeStreamingIterator() {
-            guard let fullPath = ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
+            guard let fullPath = try ArchiveUtility.destinationPath(for: entry.path, under: destinationPath) else {
                 continue
             }
 
