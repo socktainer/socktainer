@@ -88,6 +88,51 @@ struct ClientArchiveServicePrepScriptTests {
         #expect(String(decoding: launch.stdin, as: UTF8.self) == script)
     }
 
+    @Test("a failure message quotes the path literally", arguments: [0, 1, 2])
+    func failureMessageQuotesPathLiterally(step: Int) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("prep-script-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Everything below a regular file fails to be created.
+        try Data().write(to: root.appendingPathComponent("file"))
+        let name = "$(touch ran)`touch ran`\"; touch ran; '\\n'\u{301}$(touch ran)'\u{301}"
+        let path = root.path + "/file/" + name
+        typealias Plan = ClientArchiveService.ArchiveEntryPlan
+        let (entry, message): (Plan, String) =
+            switch step {
+            case 0: (Plan(relativePath: name, guestPath: path, kind: .directory, mode: 0o755), "failed to create directory \(path)")
+            case 1: (Plan(relativePath: name, guestPath: path + "/x", kind: .file, mode: 0o644), "failed to create parent directory \(path)")
+            default: (Plan(relativePath: name, guestPath: path, kind: .symlink(target: "x"), mode: 0o777), "failed to create symlink \(path)")
+            }
+        // The symlink's parent exists, as a regular file, so `mkdir -p` would stop the script first.
+        var script = service.buildPreparationScript(entries: [entry], noOverwriteDirNonDir: false)
+        if step == 2 {
+            script = script.split(separator: "\n").filter { !$0.hasPrefix("mkdir -p") }.joined(separator: "\n")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script, "sh", root.path]
+        process.currentDirectoryURL = root
+        let stderrFile = root.appendingPathComponent("stderr")
+        try Data().write(to: stderrFile)
+        process.standardError = try FileHandle(forWritingTo: stderrFile)
+        try process.run()
+        process.waitUntilExit()
+
+        #expect(process.terminationStatus == (step == 2 ? 45 : 44))
+        #expect(try String(contentsOf: stderrFile, encoding: .utf8).contains(message + "\n"))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("ran").path), "the path was run as shell code")
+    }
+
+    @Test("a symlink target that starts with a dash is not an option of ln")
+    func symlinkTargetWithDash() {
+        let entry = ClientArchiveService.ArchiveEntryPlan(
+            relativePath: "link", guestPath: "/dest/link", kind: .symlink(target: "--target-directory=/etc"), mode: 0o777)
+        let script = service.buildPreparationScript(entries: [entry], noOverwriteDirNonDir: false)
+        #expect(script.contains("ln -sfn -- '--target-directory=/etc' '/dest/link'"))
+    }
+
     /// Hang guard for the feedStdin tests below. It never bounds how long a
     /// passing run may take; it only turns a deadlock into a failure.
     private static let watchdog: DispatchTimeInterval = .seconds(60)

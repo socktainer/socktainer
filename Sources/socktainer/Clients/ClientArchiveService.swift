@@ -1152,7 +1152,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 create += " && chown \(uid):\(gid) \(quoted)"
             }
             lines.append(
-                "if [ ! -d \(quoted) ]; then \(create) || { echo \"failed to create directory \(directory.guestPath)\" >&2; exit 44; }; fi")
+                "if [ ! -d \(quoted) ]; then \(create) || { printf 'failed to create directory %s\\n' \(quoted) >&2; exit 44; }; fi")
         }
 
         // Implicit parents of file/symlink entries (mkdir -p is a no-op on
@@ -1166,22 +1166,24 @@ struct ClientArchiveService: ClientArchiveProtocol {
             }
         }
         for parent in parents.sorted() {
-            lines.append("mkdir -p \(shellSingleQuoted(parent)) || { echo \"failed to create parent directory \(parent)\" >&2; exit 44; }")
+            let quoted = shellSingleQuoted(parent)
+            lines.append("mkdir -p \(quoted) || { printf 'failed to create parent directory %s\\n' \(quoted) >&2; exit 44; }")
         }
 
         for entry in entries {
             guard case .symlink(let target) = entry.kind else { continue }
-            lines.append(
-                "ln -sfn \(shellSingleQuoted(target)) \(shellSingleQuoted(entry.guestPath)) || { echo \"failed to create symlink \(entry.guestPath)\" >&2; exit 45; }")
+            let quoted = shellSingleQuoted(entry.guestPath)
+            lines.append("ln -sfn -- \(shellSingleQuoted(target)) \(quoted) || { printf 'failed to create symlink %s\\n' \(quoted) >&2; exit 45; }")
         }
 
         lines.append("exit 0")
         return lines.joined(separator: "\n")
     }
 
-    /// Quote `value` as one POSIX shell word, safe for any content.
+    /// Quote `value` as one POSIX shell word, safe for any content. Goes by scalars: as a
+    /// `Character`, a quote with a combining mark after it is not "'".
     private func shellSingleQuoted(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        "'" + value.unicodeScalars.split(separator: "'", omittingEmptySubsequences: false).map { String($0) }.joined(separator: "'\\''") + "'"
     }
 
     // MARK: - Guest-exec reads for paths the rootfs reader cannot see
@@ -1301,7 +1303,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             return check + "tar -cf - -C '/' ."
         }
         let parent = (path as NSString).deletingLastPathComponent
-        return check + "tar -cf - -C \(shellSingleQuoted(parent.isEmpty ? "/" : parent)) \(shellSingleQuoted(name))"
+        return check + "tar -cf - -C \(shellSingleQuoted(parent.isEmpty ? "/" : parent)) -- \(shellSingleQuoted(name))"
     }
 
     /// `runGuestCommand` for reads that must succeed: a launch failure is an
