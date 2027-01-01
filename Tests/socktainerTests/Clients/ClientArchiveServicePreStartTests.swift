@@ -499,6 +499,46 @@ struct ClientArchiveServicePreStartPutTests {
     }
 }
 
+@Suite("ClientArchiveService.putArchive on stopped containers")
+struct ClientArchiveServiceStoppedPutTests {
+
+    @Test("a rootfs with an unreplayed journal is refused and left as it is: its files may exist only there")
+    func refusesRootfsWithUnreplayedJournal() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let (container, rootfs) = try fixture.makeStopped(journal: EXT4.JournalConfig(defaultMode: .ordered))
+        try markJournalUnreplayed(rootfs)
+        let before = try Data(contentsOf: rootfs)
+
+        await #expect {
+            try await fixture.putFile(named: "new.txt", contents: "new\n", into: container)
+        } throws: { error in
+            guard case ClientArchiveError.journalNeedsRecovery(id: "web") = error else { return false }
+            return true
+        }
+
+        #expect(try Data(contentsOf: rootfs) == before)
+    }
+
+    @Test(
+        "the rebuild adds the file and keeps the rootfs's journal and file size",
+        arguments: [nil, EXT4.JournalConfig(defaultMode: .ordered), EXT4.JournalConfig(size: 8 * 1024 * 1024, defaultMode: .writeback)])
+    func keepsJournal(journal: EXT4.JournalConfig?) async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let (container, rootfs) = try fixture.makeStopped(journal: journal)
+        let before = try EXT4ImageLayout(rootfs)
+        #expect(before.hasJournal == (journal != nil))
+
+        try await fixture.putFile(named: "new.txt", contents: "new\n", into: container)
+
+        #expect(try EXT4ImageLayout(rootfs) == before)
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path))
+        #expect(try reader.readFile(at: FilePath("/etc/passwd")) == Data("root:x:0:0:root\n".utf8))
+        #expect(try reader.readFile(at: FilePath("/etc/new.txt")) == Data("new\n".utf8))
+    }
+}
+
 // MARK: - Fixture
 
 private struct PreStartFixture {
@@ -570,10 +610,13 @@ private struct PreStartFixture {
     }
 
     /// Write a container's private rootfs.ext4 (as Apple provisions it at start).
-    func writeRootfs(containerId: String, files: [String: String]) throws {
+    func writeRootfs(
+        containerId: String, files: [String: String], minDiskSize: UInt64 = 256 * 1024, journal: EXT4.JournalConfig? = nil
+    ) throws {
         let dir = appSupport.appendingPathComponent("containers/\(containerId)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let formatter = try EXT4.Formatter(FilePath(dir.appendingPathComponent("rootfs.ext4").path))
+        let formatter = try EXT4.Formatter(
+            FilePath(dir.appendingPathComponent("rootfs.ext4").path), minDiskSize: minDiskSize, journal: journal)
         for (path, contents) in files {
             let stream = InputStream(data: Data(contents.utf8))
             stream.open()
@@ -581,6 +624,29 @@ private struct PreStartFixture {
             stream.close()
         }
         try formatter.close()
+    }
+
+    /// A container that has booted and stopped, and its private rootfs.
+    func makeStopped(journal: EXT4.JournalConfig?) throws -> (container: ContainerSnapshot, rootfs: URL) {
+        try writeRootfs(
+            containerId: "web", files: ["/etc/passwd": "root:x:0:0:root\n"],
+            minDiskSize: 16 * 1024 * 1024, journal: journal)
+        return (try makeContainer(id: "web", startedDate: Date()), service.getRootfsPath(containerId: "web"))
+    }
+
+    /// Upload one file to /etc, as `docker cp` does.
+    func putFile(named name: String, contents: String, into container: ContainerSnapshot) async throws {
+        let tarPath = appSupport.appendingPathComponent("upload.tar")
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+        let entry = WriteEntry()
+        entry.path = name
+        entry.fileType = .regular
+        entry.permissions = 0o644
+        entry.size = Int64(contents.utf8.count)
+        try writer.writeEntry(entry: entry, data: Data(contents.utf8))
+        try writer.finishEncoding()
+        try await service.putArchive(
+            container: container, path: "/etc", tarPath: tarPath, noOverwriteDirNonDir: true)
     }
 
     /// Parse a tar's entries (path + file type) via ArchiveReader — unlike

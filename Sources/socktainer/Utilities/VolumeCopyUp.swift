@@ -149,8 +149,6 @@ enum VolumeCopyUp {
 
         let attributes = try FileManager.default.attributesOfItem(atPath: volumeImagePath)
         let currentSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let journal = volume.journalConfig
-        let journalSize = min(journal?.size ?? 0, currentSize)
         let destination = URL(fileURLWithPath: volumeImagePath)
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent("copyup-\(UUID().uuidString).img")
@@ -161,8 +159,8 @@ enum VolumeCopyUp {
         let formatter = try EXT4.Formatter(
             FilePath(staging.path),
             blockSize: 4096,
-            minDiskSize: max(currentSize - journalSize, 4 * 1024 * 1024),
-            journal: journal
+            minDiskSize: volume.rebuildMinDiskSize(fileSize: currentSize, atLeast: 4 * 1024 * 1024),
+            journal: volume.journalConfig
         )
         if let rootInode {
             let fileBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: fileCopyBufferSize)

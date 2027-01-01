@@ -101,11 +101,16 @@ struct ContainerArchiveRouteTests {
         }
     }
 
-    @Test("a corrupt uploaded archive maps to 400")
-    func corruptUpload() async throws {
+    @Test(
+        "an upload error maps to its HTTP status",
+        arguments: [
+            (ClientArchiveError.invalidArchive(reason: "truncated gzip input"), HTTPResponseStatus.badRequest),
+            (.journalNeedsRecovery(id: "web"), .conflict),
+        ])
+    func uploadError(error: ClientArchiveError, status: HTTPResponseStatus) async throws {
         let archive = FakeArchiveClient(
             getResult: .failure(.operationFailed(message: "not under test")),
-            putError: .invalidArchive(reason: "truncated gzip input"))
+            putError: error)
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .running)
 
         try await withArchiveApp(snapshot: snapshot, archive: archive) { app in
@@ -113,7 +118,7 @@ struct ContainerArchiveRouteTests {
                 .PUT, "/v1.51/containers/web/archive?path=/tmp",
                 beforeRequest: { req in req.body = ByteBuffer(bytes: [0x1f, 0x8b, 0x08, 0x00]) }
             ) { res async in
-                #expect(res.status == .badRequest)
+                #expect(res.status == status)
             }
         }
     }

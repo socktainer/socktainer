@@ -57,7 +57,7 @@ final class VolumeCopyUpTests {
         defer { fixture.cleanUp() }
         try fixture.makePostgresRootfs()
         try fixture.makeVolume(size: 16 * 1024 * 1024, journal: EXT4.JournalConfig(defaultMode: .ordered))
-        try fixture.markJournalUnreplayed()
+        try markJournalUnreplayed(fixture.volume)
         let before = try fixture.volumeFileNumber()
 
         ContainerCreateRoute.copyUpBlocking(
@@ -129,7 +129,7 @@ final class VolumeCopyUpTests {
         let fixture = CopyUpFixture()
         defer { fixture.cleanUp() }
         try fixture.makeVolume(size: 16 * 1024 * 1024, journal: journal)
-        let before = try VolumeImageLayout(fixture.volume)
+        let before = try EXT4ImageLayout(fixture.volume)
         #expect(before.hasJournal == (journal != nil))
 
         try fixture.makeRootfs { formatter in
@@ -140,7 +140,7 @@ final class VolumeCopyUpTests {
             volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path,
             sourcePath: "/data", logger: logger)
 
-        #expect(try VolumeImageLayout(fixture.volume) == before)
+        #expect(try EXT4ImageLayout(fixture.volume) == before)
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
         #expect(try reader.readFile(at: FilePath("/seed.txt")) == Data("hello\n".utf8))
     }
@@ -714,15 +714,6 @@ private struct CopyUpFixture {
         try FileManager.default.attributesOfItem(atPath: volume.path)[.systemFileNumber] as? UInt64
     }
 
-    /// Sets the superblock's `needs_recovery`, which a mounted volume carries until a clean unmount.
-    func markJournalUnreplayed() throws {
-        let incompatFeatures = try EXT4.EXT4Reader(blockDevice: FilePath(volume.path)).superBlock.featureIncompat
-        let image = try FileHandle(forUpdating: volume)
-        defer { try? image.close() }
-        try image.seek(toOffset: 1024 + 0x60)  // superblock, s_feature_incompat
-        try image.write(contentsOf: withUnsafeBytes(of: (incompatFeatures | 0x4).littleEndian) { Data($0) })
-    }
-
     func makeVolumeUser(status: RuntimeStatus) throws -> ContainerSnapshot {
         var user = try makeContainerSnapshot(nativeId: "user", networks: [], labels: [:], status: status)
         user.configuration.mounts = [.volume(name: "data", format: "ext4", source: volume.path, destination: "/mnt", options: [])]
@@ -813,23 +804,6 @@ private struct CopyUpFixture {
         try formatter.create(
             path: FilePath(path), mode: EXT4.Inode.Mode(.S_IFREG, mode),
             buf: stream, uid: uid, gid: gid)
-    }
-}
-
-/// What a rebuild of a volume image has to leave as it was, read straight from the superblock.
-private struct VolumeImageLayout: Equatable {
-    let hasJournal: Bool
-    let mountOptions: UInt32
-    let journalSize: UInt64
-    let fileSize: UInt64
-
-    init(_ image: URL) throws {
-        let superBlock = try EXT4.EXT4Reader(blockDevice: FilePath(image.path)).superBlock
-        hasJournal = superBlock.featureCompat & 0x4 != 0
-        mountOptions = superBlock.defaultMountOpts
-        journalSize = UInt64(superBlock.journalBlocks.15) << 32 | UInt64(superBlock.journalBlocks.16)
-        let attributes = try FileManager.default.attributesOfItem(atPath: image.path)
-        fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
     }
 }
 
