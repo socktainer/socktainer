@@ -183,6 +183,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
     private let flushBreaker: GuestFlushBreaker
     private let stagedFiles: @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile]
+    private let injectionStore: PreStartInjectionStore
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -202,23 +203,24 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     this service share it; the server creates one service for its lifetime
     ///     (`configure.swift`), and each new service (each test) starts with an empty
     ///     breaker.
-    ///   - stagedFiles: files copied into a container before its first start, by container id.
+    ///   - injectionStore: files copied into a container before its first start.
+    ///   - stagedFiles: reads those of a container id; from `injectionStore` by default.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
         flushDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         flushGuest: @escaping @Sendable (ContainerSnapshot) async throws -> Void = ClientArchiveService.syncGuest,
         flushBreaker: GuestFlushBreaker = GuestFlushBreaker(),
-        stagedFiles: @escaping @Sendable (String) async throws -> [PreStartInjectionStore.StagedFile] = {
-            try await PreStartInjectionStore.shared.pending(containerId: $0)
-        }
+        injectionStore: PreStartInjectionStore = .shared,
+        stagedFiles: (@Sendable (String) async throws -> [PreStartInjectionStore.StagedFile])? = nil
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
         self.flushDeadline = flushDeadline
         self.flushGuest = flushGuest
         self.flushBreaker = flushBreaker
-        self.stagedFiles = stagedFiles
+        self.stagedFiles = stagedFiles ?? { try await injectionStore.pending(containerId: $0) }
+        self.injectionStore = injectionStore
     }
 
     /// Get the path to a container's rootfs.ext4 file
@@ -673,6 +675,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         defer { try? FileManager.default.removeItem(at: stagingDir) }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         try ArchiveUtility.extract(tarPath: tarPath, to: stagingDir)
+        try ArchiveUtility.makeFilesReadable(in: stagingDir)
 
         for entry in plan {
             guard case .file = entry.kind else { continue }
@@ -681,7 +684,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 throw ClientArchiveError.operationFailed(
                     message: "archive entry missing after extraction: \(entry.relativePath)")
             }
-            try await PreStartInjectionStore.shared.stage(
+            try await injectionStore.stage(
                 containerId: container.id, hexId: DockerContainerID.hexId(for: container), guestPath: entry.guestPath,
                 source: extracted, mode: entry.mode)
         }
@@ -742,6 +745,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("put-archive-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stagingDir) }
         try ArchiveUtility.extract(tarPath: tarPath, to: stagingDir)
+        try ArchiveUtility.makeFilesReadable(in: stagingDir)
 
         // Write file contents through an exec in the container instead of the
         // daemon's copyIn API. copyIn runs in the VM's init mount namespace,

@@ -43,6 +43,18 @@ struct ArchiveUtility {
         }
     }
 
+    /// Lets this process read the files extracted to `directory`, whatever modes the archive gave
+    /// them. Leaves symlinks, and what they lead to, alone.
+    static func makeFilesReadable(in directory: URL) throws {
+        let fileManager = FileManager.default
+        guard let files = fileManager.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            throw ArchiveUtilityError.invalidPath
+        }
+        for case let file as URL in files where try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+    }
+
     /// The compression wrapped around an uploaded archive, read from its magic
     /// bytes.
     ///

@@ -4,6 +4,7 @@ import ContainerizationArchive
 import ContainerizationEXT4
 import ContainerizationOCI
 import Foundation
+import Logging
 import SystemPackage
 import Testing
 
@@ -497,6 +498,44 @@ struct ClientArchiveServicePreStartPutTests {
         try await fixture.service.putArchive(
             container: container, path: "/etc", tarPath: tarPath, noOverwriteDirNonDir: true)
     }
+
+    @Test("a file its mode lets nobody read is staged with that mode", arguments: [0, 0o200])
+    func stagesUnreadableFile(mode: mode_t) async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let store = try await fixture.makeStore()
+        let container = try fixture.makeContainer(id: "web")
+
+        try await fixture.putFile(named: "k", contents: "key", mode: mode, into: container)
+
+        let file = try #require(try await store.pending(containerId: "web").first).hostPath
+        let staged = try FileManager.default.attributesOfItem(atPath: file)[.posixPermissions] as? NSNumber
+        #expect(staged?.uint16Value == mode)
+        try #require(chmod(file, 0o600) == 0)
+        #expect(try String(contentsOfFile: file, encoding: .utf8) == "key")
+    }
+
+    @Test("extracted files are made readable, but not what symlinks among them lead to")
+    func makesOnlyExtractedFilesReadable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("extracted-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let extracted = root.appendingPathComponent("extracted")
+        let outside = root.appendingPathComponent("outside/f")
+        for file in [extracted.appendingPathComponent("d/f"), outside] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: file)
+            try #require(chmod(file.path, 0) == 0)
+        }
+        for (link, target) in [("file", "../outside/f"), ("folder", "../outside")] {
+            try FileManager.default.createSymbolicLink(
+                atPath: extracted.appendingPathComponent(link).path, withDestinationPath: target)
+        }
+
+        try ArchiveUtility.makeFilesReadable(in: extracted)
+
+        #expect(access(extracted.appendingPathComponent("d/f").path, R_OK) == 0)
+        #expect(access(outside.path, R_OK) != 0)
+    }
 }
 
 // MARK: - Fixture
@@ -504,16 +543,24 @@ struct ClientArchiveServicePreStartPutTests {
 private struct PreStartFixture {
     let appSupport: URL
     let service: ClientArchiveService
+    let store = PreStartInjectionStore()
 
     init() {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("prestart-\(UUID().uuidString)")
         // No real guest sync: a unit test must not reach XPC (the running-container
         // test would otherwise exec /bin/sync through ContainerClient).
-        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in }, stagedFiles: { _ in [] })
+        service = ClientArchiveService(appSupportPath: appSupport, flushGuest: { _ in }, injectionStore: store)
     }
 
     func cleanUp() {
         try? FileManager.default.removeItem(at: appSupport)
+    }
+
+    /// The service's store of staged files, ready for use.
+    func makeStore() async throws -> PreStartInjectionStore {
+        try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        await store.configure(storageDirectory: appSupport, logger: Logger(label: "test"))
+        return store
     }
 
     func makeContainer(id: String, status: RuntimeStatus = .stopped, startedDate: Date? = nil) throws -> ContainerSnapshot {
@@ -581,6 +628,23 @@ private struct PreStartFixture {
             stream.close()
         }
         try formatter.close()
+    }
+
+    /// Upload one file, as `docker cp` does.
+    func putFile(
+        named name: String, contents: String, mode: mode_t = 0o644, into container: ContainerSnapshot, at path: String = "/etc"
+    ) async throws {
+        let tarPath = appSupport.appendingPathComponent("upload.tar")
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+        let entry = WriteEntry()
+        entry.path = name
+        entry.fileType = .regular
+        entry.permissions = mode
+        entry.size = Int64(contents.utf8.count)
+        try writer.writeEntry(entry: entry, data: Data(contents.utf8))
+        try writer.finishEncoding()
+        try await service.putArchive(
+            container: container, path: path, tarPath: tarPath, noOverwriteDirNonDir: true)
     }
 
     /// Parse a tar's entries (path + file type) via ArchiveReader — unlike
