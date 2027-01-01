@@ -1,6 +1,12 @@
 import ContainerizationEXT4
 
 extension EXT4.EXT4Reader {
+    /// True from a journaled mount until its clean unmount: after a crash, the newest changes
+    /// may exist only in the journal, which this reader doesn't replay.
+    var needsJournalRecovery: Bool {
+        superBlock.featureIncompat & 0x4 != 0  // needs_recovery
+    }
+
     /// The journal this image was formatted with, or nil when it has none. Rebuilding an
     /// image without passing this on would leave the volume unjournaled.
     ///
