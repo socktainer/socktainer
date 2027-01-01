@@ -1,4 +1,5 @@
 import ContainerAPIClient
+import ContainerResource
 import Foundation
 import Vapor
 
@@ -151,12 +152,14 @@ struct ContainerArchiveRoute: RouteCollection {
             }
 
             do {
-                try await archiveClient.putArchive(
-                    container: container,
-                    path: query.path,
-                    tarPath: tarPath,
-                    noOverwriteDirNonDir: query.noOverwriteDirNonDir ?? false
-                )
+                try await copyingIn(to: container, containerClient: containerClient) { container in
+                    try await archiveClient.putArchive(
+                        container: container,
+                        path: query.path,
+                        tarPath: tarPath,
+                        noOverwriteDirNonDir: query.noOverwriteDirNonDir ?? false
+                    )
+                }
 
                 // moby emits "extract-to-dir" after a successful extraction
                 // (daemon/archive_unix.go).
@@ -179,6 +182,47 @@ struct ContainerArchiveRoute: RouteCollection {
                     throw Abort(.internalServerError, reason: error.localizedDescription)
                 }
             }
+        }
+    }
+
+    /// Runs `copy` with the container as it is now. A copy into a stopped one changes its files on
+    /// the host: a start under way would miss them, and another copy meanwhile would be lost.
+    private static func copyingIn(
+        to container: ContainerSnapshot, containerClient: ClientContainerProtocol,
+        _ copy: @Sendable (ContainerSnapshot) async throws -> Void
+    ) async throws {
+        let id = container.id
+        let hexId = DockerContainerID.hexId(for: container)
+        @Sendable func lookup() async throws -> ContainerSnapshot {
+            guard let now = try await containerClient.getContainer(hexId: hexId, nativeId: id) else {
+                throw Abort(.notFound, reason: "No such container: \(id)")
+            }
+            return now
+        }
+        var stopLimit: ContinuousClock.Instant?
+        while true {
+            let now = try await lookup()
+            if now.status == .running { return try await copy(now) }
+            if now.status == .stopping {
+                // Longer than a stop takes by default.
+                let limit = stopLimit ?? .now + .seconds(30)
+                stopLimit = limit
+                guard .now < limit else {
+                    throw Abort(.conflict, reason: "container \(id) is stopping, try again once it has stopped")
+                }
+                try await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+            let copied = try await ContainerLifecycleGate.shared.serialized(id: id) {
+                try await ContainerLifecycleGate.files.serialized(id: id) {
+                    let now = try await lookup()
+                    guard !now.status.isActive else { return false }
+                    try await copy(now)
+                    return true
+                }
+            }
+            if copied { return }
+            stopLimit = nil
         }
     }
 

@@ -3,8 +3,8 @@ import ContainerResource
 
 @testable import socktainer
 
-/// A `ClientContainerProtocol` mock that always returns the same fixed snapshot (nil: no such
-/// container) for `list`/`getContainer` and no-ops every mutating call except:
+/// A `ClientContainerProtocol` mock that returns the same snapshot (nil: no such container), until
+/// a test `set`s another, for `list`/`getContainer` and no-ops every mutating call except:
 /// - `getContainer`, which runs `onGet` first, which may throw, and reports `.stopping` for
 ///   the first `stoppingGets` calls;
 /// - `start`, which runs `onStart`, throws `startError` (dropping the snapshot first if
@@ -45,6 +45,8 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         self.startOutcome = startOutcome
         self.onStart = onStart
     }
+
+    func set(_ snapshot: ContainerSnapshot?) { self.snapshot = snapshot }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { snapshot.map { [$0] } ?? [] }
     func getContainer(id: String) async throws -> ContainerSnapshot? {

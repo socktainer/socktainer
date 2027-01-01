@@ -240,6 +240,8 @@ enum ClientContainerError: Error {
     case invalidName(String)
     case nameConflict(String)
     case renameRequiresUnstarted(id: String)
+    /// Removed or renamed while its delete waited for a copy; another container may have the name.
+    case removedMeanwhile(id: String)
 
     /// The error a failed launch wraps, or `error` itself, and its exit-code generation.
     static func unwrappingFailedStart(_ error: any Error) -> (error: any Error, codeGeneration: Int?) {
@@ -991,14 +993,33 @@ struct ClientContainerService: ClientContainerProtocol {
             throw ClientContainerError.notFound(id: id)
         }
         let hexId = DockerContainerID.hexId(for: container)
-        try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
-            try await containerClient.withClient { try await $0.delete(id: container.id) }
-        }
+        try await deleteInstance(container, hexId: hexId)
         // After the delete, and by the native id: the reference a client holds may
         // be a derived Docker id, and a delete that failed leaves a container that
         // still needs its uploads.
         try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
         ExtraHostsFile.remove(labels: container.configuration.labels)
+    }
+
+    private func deleteInstance(_ container: ContainerSnapshot, hexId: String) async throws {
+        try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
+            // Again: the delete may have waited for a copy.
+            try await Self.requireStillThere(nativeId: container.id, hexId: hexId) { try await getContainer(id: container.id) }
+            try await containerClient.withClient { try await $0.delete(id: container.id) }
+        }
+    }
+
+    /// Throws `removedMeanwhile` unless `lookup` still finds container `hexId` under the name `nativeId`.
+    static func requireStillThere(nativeId: String, hexId: String, lookup: () async throws -> ContainerSnapshot?) async throws {
+        let found: ContainerSnapshot?
+        do {
+            found = try await lookup()
+        } catch ClientContainerError.ambiguousId {
+            found = nil  // the name is gone, and reads as a Docker id prefix
+        }
+        guard let found, found.id == nativeId, DockerContainerID.hexId(for: found) == hexId else {
+            throw ClientContainerError.removedMeanwhile(id: nativeId)
+        }
     }
 
     /// Removes a container the way `delete(id:)` and `prune(filters:)` both must: the
@@ -1011,7 +1032,7 @@ struct ClientContainerService: ClientContainerProtocol {
         hexId: String,
         nativeId: String,
         store: RestartPolicyOverrideStore = .shared,
-        _ nativeDelete: () async throws -> Void
+        _ nativeDelete: @Sendable () async throws -> Void
     ) async throws {
         try await LifecycleIntent.run(
             hexId: hexId,
@@ -1029,10 +1050,11 @@ struct ClientContainerService: ClientContainerProtocol {
         )
     }
 
-    /// Runs the native delete, then forgets the container's network-connect aliases,
-    /// before any later cleanup that can throw. A failed delete keeps them for the next start.
-    static func deleteNative(nativeId: String, _ nativeDelete: () async throws -> Void) async throws {
-        try await nativeDelete()
+    /// Runs the native delete once no copy into the container is under way, then forgets its
+    /// network-connect aliases, before any later cleanup that can throw. A failed delete keeps them
+    /// for the next start.
+    static func deleteNative(nativeId: String, _ nativeDelete: @Sendable () async throws -> Void) async throws {
+        try await ContainerLifecycleGate.files.serialized(id: nativeId, nativeDelete)
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
     }
 
@@ -1244,9 +1266,7 @@ struct ClientContainerService: ClientContainerProtocol {
         for container in containersToDelete {
             do {
                 let hexId = DockerContainerID.hexId(for: container)
-                try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
-                    try await containerClient.withClient { try await $0.delete(id: container.id) }
-                }
+                try await deleteInstance(container, hexId: hexId)
                 // Pruning reclaims a container, so it reclaims what was staged for
                 // it too: those files are whatever a client uploaded, secrets
                 // included.
