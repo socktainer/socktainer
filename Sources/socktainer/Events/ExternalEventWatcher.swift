@@ -80,7 +80,7 @@ actor ExternalEventWatcher {
             }
         }
         for (id, container) in previous where current[id] == nil {
-            result.append(.containerEvent("destroy", container: container))
+            result.append(.containerEvent("destroy", container: container, id: id))
         }
         return result
     }

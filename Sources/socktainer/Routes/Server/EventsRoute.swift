@@ -17,6 +17,7 @@ extension EventsRoute {
             guard let broadcaster = req.application.storage[EventBroadcasterKey.self] else {
                 throw Abort(.internalServerError, reason: "EventBroadcaster not configured")
             }
+            let filter = try DockerEventFilter(req.query[String.self, at: "filters"])
             let stream = await broadcaster.stream()
 
             let response = Response(status: .ok)
@@ -39,7 +40,8 @@ extension EventsRoute {
                     _ = try? await writer.write(.end)
                     return
                 }
-                for await event in stream {
+                // A client that left is noticed when writing the next event it asked for.
+                for await event in stream where filter.includes(event) {
                     if let json = try? JSONEncoder().encode(event) {
                         var buffer = req.application.allocator.buffer(capacity: json.count + 1)
                         buffer.writeBytes(json)

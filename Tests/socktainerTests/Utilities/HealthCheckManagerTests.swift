@@ -499,6 +499,45 @@ struct HealthCheckManagerTests {
         #expect(received.contains("health_status: healthy"))
     }
 
+    @Test("health_status events carry the container's Docker id, name and labels")
+    func healthEventIdentity() async throws {
+        var snapshot = makeProcessSnapshot(nativeId: "c1", executable: "/bin/sh", arguments: [], status: .running)
+        snapshot.configuration.labels["app"] = "web"
+        let container = snapshot
+        let broadcaster = EventBroadcaster()
+        let stream = await broadcaster.stream()
+        let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000, broadcaster: broadcaster)
+        await mgr.start(
+            containerId: "c1", config: HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 3, StartPeriod: nil), container: container)
+        let event = try #require(await stream.first { _ in true })
+        await mgr.stop(containerId: "c1")
+        #expect(event.Action == "health_status: healthy")
+        #expect(event.Actor.ID == DockerContainerID.hexId(for: container))
+        #expect(event.Actor.Attributes["name"] == "c1")
+        #expect(event.Actor.Attributes["app"] == "web")
+    }
+
+    @Test("A container recreated under the name of one that is gone gets its own healthcheck")
+    func recreatedContainer() async throws {
+        func container(_ seed: String) -> ContainerSnapshot {
+            var snapshot = makeProcessSnapshot(nativeId: "c1", executable: "/bin/sh", arguments: [], status: .running)
+            snapshot.configuration.labels[DockerContainerID.idSeedLabel] = seed
+            return snapshot
+        }
+        let (old, new) = (container("old"), container("new"))
+        let broadcaster = EventBroadcaster()
+        let stream = await broadcaster.stream()
+        let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000, broadcaster: broadcaster)
+        let config = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 3, StartPeriod: nil)
+        await mgr.start(containerId: "c1", config: config, container: old)
+        try await Self.waitForStatus("healthy", on: mgr, id: "c1")
+        await mgr.start(containerId: "c1", config: config, container: new)
+        var ids: [String] = []
+        for await event in stream.prefix(2) { ids.append(event.Actor.ID) }
+        await mgr.stop(containerId: "c1")
+        #expect(ids == [old, new].map { DockerContainerID.hexId(for: $0) })
+    }
+
     // MARK: - Log entry detail for failing probe
 
     @Test("Log entry records non-zero exit code on failure")

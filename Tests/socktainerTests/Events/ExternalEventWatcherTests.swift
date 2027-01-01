@@ -38,6 +38,8 @@ struct ExternalEventWatcherTests {
     @Test("removed container emits destroy")
     func removedContainer() throws {
         #expect(actions(["a": try snapshot("web", .stopped)], [:]) == ["web:destroy"])
+        // By the id it had: it can't be derived from a container that is gone.
+        #expect(ExternalEventWatcher.containerTransitions(previous: ["a": try snapshot("web", .stopped)], current: [:]).map(\.Actor.ID) == ["a"])
     }
 
     @Test("unchanged containers emit nothing")

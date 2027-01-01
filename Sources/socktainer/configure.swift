@@ -374,7 +374,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
                 let config = try? JSONDecoder().decode(HealthcheckConfig.self, from: Data(json.utf8)),
                 HealthCheckManager.parseTest(config.Test) != nil  // skip NONE / disabled checks
             else { continue }
-            await healthCheckManager.start(containerId: container.id, config: config)
+            await healthCheckManager.start(containerId: container.id, config: config, container: container)
             app.logger.info("Resumed healthcheck for \(container.id)")
         }
     }

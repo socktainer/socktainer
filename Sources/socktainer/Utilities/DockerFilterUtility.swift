@@ -15,6 +15,7 @@ enum DockerFilterParser {
         _ param: String?,
         allowedKeys: Set<String>,
         keepEmptyMaps: Bool = false,
+        includeFalse: Bool = false,
         unknownKeyReason: (Set<String>) -> String = { "Invalid filter key(s) found: \($0.sorted())" }
     ) throws -> [String: [String]] {
         guard let param, !param.isEmpty else { return [:] }
@@ -36,7 +37,7 @@ enum DockerFilterParser {
                 guard dict.values.allSatisfy({ isJSONBool($0) }) else {
                     throw Abort(.badRequest, reason: "invalid filter")
                 }
-                let keys = dict.compactMap { (k, v) in (v as? Bool == true) ? k : nil }
+                let keys = dict.compactMap { (k, v) in (includeFalse || v as? Bool == true) ? k : nil }
                 if !keys.isEmpty || keepEmptyMaps {
                     parsed[key] = keys
                 }

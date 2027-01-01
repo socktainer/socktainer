@@ -40,17 +40,19 @@ struct EventsRouteTests {
                 let port = try #require(app.http.server.shared.localAddress?.port)
                 let conn = try RawHTTPConnection(port: port)
                 connection = conn
-                try conn.send("GET /v1.51/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                try conn.send("GET /v1.51/events?filters=%7B%22event%22%3A%5B%22start%22%5D%7D HTTP/1.1\r\nHost: localhost\r\n\r\n")
 
                 // No event has been broadcast yet.
                 let head = try await blockingTask { try conn.read(until: "\r\n\r\n", timeout: 3) }.value
                 #expect(head.hasPrefix("HTTP/1.1 200"))
                 #expect(head.lowercased().contains("content-type: application/json"))
 
-                // The early flush must not have ended the stream.
+                // Neither the early flush nor a filtered-out event must have ended the stream.
+                await broadcaster.broadcast(Self.event("create"))
                 await broadcaster.broadcast(Self.event("start"))
                 let body = try await blockingTask { try conn.read(until: "}\n", timeout: 3) }.value
                 #expect(body.contains(#""Action":"start""#))
+                #expect(!body.contains(#""Action":"create""#))
                 outcome = .success(())
             } catch {
                 outcome = .failure(error)
@@ -63,7 +65,7 @@ struct EventsRouteTests {
             // subscription, while the server is still up to fail those writes.
             connection?.close()
             let handlerEnded = await Self.eventually {
-                await broadcaster.broadcast(Self.event("stop"))
+                await broadcaster.broadcast(Self.event("start"))
                 return await broadcaster.subscriberCount == 0
             }
             await app.server.shutdown()
