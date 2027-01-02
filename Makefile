@@ -65,6 +65,9 @@ help:
 	@echo "  release          - Build in release mode"
 	@echo "  test             - Run tests"
 	@echo "  fmt              - Format source code"
+	@echo "  tck              - Check the Docker API of a running socktainer, endpoint by endpoint"
+	@echo "  tck-reference    - Run the same checks against a real dockerd (REFERENCE=unix://...)"
+	@echo "  tck-report       - Build and open the TCK report page"
 	@echo "  clean            - Clean build artifacts"
 	@echo "  version          - Show version information"
 	@echo "  installer        - Build unsigned macOS .pkg installer"
@@ -76,6 +79,39 @@ help:
 .PHONY: test
 test: lint-pipes
 	@$(if $(TEST_TIME_LIMIT),bash scripts/test-with-time-limit.sh) $(SWIFT) test -c $(BUILD_CONFIGURATION)
+
+# TCK: black-box checks of every Docker API endpoint against a running daemon.
+#   make tck                                   checks socktainer ($$DOCKER_HOST or ~/.socktainer/container.sock)
+#   make tck TCK_FILTER=ContainersTCK          runs a subset (not added to the history)
+#   make tck-reference REFERENCE=unix://$$HOME/.colima/default/docker.sock
+#                                              same checks against a real dockerd, for comparison
+#   make tck-report                            builds and opens the report page
+TCK_OUT ?= $(ROOT_DIR)/.build/tck
+TCK_TARGET ?= socktainer
+TCK_FILTER ?= socktainerTCK
+
+.PHONY: tck
+tck:
+	@SOCKTAINER_TCK=1 TCK_OUT="$(TCK_OUT)" TCK_TARGET=$(TCK_TARGET) $(if $(filter-out socktainerTCK,$(TCK_FILTER)),TCK_PARTIAL=1) \
+		$(SWIFT) test -c $(BUILD_CONFIGURATION) --filter "$(TCK_FILTER)" $(TCK_ARGS)
+
+.PHONY: tck-reference
+tck-reference:
+	@test -n "$(REFERENCE)" || { echo "usage: make tck-reference REFERENCE=unix:///path/to/docker.sock"; exit 1; }
+	@DOCKER_HOST="$(REFERENCE)" $(MAKE) tck TCK_TARGET=reference
+
+.PHONY: tck-report
+tck-report:
+	@test -f "$(TCK_OUT)/socktainer.jsonl" || { echo "no results yet: run 'make tck' first"; exit 1; }
+	@cp tck/report.html "$(TCK_OUT)/report.html"
+	@{ printf 'window.TCK = {catalog: '; cat tck/docker-api.json; printf ', runs: {'; \
+		for f in socktainer reference; do \
+			[ -f "$(TCK_OUT)/$$f.jsonl" ] && { printf '"%s": [' $$f; sed 's/$$/,/' "$(TCK_OUT)/$$f.jsonl"; printf '],'; }; \
+		done; \
+		printf '}, history: ['; [ -f "$(TCK_OUT)/history.jsonl" ] && sed 's/$$/,/' "$(TCK_OUT)/history.jsonl"; printf ']};\n'; \
+	} > "$(TCK_OUT)/data.js"
+	@echo "Report: $(TCK_OUT)/report.html"
+	@$(if $(NO_OPEN),true,open "$(TCK_OUT)/report.html")
 
 # Prevent Foundation's Pipe() from being used when passing fds to Apple Container
 # APIs (createProcess/bootstrap). Apple closes those fds immediately after duping

@@ -1,0 +1,2309 @@
+{
+  "apiVersion": "1.51",
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/containers/json",
+      "tag": "Container",
+      "summary": "List containers",
+      "query": [
+        "all",
+        "limit",
+        "size",
+        "filters"
+      ],
+      "filters": [
+        "ancestor",
+        "before",
+        "expose",
+        "exited",
+        "health",
+        "id",
+        "label",
+        "name",
+        "network",
+        "publish",
+        "since",
+        "status",
+        "volume"
+      ],
+      "naParams": [
+        "isolation",
+        "is-task"
+      ],
+      "statuses": [
+        "200",
+        "400"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/create",
+      "tag": "Container",
+      "summary": "Create a container",
+      "query": [
+        "name",
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "400",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/json",
+      "tag": "Container",
+      "summary": "Inspect a container",
+      "query": [
+        "size"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/top",
+      "tag": "Container",
+      "summary": "List processes running inside a container",
+      "query": [
+        "ps_args"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/logs",
+      "tag": "Container",
+      "summary": "Get container logs",
+      "query": [
+        "follow",
+        "stdout",
+        "stderr",
+        "since",
+        "until",
+        "timestamps",
+        "tail"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/changes",
+      "tag": "Container",
+      "summary": "Get changes on a container’s filesystem",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/export",
+      "tag": "Container",
+      "summary": "Export a container",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/stats",
+      "tag": "Container",
+      "summary": "Get container stats based on resource usage",
+      "query": [
+        "stream",
+        "one-shot"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/resize",
+      "tag": "Container",
+      "summary": "Resize a container TTY",
+      "query": [
+        "h",
+        "w"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/start",
+      "tag": "Container",
+      "summary": "Start a container",
+      "query": [
+        "detachKeys"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "304",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/stop",
+      "tag": "Container",
+      "summary": "Stop a container",
+      "query": [
+        "signal",
+        "t"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "304",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/restart",
+      "tag": "Container",
+      "summary": "Restart a container",
+      "query": [
+        "signal",
+        "t"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/kill",
+      "tag": "Container",
+      "summary": "Kill a container",
+      "query": [
+        "signal"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/update",
+      "tag": "Container",
+      "summary": "Update a container",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/rename",
+      "tag": "Container",
+      "summary": "Rename a container",
+      "query": [
+        "name"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/pause",
+      "tag": "Container",
+      "summary": "Pause a container",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/unpause",
+      "tag": "Container",
+      "summary": "Unpause a container",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/attach",
+      "tag": "Container",
+      "summary": "Attach to a container",
+      "query": [
+        "detachKeys",
+        "logs",
+        "stream",
+        "stdin",
+        "stdout",
+        "stderr"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "101",
+        "200",
+        "400",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/attach/ws",
+      "tag": "Container",
+      "summary": "Attach to a container via a websocket",
+      "query": [
+        "detachKeys",
+        "logs",
+        "stream",
+        "stdin",
+        "stdout",
+        "stderr"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "101",
+        "400",
+        "404"
+      ],
+      "naStatuses": {
+        "200": "a WebSocket attach upgrades (101) or fails"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/wait",
+      "tag": "Container",
+      "summary": "Wait for a container",
+      "query": [
+        "condition"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/containers/{id}",
+      "tag": "Container",
+      "summary": "Remove a container",
+      "query": [
+        "v",
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+        "link"
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "409"
+      ],
+      "naStatuses": {
+        "400": "dockerd: accepts any parameter value"
+      }
+    },
+    {
+      "method": "HEAD",
+      "path": "/containers/{id}/archive",
+      "tag": "Container",
+      "summary": "Get information about files in a container",
+      "query": [
+        "path"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/containers/{id}/archive",
+      "tag": "Container",
+      "summary": "Get an archive of a filesystem resource in a container",
+      "query": [
+        "path"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/containers/{id}/archive",
+      "tag": "Container",
+      "summary": "Extract an archive of files or folders to a directory in a container",
+      "query": [
+        "path",
+        "noOverwriteDirNonDir",
+        "copyUIDGID"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ],
+      "naStatuses": {
+        "403": "dockerd: 400 for a read-only root filesystem"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/containers/prune",
+      "tag": "Container",
+      "summary": "Delete stopped containers",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "until",
+        "label"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/images/json",
+      "tag": "Image",
+      "summary": "List Images",
+      "query": [
+        "all",
+        "filters",
+        "shared-size",
+        "digests",
+        "manifests"
+      ],
+      "filters": [
+        "before",
+        "dangling",
+        "label",
+        "reference",
+        "since",
+        "until"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/build",
+      "tag": "Image",
+      "summary": "Build an image",
+      "query": [
+        "dockerfile",
+        "t",
+        "extrahosts",
+        "remote",
+        "q",
+        "nocache",
+        "cachefrom",
+        "pull",
+        "buildargs",
+        "labels",
+        "networkmode",
+        "platform",
+        "target",
+        "version"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+        "rm",
+        "forcerm",
+        "memory",
+        "memswap",
+        "cpushares",
+        "cpusetcpus",
+        "cpuperiod",
+        "cpuquota",
+        "shmsize",
+        "squash",
+        "outputs"
+      ],
+      "statuses": [
+        "200",
+        "400"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/build/prune",
+      "tag": "Image",
+      "summary": "Delete builder cache",
+      "query": [
+        "keep-storage",
+        "reserved-space",
+        "max-used-space",
+        "min-free-space",
+        "all",
+        "filters"
+      ],
+      "filters": [
+        "until",
+        "id",
+        "parent",
+        "description"
+      ],
+      "naParams": [
+        "type",
+        "inuse",
+        "shared",
+        "private"
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/images/create",
+      "tag": "Image",
+      "summary": "Create an image",
+      "query": [
+        "fromImage",
+        "fromSrc",
+        "repo",
+        "tag",
+        "message",
+        "changes",
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ],
+      "naStatuses": {
+        "404": "depends on what the registry answers"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/images/{name}/json",
+      "tag": "Image",
+      "summary": "Inspect an image",
+      "query": [
+        "manifests"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/images/{name}/history",
+      "tag": "Image",
+      "summary": "Get the history of an image",
+      "query": [
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/images/{name}/push",
+      "tag": "Image",
+      "summary": "Push an image",
+      "query": [
+        "tag",
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ],
+      "naStatuses": {
+        "404": "dockerd: 200, the error is in the stream"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/images/{name}/tag",
+      "tag": "Image",
+      "summary": "Tag an image",
+      "query": [
+        "repo",
+        "tag"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "400",
+        "404"
+      ],
+      "naStatuses": {
+        "409": "dockerd: 201, a tag is moved"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/images/{name}",
+      "tag": "Image",
+      "summary": "Remove an image",
+      "query": [
+        "force",
+        "noprune"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+        "platforms"
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/images/search",
+      "tag": "Image",
+      "summary": "Search images",
+      "query": [
+        "term",
+        "limit",
+        "filters"
+      ],
+      "filters": [
+        "is-official",
+        "stars"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/images/prune",
+      "tag": "Image",
+      "summary": "Delete unused images",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "dangling",
+        "until",
+        "label"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/auth",
+      "tag": "System",
+      "summary": "Check auth configuration",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "401"
+      ],
+      "naStatuses": {
+        "200": "needs real credentials, which the TCK never stores",
+        "204": "needs real credentials"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/info",
+      "tag": "System",
+      "summary": "Get system information",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/version",
+      "tag": "System",
+      "summary": "Get version",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_ping",
+      "tag": "System",
+      "summary": "Ping",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_ping",
+      "tag": "System",
+      "summary": "Ping",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/commit",
+      "tag": "Image",
+      "summary": "Create a new image from a container",
+      "query": [
+        "container",
+        "repo",
+        "tag",
+        "comment",
+        "author",
+        "pause",
+        "changes"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/events",
+      "tag": "System",
+      "summary": "Monitor events",
+      "query": [
+        "since",
+        "until",
+        "filters"
+      ],
+      "filters": [
+        "container",
+        "event",
+        "image",
+        "label",
+        "network",
+        "type",
+        "volume"
+      ],
+      "naParams": [
+        "config",
+        "daemon",
+        "node",
+        "plugin",
+        "scope",
+        "secret",
+        "service"
+      ],
+      "statuses": [
+        "200",
+        "400"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/system/df",
+      "tag": "System",
+      "summary": "Get data usage information",
+      "query": [
+        "type"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/images/{name}/get",
+      "tag": "Image",
+      "summary": "Export an image",
+      "query": [
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/images/get",
+      "tag": "Image",
+      "summary": "Export several images",
+      "query": [
+        "names",
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/images/load",
+      "tag": "Image",
+      "summary": "Import images",
+      "query": [
+        "quiet",
+        "platform"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/containers/{id}/exec",
+      "tag": "Exec",
+      "summary": "Create an exec instance",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/exec/{id}/start",
+      "tag": "Exec",
+      "summary": "Start an exec instance",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/exec/{id}/resize",
+      "tag": "Exec",
+      "summary": "Resize an exec instance",
+      "query": [
+        "h",
+        "w"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/exec/{id}/json",
+      "tag": "Exec",
+      "summary": "Inspect an exec instance",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/volumes",
+      "tag": "Volume",
+      "summary": "List volumes",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "dangling",
+        "driver",
+        "label",
+        "name"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/volumes/create",
+      "tag": "Volume",
+      "summary": "Create a volume",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/volumes/{name}",
+      "tag": "Volume",
+      "summary": "Inspect a volume",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/volumes/{name}",
+      "tag": "Volume",
+      "summary": "\"Update a volume. Valid only for Swarm cluster volumes\"\n",
+      "na": "swarm",
+      "query": [
+        "version"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/volumes/{name}",
+      "tag": "Volume",
+      "summary": "Remove a volume",
+      "query": [
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/volumes/prune",
+      "tag": "Volume",
+      "summary": "Delete unused volumes",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "label",
+        "all"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/networks",
+      "tag": "Network",
+      "summary": "List networks",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "dangling",
+        "driver",
+        "id",
+        "label",
+        "name",
+        "type"
+      ],
+      "naParams": [
+        "scope"
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/networks/{id}",
+      "tag": "Network",
+      "summary": "Inspect a network",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+        "verbose",
+        "scope"
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/networks/{id}",
+      "tag": "Network",
+      "summary": "Remove a network",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "403",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/networks/create",
+      "tag": "Network",
+      "summary": "Create a network",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "400"
+      ],
+      "naStatuses": {
+        "403": "predefined networks only",
+        "404": "dockerd: searches for a driver plugin at length"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/networks/{id}/connect",
+      "tag": "Network",
+      "summary": "Connect a container to a network",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404"
+      ],
+      "naStatuses": {
+        "403": "predefined and swarm networks only"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/networks/{id}/disconnect",
+      "tag": "Network",
+      "summary": "Disconnect a container from a network",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ],
+      "naStatuses": {
+        "403": "predefined and swarm networks only"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/networks/prune",
+      "tag": "Network",
+      "summary": "Delete unused networks",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "until",
+        "label"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/plugins",
+      "tag": "Plugin",
+      "summary": "List plugins",
+      "na": "plugins",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "capability",
+        "enable"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/plugins/privileges",
+      "tag": "Plugin",
+      "summary": "Get plugin privileges",
+      "na": "plugins",
+      "query": [
+        "remote"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/pull",
+      "tag": "Plugin",
+      "summary": "Install a plugin",
+      "na": "plugins",
+      "query": [
+        "remote",
+        "name"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/plugins/{name}/json",
+      "tag": "Plugin",
+      "summary": "Inspect a plugin",
+      "na": "plugins",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/plugins/{name}",
+      "tag": "Plugin",
+      "summary": "Remove a plugin",
+      "na": "plugins",
+      "query": [
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/{name}/enable",
+      "tag": "Plugin",
+      "summary": "Enable a plugin",
+      "na": "plugins",
+      "query": [
+        "timeout"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/{name}/disable",
+      "tag": "Plugin",
+      "summary": "Disable a plugin",
+      "na": "plugins",
+      "query": [
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/{name}/upgrade",
+      "tag": "Plugin",
+      "summary": "Upgrade a plugin",
+      "na": "plugins",
+      "query": [
+        "remote"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/create",
+      "tag": "Plugin",
+      "summary": "Create a plugin",
+      "na": "plugins",
+      "query": [
+        "name"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/{name}/push",
+      "tag": "Plugin",
+      "summary": "Push a plugin",
+      "na": "plugins",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/plugins/{name}/set",
+      "tag": "Plugin",
+      "summary": "Configure a plugin",
+      "na": "plugins",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/nodes",
+      "tag": "Node",
+      "summary": "List nodes",
+      "na": "swarm",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "id",
+        "label",
+        "membership",
+        "name",
+        "role"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/nodes/{id}",
+      "tag": "Node",
+      "summary": "Inspect a node",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/nodes/{id}",
+      "tag": "Node",
+      "summary": "Delete a node",
+      "na": "swarm",
+      "query": [
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/nodes/{id}/update",
+      "tag": "Node",
+      "summary": "Update a node",
+      "na": "swarm",
+      "query": [
+        "version"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/swarm",
+      "tag": "Swarm",
+      "summary": "Inspect swarm",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/swarm/init",
+      "tag": "Swarm",
+      "summary": "Initialize a new swarm",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/swarm/join",
+      "tag": "Swarm",
+      "summary": "Join an existing swarm",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/swarm/leave",
+      "tag": "Swarm",
+      "summary": "Leave a swarm",
+      "na": "swarm",
+      "query": [
+        "force"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/swarm/update",
+      "tag": "Swarm",
+      "summary": "Update a swarm",
+      "na": "swarm",
+      "query": [
+        "version",
+        "rotateWorkerToken",
+        "rotateManagerToken",
+        "rotateManagerUnlockKey"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/swarm/unlockkey",
+      "tag": "Swarm",
+      "summary": "Get the unlock key",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/swarm/unlock",
+      "tag": "Swarm",
+      "summary": "Unlock a locked manager",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/services",
+      "tag": "Service",
+      "summary": "List services",
+      "na": "swarm",
+      "query": [
+        "filters",
+        "status"
+      ],
+      "filters": [
+        "id",
+        "label",
+        "mode",
+        "name"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/services/create",
+      "tag": "Service",
+      "summary": "Create a service",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "400",
+        "403",
+        "409",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/services/{id}",
+      "tag": "Service",
+      "summary": "Inspect a service",
+      "na": "swarm",
+      "query": [
+        "insertDefaults"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/services/{id}",
+      "tag": "Service",
+      "summary": "Delete a service",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/services/{id}/update",
+      "tag": "Service",
+      "summary": "Update a service",
+      "na": "swarm",
+      "query": [
+        "version",
+        "registryAuthFrom",
+        "rollback"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/services/{id}/logs",
+      "tag": "Service",
+      "summary": "Get service logs",
+      "na": "swarm",
+      "query": [
+        "details",
+        "follow",
+        "stdout",
+        "stderr",
+        "since",
+        "timestamps",
+        "tail"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/tasks",
+      "tag": "Task",
+      "summary": "List tasks",
+      "na": "swarm",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "desired-state",
+        "id",
+        "label",
+        "name"
+      ],
+      "naParams": [
+        "node",
+        "service"
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/tasks/{id}",
+      "tag": "Task",
+      "summary": "Inspect a task",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/tasks/{id}/logs",
+      "tag": "Task",
+      "summary": "Get task logs",
+      "na": "swarm",
+      "query": [
+        "details",
+        "follow",
+        "stdout",
+        "stderr",
+        "since",
+        "timestamps",
+        "tail"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/secrets",
+      "tag": "Secret",
+      "summary": "List secrets",
+      "na": "swarm",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "id",
+        "label",
+        "name",
+        "names"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/secrets/create",
+      "tag": "Secret",
+      "summary": "Create a secret",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "409",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/secrets/{id}",
+      "tag": "Secret",
+      "summary": "Inspect a secret",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/secrets/{id}",
+      "tag": "Secret",
+      "summary": "Delete a secret",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/secrets/{id}/update",
+      "tag": "Secret",
+      "summary": "Update a Secret",
+      "na": "swarm",
+      "query": [
+        "version"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/configs",
+      "tag": "Config",
+      "summary": "List configs",
+      "na": "swarm",
+      "query": [
+        "filters"
+      ],
+      "filters": [
+        "id",
+        "label",
+        "name",
+        "names"
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/configs/create",
+      "tag": "Config",
+      "summary": "Create a config",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "201",
+        "409",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/configs/{id}",
+      "tag": "Config",
+      "summary": "Inspect a config",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/configs/{id}",
+      "tag": "Config",
+      "summary": "Delete a config",
+      "na": "swarm",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "204",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/configs/{id}/update",
+      "tag": "Config",
+      "summary": "Update a Config",
+      "na": "swarm",
+      "query": [
+        "version"
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "400",
+        "404",
+        "503"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/distribution/{name}/json",
+      "tag": "Distribution",
+      "summary": "Get image information from the registry",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "200",
+        "401"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/session",
+      "tag": "Session",
+      "summary": "Initialize interactive session",
+      "na": "buildkit session",
+      "query": [
+
+      ],
+      "filters": [
+
+      ],
+      "naParams": [
+
+      ],
+      "statuses": [
+        "101",
+        "400"
+      ]
+    }
+  ]
+}

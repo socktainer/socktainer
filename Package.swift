@@ -68,6 +68,13 @@ let package = Package(
                 .product(name: "VaporTesting", package: "vapor"),
             ],
         ),
+        // Black-box checks of a running daemon (`make tck`): talks to the socket only.
+        .testTarget(
+            name: "socktainerTCK",
+            dependencies: [
+                .product(name: "Vapor", package: "vapor")
+            ],
+        ),
         .target(
             name: "BuildInfo",
             dependencies: [],

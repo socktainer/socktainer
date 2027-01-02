@@ -38,6 +38,7 @@
     - [Prerequisites](#prerequisites)
     - [Build & Run](#build-run)
     - [Testing ✅](#testing)
+    - [API conformance (TCK)](#api-conformance-tck)
   - [Contributing 🤝](#contributing-🤝)
     - [Workflow](#workflow)
     - [Developer Notes 🧑‍💻](#developer-notes-🧑‍💻)
@@ -485,6 +486,75 @@ Run unit tests:
 ```bash
 make test
 ```
+
+### API conformance (TCK)
+
+The TCK checks a **running** socktainer endpoint by endpoint, against the
+[Docker Engine API](https://github.com/moby/moby/blob/v28.5.2/api/swagger.yaml), and says how
+much of it behaves like Docker. Unit tests need no daemon; this does.
+
+```bash
+socktainer &                 # or any instance: the TCK follows DOCKER_HOST
+make tck                     # run every check
+make tck-report              # build and open the report page
+```
+
+The same checks run unchanged against a real Docker engine, which both validates the checks
+and gives the comparison the report shows (status code and response shape of every call):
+
+```bash
+colima start
+make tck-reference REFERENCE=unix://$HOME/.colima/default/docker.sock
+make tck-report
+```
+
+The report (`.build/tck/report.html`) gives, over the endpoints that apply to socktainer (Swarm
+and plugin endpoints are left out):
+
+| Figure | Meaning |
+|---|---|
+| **Conformance** | endpoints whose checks all pass |
+| **Implemented** | endpoints socktainer registers a route for |
+| **Covered** | endpoints with at least one check |
+| **Parity** | checks answered like the reference engine: same verdict, status code and JSON shape |
+| **Filters**, **Parameters**, **Status codes** | of the filter keys, query parameters and status codes the API documents for these endpoints: how many *work* (a passing check exercises them), how many are *known gaps* (tested, the engine answers something else) and how many are *untested* |
+
+plus the state of each endpoint on both engines, the fields missing or extra compared with the
+reference, the known issues, and the progress of these figures over the runs.
+
+| Variable | Use |
+|---|---|
+| `DOCKER_HOST` | `unix://` socket to check (default `$HOME/.socktainer/container.sock`) |
+| `TCK_IMAGE` | image with a shell used by the checks (default `alpine:latest`) |
+| `TCK_FILTER` | run a subset, e.g. `make tck TCK_FILTER=ContainersTCK` (left out of the progress history) |
+| `TCK_ARGS` | passed to `swift test`, e.g. `--xunit-output tck.xml` |
+| `TCK_OUT` | result directory (default `.build/tck`) |
+
+Everything the TCK creates is named `tck-…` and labelled `tck=1`; it removes it, and prunes
+only by that label, so your own containers, images, volumes and build cache are left alone.
+
+**Adding a check** is one line in the matching `Tests/socktainerTCK/*TCK.swift`: a unique id,
+the endpoint as the API spells it, the expected status and, optionally, what the reply must hold.
+
+```swift
+try await TCK.check("CTR-002", .GET, "/containers/{id}/json", id) { $0["State"]["Status"].string == "created" }
+```
+
+- The suites go by concern: one per area for the life cycle, then `FiltersTCK` (every filter key
+  against resources made for it), `ParametersTCK`, `ErrorsTCK` (404, 400, 409), `RunOptionsTCK`
+  (`docker run` options seen from inside the container) and `ScenariosTCK` (containers finding
+  each other by name, and a Compose project when `docker compose` is installed).
+- A route registered without a check fails `make test` (`CatalogTCK`), so coverage cannot drift.
+- A check that sends a query parameter or filter key the API does not document for its endpoint
+  fails: a misspelt one would be ignored by the engine and prove nothing.
+- A check for behaviour socktainer does not have yet takes `knownIssue: "#123"`: it is reported
+  as a known issue without failing the run, and flagged the day it passes.
+- `TCK.cli(…)` does the same through the `docker` CLI, for what a plain request cannot show
+  (attach and exec streams, exit codes, stdin).
+- `scripts/tck-catalog.sh` regenerates the endpoint catalog (`tck/docker-api.json`, with each
+  endpoint's parameters, filter keys and status codes) when the targeted API version changes.
+  Its `NA_PARAMS` and `NA_STATUSES` tables list, with the reason, what no check can exercise
+  (Swarm-only parameters, a status code a real Docker engine does not return either).
 
 ---
 
