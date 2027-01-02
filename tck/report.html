@@ -1,0 +1,330 @@
+<!doctype html>
+<!--
+  Socktainer TCK report. Static page: `make tck-report` copies it next to a generated data.js
+  (window.TCK = {catalog, runs: {socktainer, reference?}, history}) and opens it.
+  Everything shown is computed here from those three inputs; see the README for the definitions.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Socktainer TCK</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
+    --border: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .04);
+    --pass: #0aac23; --known: #fbb315; --fail: #dc3c3d; --untested: #c2c2c2; --missing: #f18a59; --na: #e7e7e7;
+    --series-1: #257de0; --series-2: #f47230;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
+      --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
+      --untested: #474747; --na: #303030; --series-1: #338ced; --series-2: #e76624;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  .sub { color: var(--ink-2); margin: 4px 0 24px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+  .grid { display: grid; gap: 16px; grid-template-columns: 1.1fr 2fr; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .hero { font-size: 64px; font-weight: 600; line-height: 1; letter-spacing: -.02em; }
+  .label { color: var(--ink-2); }
+  .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 24px; margin-top: 20px; }
+  .tile b { display: block; font-size: 22px; font-weight: 600; }
+  .depth { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px 32px; }
+  @media (max-width: 860px) { .depth { grid-template-columns: 1fr; } }
+  .bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; background: transparent; }
+  .bar i { display: block; height: 100%; min-width: 2px; }
+  .areas { display: grid; grid-template-columns: max-content 1fr max-content; gap: 10px 14px; align-items: center; }
+  .areas .num { font-variant-numeric: tabular-nums; color: var(--ink-2); text-align: right; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 16px; color: var(--ink-2); font-size: 12px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+  .pass { background: var(--pass); } .known { background: var(--known); } .fail { background: var(--fail); }
+  .untested { background: var(--untested); } .missing { background: var(--missing); } .na { background: var(--na); }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+  input[type=search], select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+  input[type=search] { flex: 1; min-width: 180px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: var(--ink-2); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--axis); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  tr.row { cursor: pointer; } tr.row:hover { background: var(--wash); }
+  code, .mono { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .method { display: inline-block; min-width: 52px; color: var(--ink-2); }
+  .chip { white-space: nowrap; }
+  .detail td { background: var(--wash); padding: 10px 16px 14px; }
+  .detail table { font-size: 13px; } .detail td, .detail th { border: 0; padding: 3px 8px 3px 0; background: none; }
+  .msg { color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }
+  .diff { margin: 2px 0 0; padding: 0; list-style: none; }
+  .banner { border-left: 3px solid var(--fail); padding: 8px 12px; background: var(--wash); margin-bottom: 16px; border-radius: 4px; }
+  svg text { fill: var(--ink-2); font-size: 11px; }
+  #tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, .15); display: none; }
+  a { color: var(--series-1); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Socktainer TCK</h1>
+  <p class="sub" id="meta"></p>
+  <div id="banner"></div>
+
+  <div class="grid">
+    <section class="card">
+      <div class="label">Conformance</div>
+      <div class="hero" id="hero"></div>
+      <div class="label" id="heroNote"></div>
+      <div class="tiles" id="tiles"></div>
+    </section>
+    <section class="card">
+      <h2>By area</h2>
+      <div class="areas" id="areas"></div>
+      <div class="legend" id="legend"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Depth of the checks</h2>
+    <div class="depth" id="depth"></div>
+  </section>
+
+  <section class="card">
+    <h2>Progress</h2>
+    <div id="trend"></div>
+  </section>
+
+  <section class="card">
+    <h2>Endpoints</h2>
+    <div class="filters">
+      <input type="search" id="q" placeholder="Filter endpoints, check ids…" aria-label="Filter endpoints">
+      <select id="fArea" aria-label="Area"></select>
+      <select id="fState" aria-label="State"></select>
+      <label><input type="checkbox" id="fDiff"> differs from reference</label>
+    </div>
+    <table>
+      <thead><tr><th>Endpoint</th><th>Area</th><th>Socktainer</th><th>Reference</th><th>Parity</th><th>Checks</th><th title="Filter keys, query parameters and status codes a passing check exercises, of those the API documents">Depth</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Known issues</h2>
+    <table><thead><tr><th>Check</th><th>Endpoint</th><th>Issue</th></tr></thead><tbody id="known"></tbody></table>
+  </section>
+</main>
+<div id="tip"></div>
+
+<script src="data.js"></script>
+<script>
+const { catalog, runs, history: past } = window.TCK;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const pct = (n, d) => d ? Math.round(1000 * n / d) / 10 : 0;
+const STATES = {
+  pass: ['✓', 'Pass'], known: ['!', 'Known issue'], fail: ['✕', 'Fail'], untested: ['·', 'No check'],
+  missing: ['○', 'Not implemented'], na: ['–', 'Not applicable'], skip: ['–', 'Skipped'],
+};
+const chip = s => s ? `<span class="chip"><span class="dot ${s === 'skip' ? 'na' : s}"></span>${STATES[s][0]} ${STATES[s][1]}</span>` : '<span class="label">—</span>';
+
+const meta = run => (run || []).find(r => r.meta) || {};
+const checksOf = run => (run || []).filter(r => r.id);
+const sock = checksOf(runs.socktainer), ref = checksOf(runs.reference), refById = Object.fromEntries(ref.map(c => [c.id, c]));
+const registered = new Set(meta(runs.socktainer).registered || []);
+const endpointsOf = Object.fromEntries(sock.map(c => [c.id, c.endpoints]));
+
+// The state of an endpoint is the worst outcome among the checks that cover it.
+function stateOf(outcomes) {
+  if (outcomes.some(o => o === 'fail' || o === 'xpass')) return 'fail';
+  if (outcomes.includes('xfail')) return 'known';
+  if (outcomes.includes('pass')) return 'pass';
+  return outcomes.length ? 'skip' : null;
+}
+// Two answers are alike when status and body shape match; `sig` is a hash of both.
+// An answer is the check's verdict plus a hash (`sig`) of its status and body shape; two
+// engines agree on a check when both match.
+const answer = (outcome, sig) => (outcome === 'pass' ? 'ok:' : 'ko:') + sig;
+const alike = (a, b) => answer(a.outcome, a.sig) === answer(b.outcome, b.sig);
+
+// One summary per run: the same function draws the header (current run) and the trend (history).
+function summarise(outcomeById, registeredSet, sigById, refSigById) {
+  const byEndpoint = {};
+  for (const [id, outcome] of Object.entries(outcomeById))
+    for (const e of endpointsOf[id] || []) (byEndpoint[e] ||= []).push(outcome);
+  const applicable = catalog.endpoints.filter(e => !e.na).map(e => `${e.method} ${e.path}`);
+  const states = Object.fromEntries(applicable.map(e =>
+    [e, stateOf(byEndpoint[e] || []) || (registeredSet.has(e) ? 'untested' : 'missing')]));
+  const count = s => applicable.filter(e => states[e] === s).length;
+  const comparable = Object.keys(outcomeById).filter(id => refSigById[id] && outcomeById[id] !== 'skip');
+  return {
+    states, applicable: applicable.length,
+    implemented: applicable.filter(e => registeredSet.has(e)).length,
+    covered: applicable.filter(e => (byEndpoint[e] || []).length).length,
+    conformant: count('pass'),
+    comparable: comparable.length, same: comparable.filter(id => sigById[id] === refSigById[id]).length,
+  };
+}
+const refSigs = Object.fromEntries(ref.filter(c => c.outcome !== 'skip').map(c => [c.id, answer(c.outcome, c.sig)]));
+const now = summarise(Object.fromEntries(sock.map(c => [c.id, c.outcome])), registered, Object.fromEntries(sock.map(c => [c.id, answer(c.outcome, c.sig)])), refSigs);
+
+// ---- header
+const m = meta(runs.socktainer), rm = meta(runs.reference);
+$('meta').textContent = `socktainer ${m.version || '?'} (${m.commit || '?'}) · Docker API ${catalog.apiVersion} · ${new Date(m.date).toLocaleString()}`
+  + (rm.version ? ` · reference: Docker ${rm.version}` : ' · no reference run (make tck-reference)');
+$('hero').textContent = pct(now.conformant, now.applicable) + '%';
+$('heroNote').textContent = `${now.conformant} of ${now.applicable} applicable endpoints pass all their checks`;
+const passing = sock.filter(c => c.outcome === 'pass').length, ran = sock.filter(c => c.outcome !== 'skip').length;
+$('tiles').innerHTML = [
+  ['Implemented', pct(now.implemented, now.applicable) + '%', `${now.implemented}/${now.applicable} endpoints registered`],
+  ['Covered', pct(now.covered, now.applicable) + '%', `${now.covered}/${now.applicable} endpoints have a check`],
+  ['Parity', now.comparable ? pct(now.same, now.comparable) + '%' : '—', now.comparable ? `${now.same}/${now.comparable} checks answer like the reference` : 'needs a reference run'],
+  ['Checks', `${passing}/${ran}`, `${sock.filter(c => c.outcome === 'xfail').length} known issues, ${sock.filter(c => c.outcome === 'fail' || c.outcome === 'xpass').length} failing`],
+].map(([l, v, n]) => `<div class="tile"><span class="label">${l}</span><b>${v}</b><span class="label">${n}</span></div>`).join('');
+
+const refFailing = ref.filter(c => c.outcome === 'fail');
+if (refFailing.length) $('banner').innerHTML = `<div class="banner"><b>${refFailing.length} check(s) fail on the reference engine</b>: the check is wrong, or the engines legitimately differ — ${refFailing.map(c => esc(c.id)).join(', ')}</div>`;
+
+// ---- depth: for each filter key, query parameter and status code the API documents for an
+// endpoint, whether a passing check exercises it ('ok'), only failing or known-issue checks do
+// ('gap': tested, the engine answers something else), or no check does ('none').
+function depthOf(e) {
+  const key = `${e.method} ${e.path}`, recs = sock.filter(c => c.endpoints.includes(key) && c.outcome !== 'skip');
+  const states = (all, uses) => Object.fromEntries((all || []).map(x => {
+    const using = recs.filter(c => uses(c, x));
+    return [x, !using.length ? 'none' : using.some(c => c.outcome === 'pass') ? 'ok' : 'gap'];
+  }));
+  return {
+    filters: states(e.filters, (c, x) => (c.filters || []).includes(x)),
+    query: states(e.query, (c, x) => (c.query || []).includes(x)),
+    // A status code is exercised by a check of this very endpoint that expects it (a CLI check has an exit code instead).
+    statuses: states(e.statuses, (c, x) => !c.cli && c.endpoints[0] === key && String(c.expected) === x),
+  };
+}
+const KINDS = [['filters', 'Filters', 'filter keys'], ['query', 'Parameters', 'query parameters'], ['statuses', 'Status codes', 'status codes']];
+const depths = Object.fromEntries(catalog.endpoints.filter(e => !e.na).map(e => [`${e.method} ${e.path}`, depthOf(e)]));
+const tally = (d, kinds = KINDS.map(k => k[0])) => kinds.flatMap(k => Object.values(d[k])).reduce((n, s) => (n[s]++, n), { ok: 0, gap: 0, none: 0 });
+$('depth').innerHTML = KINDS.map(([k, label, what]) => {
+  const n = Object.values(depths).map(d => tally(d, [k])).reduce((a, b) => ({ ok: a.ok + b.ok, gap: a.gap + b.gap, none: a.none + b.none }));
+  const all = n.ok + n.gap + n.none, title = `${label}: ${n.ok} work, ${n.gap} known gaps, ${n.none} untested, of ${all} ${what}`;
+  const segs = [['pass', n.ok], ['known', n.gap], ['untested', n.none]].filter(([, v]) => v).map(([c, v]) => `<i class="${c}" style="flex:${v}"></i>`).join('');
+  return `<div class="tile"><span class="label">${label}</span><b>${pct(n.ok, all)}%</b><div class="bar" style="margin:6px 0" role="img" aria-label="${title}" title="${title}">${segs}</div>`
+    + `<span class="label">${n.ok} work · ${n.gap} known gaps · ${n.none} untested, of ${all} ${what}</span></div>`;
+}).join('') + `<div class="legend" style="grid-column:1/-1;margin-top:0"><span><span class="dot pass"></span>✓ A passing check exercises it</span><span><span class="dot known"></span>! Tested, the engine answers something else</span><span><span class="dot untested"></span>· No check</span></div>`;
+
+// ---- areas
+const order = ['pass', 'known', 'fail', 'untested', 'missing'];
+const areas = [...new Set(catalog.endpoints.filter(e => !e.na).map(e => e.tag))];
+$('areas').innerHTML = areas.map(tag => {
+  const eps = catalog.endpoints.filter(e => !e.na && e.tag === tag).map(e => now.states[`${e.method} ${e.path}`]);
+  const segs = order.map(s => [s, eps.filter(x => x === s).length]).filter(([, n]) => n);
+  const title = segs.map(([s, n]) => `${STATES[s][1]}: ${n}`).join(', ');
+  return `<div>${esc(tag)}</div><div class="bar" role="img" aria-label="${esc(tag)}: ${title}" title="${title}">${segs.map(([s, n]) => `<i class="${s}" style="flex:${n}"></i>`).join('')}</div>`
+    + `<div class="num">${eps.filter(x => x === 'pass').length}/${eps.length}</div>`;
+}).join('');
+const naCount = catalog.endpoints.filter(e => e.na).length;
+$('legend').innerHTML = order.map(s => `<span><span class="dot ${s}"></span>${STATES[s][0]} ${STATES[s][1]}</span>`).join('')
+  + `<span>${naCount} endpoints not applicable (Swarm, plugins) are left out</span>`;
+
+// ---- endpoint table
+const rows = catalog.endpoints.map(e => {
+  const key = `${e.method} ${e.path}`, checks = sock.filter(c => c.endpoints.includes(key));
+  const refChecks = checks.map(c => refById[c.id]).filter(Boolean);
+  const compared = checks.filter(c => refById[c.id] && refById[c.id].outcome !== 'skip' && c.outcome !== 'skip');
+  return {
+    e, key, checks, state: e.na ? 'na' : now.states[key], refState: stateOf(refChecks.map(c => c.outcome)),
+    parity: compared.length ? compared.every(c => alike(c, refById[c.id])) : null,
+  };
+});
+$('fArea').innerHTML = '<option value="">All areas</option>' + [...new Set(catalog.endpoints.map(e => e.tag))].map(t => `<option>${esc(t)}</option>`).join('');
+$('fState').innerHTML = '<option value="">All states</option><option value="applicable" selected>Applicable</option>' + Object.keys(STATES).filter(s => s !== 'skip').map(s => `<option value="${s}">${STATES[s][1]}</option>`).join('');
+
+function shapeDiff(a, b) {
+  const A = new Set(a.shape || []), B = new Set(b.shape || []);
+  return { missing: [...B].filter(x => !A.has(x)), extra: [...A].filter(x => !B.has(x)) };
+}
+function detail(r) {
+  if (!r.checks.length) return `<span class="label">${r.e.na ? 'Not applicable: ' + esc(r.e.na) : 'No check covers this endpoint.'} ${esc(r.e.summary)}</span>`;
+  const d = depths[r.key], list = (state, word) => !d ? '' : KINDS.map(([k, , what]) => [what, Object.keys(d[k]).filter(x => d[k][x] === state)])
+    .filter(([, names]) => names.length).map(([what, names]) => `<div><span class="label">${word} ${what}:</span> <span class="mono">${names.map(esc).join(', ')}</span></div>`).join('');
+  const untested = list('gap', 'Known gaps in') + list('none', 'Untested');
+  return `<div class="label">${esc(r.e.summary)}</div>${untested}<table>` + r.checks.map(c => {
+    const o = refById[c.id], d = o && o.outcome !== 'skip' && !alike(c, o) ? shapeDiff(c, o) : null;
+    const state = { pass: 'pass', xfail: 'known', fail: 'fail', xpass: 'fail', skip: 'skip' }[c.outcome];
+    return `<tr><td class="mono">${esc(c.id)}</td><td>${chip(state)}</td><td class="mono">${c.cli ? 'exit ' : ''}${c.status}${o && o.outcome !== 'skip' && o.status !== c.status ? ` <span class="label">(reference: ${o.status})</span>` : ''}</td><td>`
+      + (c.cli ? `<code>${esc(c.cli)}</code><br>` : '')
+      + (c.knownIssue ? `Known issue: ${issue(c.knownIssue)}<br>` : '')
+      + (c.outcome === 'xpass' ? 'Passes now: remove its knownIssue mark.<br>' : '')
+      + (c.message ? `<span class="msg">${esc(c.message)}</span><br>` : '')
+      + (d && d.missing.length ? `<span class="label">Missing vs reference:</span><ul class="diff mono">${d.missing.map(x => `<li>− ${esc(x)}</li>`).join('')}</ul>` : '')
+      + (d && d.extra.length ? `<span class="label">Not in reference:</span><ul class="diff mono">${d.extra.map(x => `<li>+ ${esc(x)}</li>`).join('')}</ul>` : '')
+      + `</td></tr>`;
+  }).join('') + '</table>';
+}
+const issue = text => esc(text).replace(/#(\d+)/g, '<a href="https://github.com/socktainer/socktainer/issues/$1">#$1</a>');
+const expanded = new Set();
+function depthCell(key) {
+  const d = depths[key]; if (!d) return '';
+  const n = tally(d), all = n.ok + n.gap + n.none;
+  return all ? `<span title="${n.ok} work, ${n.gap} known gaps, ${n.none} untested">${n.ok}/${all}</span>` : '';
+}
+function draw() {
+  const q = $('q').value.toLowerCase(), area = $('fArea').value, state = $('fState').value, diff = $('fDiff').checked;
+  const shown = rows.filter(r => (!area || r.e.tag === area) && (!state || (state === 'applicable' ? !r.e.na : r.state === state))
+    && (!diff || r.parity === false) && (!q || (r.key + ' ' + r.checks.map(c => c.id).join(' ')).toLowerCase().includes(q)));
+  $('rows').innerHTML = shown.map(r => `<tr class="row" data-key="${esc(r.key)}"><td class="mono"><span class="method">${r.e.method}</span>${esc(r.e.path)}</td><td>${esc(r.e.tag)}</td>`
+    + `<td>${chip(r.state)}</td><td>${chip(r.refState)}</td><td>${r.parity === null ? '<span class="label">—</span>' : r.parity ? '= same' : '≠ differs'}</td><td>${r.checks.length || ''}</td><td>${depthCell(r.key)}</td></tr>`
+    + (expanded.has(r.key) ? `<tr class="detail"><td colspan="7">${detail(r)}</td></tr>` : '')).join('')
+    || '<tr><td colspan="7" class="label">No endpoint matches.</td></tr>';
+}
+$('rows').addEventListener('click', ev => {
+  const tr = ev.target.closest('tr.row'); if (!tr || ev.target.closest('a')) return;
+  expanded.has(tr.dataset.key) ? expanded.delete(tr.dataset.key) : expanded.add(tr.dataset.key); draw();
+});
+for (const id of ['q', 'fArea', 'fState', 'fDiff']) $(id).addEventListener('input', draw);
+draw();
+
+$('known').innerHTML = sock.filter(c => c.knownIssue).map(c => `<tr><td class="mono">${esc(c.id)}</td><td class="mono">${esc(c.endpoints[0])}</td><td>${issue(c.knownIssue)}${c.outcome === 'xpass' ? ' <b>(passes now)</b>' : ''}</td></tr>`).join('')
+  || '<tr><td colspan="3" class="label">None.</td></tr>';
+
+// ---- trend: conformance and parity of every recorded socktainer run
+const refRuns = past.filter(h => h.target === 'reference');
+const points = past.filter(h => h.target === 'socktainer').map(h => {
+  const latestRef = refRuns.filter(r => r.date <= h.date).pop() || refRuns[0];
+  const sigs = o => Object.fromEntries(Object.entries(o?.checks || {}).filter(([, v]) => v[0] !== 'skip').map(([id, v]) => [id, answer(v[0], v[1])]));
+  const s = summarise(Object.fromEntries(Object.entries(h.checks).map(([id, v]) => [id, v[0]])), new Set(h.registered || []), sigs(h), sigs(latestRef));
+  return { h, conformance: pct(s.conformant, s.applicable), parity: s.comparable ? pct(s.same, s.comparable) : null };
+});
+(function trend() {
+  if (points.length < 2) { $('trend').innerHTML = `<span class="label">${points.length ? 'One run recorded so far' : 'No run recorded'}: every full <code>make tck</code> adds a point.</span>`; return; }
+  const W = 1100, H = 220, L = 36, R = 150, T = 12, B = 26, x = i => L + i * (W - L - R) / (points.length - 1), y = v => T + (100 - v) * (H - T - B) / 100;
+  const line = (key, color) => {
+    const pts = points.map((p, i) => [i, p[key]]).filter(([, v]) => v !== null);
+    if (!pts.length) return '';
+    const [li, lv] = pts[pts.length - 1];
+    return `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${pts.map(([i, v]) => `${x(i)},${y(v)}`).join(' ')}"/>`
+      + `<circle cx="${x(li)}" cy="${y(lv)}" r="4" fill="${color}" stroke="var(--surface)" stroke-width="2"/>`
+      + `<text x="${x(li) + 10}" y="${y(lv) + 4}">${key[0].toUpperCase() + key.slice(1)} ${lv}%</text>`;
+  };
+  $('trend').innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Conformance and parity over runs">`
+    + [0, 25, 50, 75, 100].map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v}%</text>`).join('')
+    + `<text x="${L}" y="${H - 6}">${esc(points[0].h.commit)} · ${new Date(points[0].h.date).toLocaleDateString()}</text>`
+    + `<text x="${W - R}" y="${H - 6}" text-anchor="end">${esc(points.at(-1).h.commit)} · ${new Date(points.at(-1).h.date).toLocaleDateString()}</text>`
+    + `<line id="cross" y1="${T}" y2="${H - B}" stroke="var(--axis)" visibility="hidden"/>`
+    + line('conformance', 'var(--series-1)') + line('parity', 'var(--series-2)') + '</svg>';
+  const svg = $('trend').firstChild, tip = $('tip'), cross = svg.querySelector('#cross');
+  svg.addEventListener('mousemove', ev => {
+    const box = svg.getBoundingClientRect(), px = (ev.clientX - box.left) * W / box.width;
+    const i = Math.max(0, Math.min(points.length - 1, Math.round((px - L) / ((W - L - R) / (points.length - 1))))), p = points[i];
+    cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<b>${esc(p.h.commit)}</b> · ${new Date(p.h.date).toLocaleString()}<br><span class="dot" style="background:var(--series-1)"></span>Conformance ${p.conformance}%`
+      + (p.parity !== null ? `<br><span class="dot" style="background:var(--series-2)"></span>Parity ${p.parity}%` : '');
+    tip.style.display = 'block'; tip.style.left = Math.min(ev.clientX + 14, innerWidth - 240) + 'px'; tip.style.top = ev.clientY + 14 + 'px';
+  });
+  svg.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
+})();
+</script>
+</body>
+</html>
