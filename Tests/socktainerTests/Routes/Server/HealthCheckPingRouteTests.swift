@@ -15,6 +15,8 @@ private struct MockHealthCheckClient: ClientHealthCheckProtocol {
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
+            // As in configure(_:): Api-Version, Docker-Experimental and Ostype come from this middleware.
+            app.middleware.use(DockerVersionHeadersMiddleware(), at: .beginning)
             try app.register(collection: HealthCheckPingRoute(client: MockHealthCheckClient()))
             try await test(app)
         }
@@ -34,8 +36,9 @@ private struct MockHealthCheckClient: ClientHealthCheckProtocol {
     func getPingReturnsExpectedHeaders() async throws {
         try await withRoute { app in
             try await app.testing().test(.GET, "/_ping") { res async in
-                #expect(res.headers.first(name: "Api-Version") == "1.51")
+                #expect(res.headers.first(name: "Api-Version") == getDockerEngineApiMaxVersion())
                 #expect(res.headers.first(name: "Docker-Experimental") == "false")
+                #expect(res.headers.first(name: "Ostype") == "linux")
                 #expect(res.headers.first(name: "Cache-Control") == "no-cache, no-store, must-revalidate")
                 #expect(res.headers.first(name: "Pragma") == "no-cache")
             }
@@ -56,7 +59,7 @@ private struct MockHealthCheckClient: ClientHealthCheckProtocol {
     func headPingReturnsExpectedHeaders() async throws {
         try await withRoute { app in
             try await app.testing().test(.HEAD, "/_ping") { res async in
-                #expect(res.headers.first(name: "Api-Version") == "1.51")
+                #expect(res.headers.first(name: "Api-Version") == getDockerEngineApiMaxVersion())
                 #expect(res.headers.first(name: "Cache-Control") == "no-cache, no-store, must-revalidate")
             }
         }
