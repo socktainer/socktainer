@@ -35,13 +35,27 @@ struct ClientVolumeService: ClientVolumeProtocol {
         let volumes = results.map { Self.convert($0) }
         // Shape-validated by DockerFilterParser; a bad value throws rather than listing everything.
         let parsedFilters = try DockerFilterParser.parse(filters, allowedKeys: ["name", "driver", "label", "label!", "dangling", "all"])
-        return Self.applyFilters(volumes, parsedFilters: parsedFilters)
+        // `dangling` needs to know which volumes containers mount: only looked up when asked for.
+        var volumesInUse: Set<String>?
+        if parsedFilters["dangling"]?.isEmpty == false {
+            volumesInUse = Self.volumesMounted(by: try await ContainerClient().list())
+        }
+        return Self.applyFilters(volumes, parsedFilters: parsedFilters, volumesInUse: volumesInUse)
+    }
+
+    /// The names of the volumes the given containers mount, running or not.
+    static func volumesMounted(by containers: [ContainerSnapshot]) -> Set<String> {
+        Set(containers.flatMap { $0.configuration.mounts }.compactMap { $0.isVolume ? $0.volumeName : nil })
     }
 
     /// Applies parsed volume filters to a list of volumes.
+    ///
+    /// `dangling=true` keeps the volumes no container mounts and `dangling=false` those one
+    /// does; it is applied when `volumesInUse` is given.
     static func applyFilters(
         _ volumes: [Volume],
-        parsedFilters: [String: [String]]
+        parsedFilters: [String: [String]],
+        volumesInUse: Set<String>? = nil
     ) -> [Volume] {
         if parsedFilters.isEmpty {
             return volumes
@@ -84,9 +98,9 @@ struct ClientVolumeService: ClientVolumeProtocol {
                 }
                 matches = matches && negMatches
             }
-            // NOTE: we currently have no mechanism to correlate volumes to containers.
-            // Filter by dangling (not referenced by any container)
-            // if let dangling = parsedFilters["dangling"], !dangling.isEmpty { }
+            if let volumesInUse, let wantsDangling = parsedFilters["dangling"]?.first.flatMap(MobyBool.parse) {
+                matches = matches && (volumesInUse.contains(volume.Name) != wantsDangling)
+            }
             return matches
         }
     }

@@ -160,8 +160,7 @@ struct FiltersTCK {
                 ("FLT-044", ["dangling": ["false"]], [used], [unused]),
                 ("FLT-045", ["label": ["tck-fixture"]], [used, unused], []),
             ]
-            let known = ["FLT-043": "#625 the dangling volume filter is not applied", "FLT-044": "#625 the dangling volume filter is not applied"]
-            try await Self.run(rows, "/volumes", scope: ["label": ["tck-fixture=\(fixture)"]], knownIssues: known) {
+            try await Self.run(rows, "/volumes", scope: ["label": ["tck-fixture=\(fixture)"]]) {
                 $0["Volumes"].array.compactMap { $0["Name"].string }
             }
         }
@@ -235,7 +234,7 @@ struct FiltersTCK {
 
             _ = try await TCK.request(.POST, "/networks/create", json: ["Name": scope, "Labels": ["tck": "1", "tck-prune": scope]])
             trash("/networks/\(scope)")
-            try await TCK.check("FLT-074", .POST, "/networks/prune", query: filters([:]), knownIssue: "#625 network prune refuses the until filter") {
+            try await TCK.check("FLT-074", .POST, "/networks/prune", query: filters([:])) {
                 $0["NetworksDeleted"].array.isEmpty
             }
             try await TCK.check("FLT-075", .GET, "/networks/{id}", scope)
