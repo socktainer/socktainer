@@ -87,6 +87,8 @@ enum ClientImageError: Error {
     case digestReferenceNotAllowed(repo: String)
     /// Deleting by image ID while several references still point at the image.
     case conflict(id: String)
+    /// Deleting the last reference of an image a running container was created from.
+    case usedByRunningContainer(id: String, container: String)
 }
 
 enum PullProgress: Sendable {
@@ -250,6 +252,7 @@ struct ClientImageService: ClientImageProtocol {
         id: String,
         containerSystemConfig: ContainerSystemConfig,
         imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        runningContainersUsing: @Sendable (_ reference: String, _ digest: String) async throws -> [String] = liveRunningContainersUsing,
         releaseCachedImageReaders: @Sendable () -> Void = { VolumeCopyUp.rootfsReaders.releaseVanishedFiles() }
     ) async throws -> ImageDeletionResult {
         let normalizedRef: String
@@ -262,12 +265,27 @@ struct ClientImageService: ClientImageProtocol {
         }
         // Like moby, an ID names the image itself: refuse to drop just one of its references.
         // A failed lookup must not be read as "single reference", so it propagates.
-        if byID, try await imageStore.refsForDigest(digest).count > 1 {
+        let references = try await imageStore.refsForDigest(digest)
+        if byID, references.count > 1 {
             throw ClientImageError.conflict(id: id)
+        }
+        // Removing the last reference frees the image: like moby, never under a running
+        // container, forced or not. While another reference remains this is only an untag.
+        // A failed lookup must not be read as "unused", so it propagates.
+        if references.count <= 1, let container = try await runningContainersUsing(normalizedRef, digest).first {
+            throw ClientImageError.usedByRunningContainer(id: id, container: container)
         }
         return try await removeReference(
             normalizedRef, digest: digest, imageStore: imageStore, releaseCachedImageReaders: releaseCachedImageReaders,
             assumeLastRefOnListError: true)
+    }
+
+    /// The Docker ids of the running containers created from the image `reference` names, or
+    /// from the image with `digest` under another name.
+    static let liveRunningContainersUsing: @Sendable (String, String) async throws -> [String] = { reference, digest in
+        try await ContainerClient().list()
+            .filter { $0.status == .running && ($0.configuration.image.reference == reference || $0.configuration.image.digest == digest) }
+            .map { DockerContainerID.hexId(for: $0) }
     }
 
     /// Deletes the exact store key `prune` evaluated, verifying it still points to `expectedDigest`

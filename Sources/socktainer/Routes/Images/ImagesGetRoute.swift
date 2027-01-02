@@ -56,7 +56,7 @@ struct ImagesGetRoute: RouteCollection {
                 throw Abort(.notFound, reason: id)
             case .digestReferenceNotAllowed(let repo):
                 throw Abort(.badRequest, reason: "cannot reference \(repo) by digest")
-            case .conflict(let id):
+            case .conflict(let id), .usedByRunningContainer(let id, _):
                 throw Abort(.conflict, reason: id)
             }
         }

@@ -33,6 +33,11 @@ extension ImageDeleteRoute {
                 case .conflict(let id):
                     // moby's wording (daemon/images/image_delete.go)
                     throw Abort(.conflict, reason: "conflict: unable to delete \(id) (must be forced) - image is referenced in multiple repositories")
+                case .usedByRunningContainer(let id, let container):
+                    // moby's wording too: a hard conflict, force does not lift it.
+                    throw Abort(
+                        .conflict,
+                        reason: "conflict: unable to delete \(id) (cannot be forced) - image is being used by running container \(container.prefix(12))")
                 }
             }
 
