@@ -191,6 +191,8 @@ struct ContainerArchiveRoute: RouteCollection {
                     throw Abort(.badRequest, reason: error.localizedDescription)
                 case .invalidArchive:
                     throw Abort(.badRequest, reason: error.localizedDescription)
+                case .journalNeedsRecovery:
+                    throw Abort(.conflict, reason: error.localizedDescription)
                 default:
                     throw Abort(.internalServerError, reason: error.localizedDescription)
                 }

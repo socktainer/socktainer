@@ -133,6 +133,12 @@ enum VolumeCopyUp {
         fileContents: FileContents,
         logger: Logger
     ) throws {
+        let volume = try EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath))
+        // It only looks empty: after a crash, its files may exist in the journal alone.
+        guard !volume.needsJournalRecovery else {
+            logger.warning("[volume-copyup] \(volumeImagePath) left as it is, without the image's files: its journal needs recovery, which the next mount does")
+            return
+        }
         let source = FilePath(sourcePath.hasPrefix("/") ? sourcePath : "/\(sourcePath)")
 
         var rootInode: EXT4.Inode?
@@ -143,8 +149,6 @@ enum VolumeCopyUp {
 
         let attributes = try FileManager.default.attributesOfItem(atPath: volumeImagePath)
         let currentSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let journal = try EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)).journalConfig
-        let journalSize = min(journal?.size ?? 0, currentSize)
         let destination = URL(fileURLWithPath: volumeImagePath)
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent("copyup-\(UUID().uuidString).img")
@@ -155,8 +159,8 @@ enum VolumeCopyUp {
         let formatter = try EXT4.Formatter(
             FilePath(staging.path),
             blockSize: 4096,
-            minDiskSize: max(currentSize - journalSize, 4 * 1024 * 1024),
-            journal: journal
+            minDiskSize: volume.rebuildMinDiskSize(fileSize: currentSize, atLeast: 4 * 1024 * 1024),
+            journal: volume.journalConfig
         )
         if let rootInode {
             let fileBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: fileCopyBufferSize)
