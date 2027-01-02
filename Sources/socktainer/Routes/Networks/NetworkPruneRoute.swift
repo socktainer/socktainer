@@ -11,8 +11,7 @@ struct NetworkPruneRoute: RouteCollection {
         let query = try req.query.decode(RESTNetworksListQuery.self)
         let filtersParam = query.filters
 
-        // Use utility to parse filters (default to dangling)
-        let parsedFilters = try DockerNetworkFilterUtility.parseNetworkFilters(filtersParam: filtersParam, defaultDangling: true, logger: req.logger)
+        let (parsedFilters, until) = try Self.pruneFilters(filtersParam, logger: req.logger)
 
         let filtersJSON = try JSONEncoder().encode(parsedFilters)
         let filtersJSONString = String(data: filtersJSON, encoding: .utf8)
@@ -21,6 +20,7 @@ struct NetworkPruneRoute: RouteCollection {
         var errors: [String: String] = [:]
         do {
             let networks = try await networkClient.list(filters: filtersJSONString, logger: req.logger)
+                .filter { network in until.map { Self.wasCreated(network.Created, before: $0) } ?? true }
             for network in networks {
                 if network.Name == "default" {
                     req.logger.info("Skipping deletion of default network: \(network.Id)")
@@ -62,5 +62,37 @@ struct NetworkPruneRoute: RouteCollection {
         } catch {
             return Response(status: .internalServerError, body: .init(string: "Failed to prune networks: \(error)"))
         }
+    }
+}
+
+extension NetworkPruneRoute {
+    /// The filters of a network prune: the list filters that select the candidates, and the
+    /// `until` cutoff, which is not a list filter. A prune only ever removes unused networks,
+    /// so `dangling` is always on, whatever else is asked for. An invalid `until` is a 400.
+    static func pruneFilters(_ filtersParam: String?, logger: Logger) throws -> (list: [String: [String]], until: Date?) {
+        var filters = try DockerFilterParser.parse(
+            filtersParam, allowedKeys: ["dangling", "driver", "id", "label", "name", "scope", "type", "until"])
+        var until: Date?
+        if let values = filters.removeValue(forKey: "until"), let value = values.first {
+            guard values.count == 1, let date = DockerBuildFilterUtility.parseUntilFilter(value) else {
+                throw Abort(.badRequest, reason: "invalid filter 'until=\(values.joined(separator: " "))'")
+            }
+            until = date
+        }
+        filters["dangling"] = ["true"]
+        logger.debug("Decoded network prune filters: \(filters), until: \(String(describing: until))")
+        return (filters, until)
+    }
+
+    /// Whether a network created at `timestamp` (its `Created` field) is known to be older than `cutoff`. One whose creation date is unknown
+    /// or cannot be read is not: a prune must not remove what it cannot date.
+    static func wasCreated(_ timestamp: String, before cutoff: Date) -> Bool {
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let created = withFraction.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp) else {
+            return false
+        }
+        // The epoch is what a network without a known creation date is given: not a real date.
+        return created.timeIntervalSince1970 > 0 && created < cutoff
     }
 }
