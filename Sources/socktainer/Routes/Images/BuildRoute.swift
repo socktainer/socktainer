@@ -84,6 +84,24 @@ extension BuildRoute {
         return dict.map { "\($0.key)=\($0.value)" }
     }
 
+    /// `parseBuildQueryParam`, refusing a value that is not a JSON object with 400 and moby's
+    /// wording (`what`: "build args", "labels"), so a mistyped parameter does not start a build
+    /// without its arguments. A null value, which Docker allows for a build argument taken from
+    /// the environment, is left out.
+    static func validatedBuildQueryParam(_ value: String?, what: String) throws -> [String] {
+        guard let value, !value.isEmpty else { return [] }
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: Data(value.utf8))
+        } catch {
+            throw Abort(.badRequest, reason: "error reading \(what): \(error.localizedDescription)")
+        }
+        guard let dict = object as? [String: Any], dict.values.allSatisfy({ $0 is String || $0 is NSNull }) else {
+            throw Abort(.badRequest, reason: "error reading \(what): expected a JSON object of strings")
+        }
+        return dict.compactMap { key, value in (value as? String).map { "\(key)=\($0)" } }
+    }
+
     /// Appends a zero-filled end-of-archive terminator to a received build
     /// context tar so libarchive accepts contexts that omit the trailing
     /// block padding (notably `docker compose build` with the classic builder).
@@ -361,14 +379,15 @@ extension BuildRoute {
 
             // Extract tar archive from request body and unpack to temporary directory
             let buildUUID = UUID().uuidString
+            // Before the context is read: a malformed parameter is refused without a build.
+            let buildArgs = try BuildRoute.validatedBuildQueryParam(query.buildargs, what: "build args")
+            let labels = try BuildRoute.validatedBuildQueryParam(query.labels, what: "labels")
+
             let appSupportDir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
                 .appendingPathComponent("com.apple.container/builder")
             let tempContextDir = appSupportDir.appendingPathComponent(buildUUID)
 
             let contextDir = try await Self.prepareBuildContext(req, in: tempContextDir)
-
-            let buildArgs = BuildRoute.parseBuildQueryParam(query.buildargs)
-            let labels = BuildRoute.parseBuildQueryParam(query.labels)
 
             // Create streaming response for build output
             let body = Response.Body { writer in

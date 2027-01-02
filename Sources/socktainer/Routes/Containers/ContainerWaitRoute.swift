@@ -8,6 +8,17 @@ public enum ContainerWaitCondition: String, CaseIterable, Codable, Sendable {
     case healthy = "healthy"
 
     public static let `default`: ContainerWaitCondition = .notRunning
+
+    /// The condition a `wait` request names; none, or an empty one, is the default. An unknown
+    /// one is refused (400), as by moby: waiting on the default instead would leave the caller
+    /// blocked on something it did not ask for.
+    static func parse(_ value: String?) throws -> ContainerWaitCondition {
+        guard let value, !value.isEmpty else { return .default }
+        guard let condition = ContainerWaitCondition(rawValue: value) else {
+            throw Abort(.badRequest, reason: "invalid condition: \"\(value)\"")
+        }
+        return condition
+    }
     /// Poll interval when waiting for condition=healthy.
     static let healthyPollIntervalNs: UInt64 = 500_000_000  // 500 ms
 }
@@ -25,13 +36,7 @@ struct ContainerWaitRoute: RouteCollection {
                 throw Abort(.badRequest, reason: "Missing container ID")
             }
 
-            let conditionString = req.query["condition"] as String?
-            let condition: ContainerWaitCondition
-            if let conditionString = conditionString {
-                condition = ContainerWaitCondition(rawValue: conditionString) ?? ContainerWaitCondition.default
-            } else {
-                condition = ContainerWaitCondition.default
-            }
+            let condition = try ContainerWaitCondition.parse(req.query["condition"] as String?)
 
             // Preflight before flushing headers so a missing container returns a
             // real 404 instead of a streamed `200 {"StatusCode":0}` — the latter
