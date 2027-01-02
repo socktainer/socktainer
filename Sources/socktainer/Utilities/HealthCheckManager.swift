@@ -44,6 +44,8 @@ actor HealthCheckManager {
 
     private var statuses: [String: ContainerHealth] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
+    /// The containers checked, for their `health_status` events.
+    private var containers: [String: ContainerInfoCache.Info] = [:]
     private var logs: [String: [HealthLogEntry]] = [:]  // ring buffer, max 5 entries per container
     private let log = Logger(label: "socktainer.healthcheck")
     private let probe: HealthProbe
@@ -72,10 +74,19 @@ actor HealthCheckManager {
 
     /// Start running healthchecks for a container. No-op if already running or if the
     /// test is disabled (`NONE`, empty, or bare `CMD` with no arguments).
-    func start(containerId: String, config: HealthcheckConfig) {
+    /// `container` gives the `health_status` events its Docker id, image and labels.
+    func start(containerId: String, config: HealthcheckConfig, container: ContainerSnapshot? = nil) {
         guard Self.parseTest(config.Test) != nil else { return }
+        let info = container.map {
+            ContainerInfoCache.Info(
+                hexId: DockerContainerID.hexId(for: $0), nativeId: containerId, image: $0.configuration.image.reference,
+                labels: LabelNormalization.restore($0.configuration.labels), ip: nil)
+        }
+        // One left by a container of the same name that is gone.
+        if let info, let previous = containers[containerId], previous.hexId != info.hexId { stop(containerId: containerId) }
         guard tasks[containerId] == nil else { return }
         statuses[containerId] = ContainerHealth(Status: "starting", FailingStreak: 0, Log: [])
+        containers[containerId] = info
         let task = Task { [self] in
             await self.runLoop(containerId: containerId, config: config)
         }
@@ -87,6 +98,7 @@ actor HealthCheckManager {
     func stop(containerId: String) {
         tasks.removeValue(forKey: containerId)?.cancel()
         statuses.removeValue(forKey: containerId)
+        containers.removeValue(forKey: containerId)
         logs.removeValue(forKey: containerId)
     }
 
@@ -123,13 +135,13 @@ actor HealthCheckManager {
         }
         // Emit Docker health_status event on every transition (including starting → healthy).
         if previous != health.Status, let broadcaster {
-            Task {
-                let event = DockerEvent.simpleEvent(
-                    id: id, type: "container",
-                    status: "health_status: \(health.Status)"
-                )
-                await broadcaster.broadcast(event)
-            }
+            let info = containers[id]
+            let event = DockerEvent.simpleEvent(
+                id: info?.hexId ?? id, type: "container",
+                status: "health_status: \(health.Status)",
+                image: info?.image ?? "", name: id, labels: info?.labels ?? [:]
+            )
+            Task { await broadcaster.broadcast(event) }
         }
     }
 

@@ -528,7 +528,7 @@ private actor UnknownExitMock: ClientContainerProtocol {
     }
     func kill(id: String, signal: String?) async throws {}
     func delete(id: String) async throws {}
-    func rename(id: String, newName: String) async throws {}
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? { nil }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
         RESTContainerWait(statusCode: 0)
     }

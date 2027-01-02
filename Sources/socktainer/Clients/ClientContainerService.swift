@@ -215,7 +215,9 @@ protocol ClientContainerProtocol: Sendable {
     func restartRun(id: String, hexId: String, signal: String?, timeout: Int?) async throws -> Int
     func kill(id: String, signal: String?) async throws
     func delete(id: String) async throws
-    func rename(id: String, newName: String) async throws
+    /// Returns the container as it was before, with its Docker id, which may not be derived from it any
+    /// more; nil if it has that name already.
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)?
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64)
 }
@@ -1042,7 +1044,7 @@ struct ClientContainerService: ClientContainerProtocol {
     /// be rebuilt without losing anything: one that ran has a private rootfs
     /// the rebuild would discard. That covers Compose's recreate, which renames
     /// its freshly created replacement before starting it.
-    func rename(id: String, newName: String) async throws {
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? {
         let newId = ContainerNameUtility.sanitize(newName)
         guard ManagedContainer.nameValid(newId) else {
             throw ClientContainerError.invalidName(newName)
@@ -1050,12 +1052,13 @@ struct ClientContainerService: ClientContainerProtocol {
         if let container = try await getContainer(id: id) {
             await PendingCopyUps.shared.waitUntilFinished(containerId: container.id)
         }
-        try await Self.preStartInjectionAdmission.withSlot {
+        return try await Self.preStartInjectionAdmission.withSlot {
             guard let container = try await self.getContainerWithoutPreparationWait(id: id) else {
                 throw ClientContainerError.notFound(id: id)
             }
             let oldId = container.id
-            guard newId != oldId else { return }
+            guard newId != oldId else { return nil }
+            let hexId = DockerContainerID.hexId(for: container)
             if try await self.getContainerWithoutPreparationWait(id: newId)?.id == newId {
                 throw ClientContainerError.nameConflict(newId)
             }
@@ -1104,6 +1107,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 }
                 throw error
             }
+            return (container, hexId)
         }
     }
 
@@ -1252,7 +1256,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 // included.
                 try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
                 ExtraHostsFile.remove(labels: container.configuration.labels)
-                deletedIds.append(container.id)
+                deletedIds.append(hexId)
             } catch {
                 continue
             }

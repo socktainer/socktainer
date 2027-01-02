@@ -75,13 +75,15 @@ extension DockerEvent {
     /// Container-shaped event derived from a snapshot: canonical 64-char Docker id,
     /// image reference, native name, and restored labels — the fields every
     /// container lifecycle event site otherwise re-derives by hand.
+    /// `id`: for a container already removed, whose id can no longer be derived.
     static func containerEvent(
         _ action: String,
         container: ContainerSnapshot,
+        id: String? = nil,
         extraAttributes: [String: String] = [:]
     ) -> DockerEvent {
         simpleEvent(
-            id: DockerContainerID.hexId(for: container),
+            id: id ?? DockerContainerID.hexId(for: container),
             type: "container",
             status: action,
             image: container.configuration.image.reference,

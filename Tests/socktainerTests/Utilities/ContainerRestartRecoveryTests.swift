@@ -800,7 +800,7 @@ private actor RecoveryClient: ClientContainerProtocol {
     func restart(id: String, signal: String?, timeout: Int?) async throws {}
     func kill(id: String, signal: String?) async throws {}
     func delete(id: String) async throws {}
-    func rename(id: String, newName: String) async throws {}
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? { nil }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
 }

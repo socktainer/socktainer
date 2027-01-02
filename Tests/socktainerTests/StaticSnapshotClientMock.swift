@@ -94,7 +94,7 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
 // to a real ClientContainerService and touches native container state.
 extension ClientContainerProtocol {
     func prepareForStart(container: ContainerSnapshot) async throws {}
-    func rename(id: String, newName: String) async throws {}
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? { nil }
 
     // `start` and `restart` of a mock launch a run each time.
     func startRun(id: String, hexId: String, reason: ContainerStartReason) async throws -> ContainerStartOutcome {

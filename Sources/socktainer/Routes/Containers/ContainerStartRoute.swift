@@ -701,7 +701,7 @@ extension ContainerStartRoute {
             let labelValue = snapshot.configuration.labels[HealthCheckManager.healthcheckLabel],
             let healthcheck = try? JSONDecoder().decode(HealthcheckConfig.self, from: Data(labelValue.utf8))
         {
-            await healthManager.start(containerId: snapshot.id, config: healthcheck)
+            await healthManager.start(containerId: snapshot.id, config: healthcheck, container: snapshot)
         }
 
         return startedSnapshot
