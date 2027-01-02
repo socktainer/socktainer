@@ -54,8 +54,7 @@ struct ErrorsTCK {
             try await TCK.check(
                 "ERR-040", .POST, "/containers/{id}/kill", id, query: ["signal": "TCKBOGUS"], expect: 400, verify: message)
             try await TCK.check(
-                "ERR-041", .POST, "/containers/{id}/wait", id, query: ["condition": "tck-bogus"], streamSeconds: 5, expect: 400,
-                knownIssue: "#628 an invalid wait condition is not refused: the call waits", verify: message)
+                "ERR-041", .POST, "/containers/{id}/wait", id, query: ["condition": "tck-bogus"], streamSeconds: 5, expect: 400, verify: message)
             try await TCK.check("ERR-042", .GET, "/containers/{id}/archive", id, expect: 400, verify: message)  // no path
             try await TCK.check("ERR-043", .POST, "/containers/{id}/resize", id, query: ["h": "tall", "w": "wide"], expect: 400, verify: message)
             try await TCK.check("ERR-044", .POST, "/containers/create", body: Data("{not json".utf8), expect: 400, verify: message)
@@ -81,8 +80,7 @@ struct ErrorsTCK {
                 expect: 400, verify: message)
 
             try await TCK.check(
-                "ERR-063", .POST, "/build", query: ["buildargs": "{not json"], body: file, contentType: "application/x-tar", expect: 400,
-                knownIssue: "#628 malformed buildargs are not refused", verify: message)
+                "ERR-063", .POST, "/build", query: ["buildargs": "{not json"], body: file, contentType: "application/x-tar", expect: 400, verify: message)
             try await TCK.check(
                 "ERR-064", .GET, "/events", query: ["since": "not-a-time"], streamSeconds: 4, expect: 400,
                 knownIssue: "#622 an invalid since on /events is not refused", verify: message)
@@ -111,12 +109,11 @@ struct ErrorsTCK {
                 streamSeconds: 2, expect: 101)
             let badKeys = attach.merging(["detachKeys": "ctrl-,,"]) { a, _ in a }
             try await TCK.check(
-                "ERR-072", .POST, "/containers/{id}/attach", id, query: badKeys, streamSeconds: 2, expect: 400,
-                knownIssue: "#628 invalid detach keys are not refused")
+                "ERR-072", .POST, "/containers/{id}/attach", id, query: badKeys, streamSeconds: 2, expect: 400)
             try await TCK.check(
                 "ERR-073", .GET, "/containers/{id}/attach/ws", id, query: badKeys,
                 headers: ["Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="],
-                streamSeconds: 2, expect: 400, knownIssue: "#628 invalid detach keys are not refused")
+                streamSeconds: 2, expect: 400)
         }
     }
 

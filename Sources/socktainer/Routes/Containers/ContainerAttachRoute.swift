@@ -24,6 +24,22 @@ struct ContainerAttachRoute: RouteCollection {
 }
 
 extension ContainerAttachRoute {
+    /// Refuses detach keys that are not a comma-separated list of single characters or
+    /// `ctrl-<a-z @ [ \ ] ^ _>` (moby's `term.ToBytes`), with moby's wording.
+    static func validate(detachKeys: String?) throws {
+        guard let detachKeys, !detachKeys.isEmpty else { return }
+        let valid = detachKeys.split(separator: ",", omittingEmptySubsequences: false).allSatisfy { key in
+            if key.hasPrefix("ctrl-") {
+                let control = key.dropFirst(5)
+                return control.count == 1 && control.allSatisfy { ("a"..."z").contains($0) || "@[\\]^_".contains($0) }
+            }
+            return key.count == 1
+        }
+        guard valid else {
+            throw Abort(.badRequest, reason: "Invalid detach keys (\(detachKeys)) provided")
+        }
+    }
+
     /// Builds the container event emitted when `docker run --rm` triggers Apple Container's
     /// auto-removal: no DELETE arrives, so ContainerDeleteRoute never fires and this path
     /// substitutes for it. The action MUST be "destroy" — the same action ContainerDeleteRoute
@@ -114,8 +130,8 @@ extension ContainerAttachRoute {
         let stdin = query.stdin ?? false
         let stdout = query.stdout ?? false
         let stderr = query.stderr ?? false
-        // NOTE: Not currently implemented, we use the default keys
-        let _ = query.detachKeys ?? "ctrl-c,ctrl-p"
+        // NOTE: Not currently implemented, we use the default keys. Still validated, as by moby.
+        try Self.validate(detachKeys: query.detachKeys)
 
         // NOTE: We currently do not implement this mechanism
         //       as in Docker CLI
