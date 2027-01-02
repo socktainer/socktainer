@@ -89,7 +89,7 @@ struct ClientArchiveServiceGuestReadTests {
     func directoryArchiveKeepsItsBasename() {
         let command = service.guestDirectoryArchiveCommand(path: "/var/run/act/workflow")
         #expect(
-            command.hasSuffix("tar -cf - -C '/var/run/act' 'workflow'"),
+            command.hasSuffix("tar -cf - -C '/var/run/act' -- 'workflow'"),
             "docker cp rebases entries on the source basename; `-C <dir> .` drops it: \(command)")
     }
 
