@@ -1,5 +1,6 @@
 import ContainerizationArchive
 import Foundation
+import Logging
 import Testing
 
 @testable import socktainer
@@ -212,57 +213,52 @@ struct StagedCopyArchiveTests {
         #expect(snapshots.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
-    @Test("a staged file without an owner read bit is read with its mode left alone")
-    func unreadableStagedFile() throws {
+    @Test("an unreadable staged file is read, and nothing in the store changes")
+    func unreadableStagedFile() async throws {
         defer { try? FileManager.default.removeItem(at: dir) }
-        let host = try stageFile("secret", "hidden")
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: host)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: host) }
+        let source = URL(fileURLWithPath: try stageFile("secret", "hidden"))
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: dir, logger: Logger(label: "test"))
+        // Each replaces the one before, an unreadable one too.
+        for mode: UInt32 in [0o600, 0o000, 0o000] {
+            try await store.stage(containerId: "c1", guestPath: "/etc/secret", source: source, mode: mode)
+        }
+        let staged = try await store.pending(containerId: "c1")
+        let file = URL(fileURLWithPath: staged[0].hostPath)
+        /// Changes with the mode or ACL of the file, and with the entries of its directory.
+        func changeTimes() throws -> [Int] {
+            try [file, file.deletingLastPathComponent()].flatMap { url in
+                var info = stat()
+                try #require(lstat(url.path, &info) == 0)
+                return [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+            }
+        }
+        let before = try changeTimes()
 
-        let (entries, contents) = try merged(staged: [.init(guestPath: "/etc/secret", hostPath: host)])
+        let (entries, contents) = try merged(staged: staged)
 
         #expect(contents["etc/secret"] == "hidden")
         #expect(entries["etc/secret"]?.permissions == 0o000)
-        let attributes = try FileManager.default.attributesOfItem(atPath: host)
-        #expect((attributes[.posixPermissions] as? NSNumber)?.uint16Value == 0o000)
-        // The read grant is gone again.
-        #expect(acl_get_link_np(host, ACL_TYPE_EXTENDED) == nil)
+        // Such a change can fail a start or delete at that moment.
+        #expect(try changeTimes() == before)
     }
 
-    @Test("an unreadable staged file another export already granted read access to is read")
-    func unreadableStagedFileWithGrant() throws {
+    @Test("concurrent merges of an unreadable staged file all read it")
+    func concurrentUnreadableStagedFile() async throws {
         defer { try? FileManager.default.removeItem(at: dir) }
-        let host = try stageFile("secret", "hidden")
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: host)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: host) }
-        // The grant a concurrent export holds while it clones.
-        let chmod = try Process.run(
-            URL(fileURLWithPath: "/bin/chmod"), arguments: ["+a", "\(NSUserName()) allow read,readattr,readextattr,readsecurity", host])
-        chmod.waitUntilExit()
-        #expect(chmod.terminationStatus == 0)
-
-        let (entries, contents) = try merged(staged: [.init(guestPath: "/etc/secret", hostPath: host)])
-
-        #expect(contents["etc/secret"] == "hidden")
-        #expect(entries["etc/secret"]?.permissions == 0o000)
-    }
-
-    @Test("concurrent merges of an unreadable staged file all read it and leave no ACL behind")
-    func concurrentUnreadableStagedFile() throws {
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let host = try stageFile("secret", "hidden")
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: host)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: host) }
+        let source = URL(fileURLWithPath: try stageFile("secret", "hidden"))
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: dir, logger: Logger(label: "test"))
+        try await store.stage(containerId: "c1", guestPath: "/etc/secret", source: source, mode: 0o000)
         let rootfs = try writeRootfsTar()
-        let staged: [PreStartInjectionStore.StagedFile] = [.init(guestPath: "/etc/secret", hostPath: host)]
+        let staged = try await store.pending(containerId: "c1")
 
         final class Failures: @unchecked Sendable {
             let lock = NSLock()
             var errors: [String] = []
         }
         let failures = Failures()
-        // Many: an lstat fails only at the moment another merge changes the ACL.
-        DispatchQueue.concurrentPerform(iterations: 512) { i in
+        DispatchQueue.concurrentPerform(iterations: 64) { i in
             do {
                 try StagedCopyArchive.merge(
                     rootfsTar: rootfs, staged: staged, into: dir.appendingPathComponent("merged-\(i).tar"))
@@ -272,7 +268,6 @@ struct StagedCopyArchiveTests {
         }
 
         #expect(failures.errors.isEmpty)
-        #expect(acl_get_link_np(host, ACL_TYPE_EXTENDED) == nil)
     }
 
     @Test("under a staged directory, a FIFO is written and a socket left out, like moby's tar")
