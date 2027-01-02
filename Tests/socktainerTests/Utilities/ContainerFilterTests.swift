@@ -230,21 +230,25 @@ struct ContainerFilterTests {
 
     // MARK: - exited key filter (distinct from status=exited)
 
-    @Test("exited=0 filter keeps stopped containers (exit code 0 is the only tracked state)")
+    @Test("exited keeps the containers that ran and stopped; their exit code is compared by the list route")
     func exitedKeyFilter() throws {
         let containers = [
             try makeSnapshot(id: "a", status: .stopped),
             try makeSnapshot(id: "b", status: .running),
         ]
-        let result = ClientContainerService.applyFilters(containers, filters: ["exited": ["0"]])
-        #expect(result.map(\.id) == ["a"])
+        // Whatever the code asked for: the client does not know exit codes (issue #623).
+        #expect(ClientContainerService.applyFilters(containers, filters: ["exited": ["0"]]).map(\.id) == ["a"])
+        #expect(ClientContainerService.applyFilters(containers, filters: ["exited": ["3"]]).map(\.id) == ["a"])
     }
 
-    @Test("exited=1 excludes all containers (only exited=0 or empty passes the filter)")
-    func exitedNonZeroKey() throws {
-        let containers = [try makeSnapshot(id: "a", status: .stopped)]
-        let result = ClientContainerService.applyFilters(containers, filters: ["exited": ["1"]])
-        #expect(result.isEmpty)
+    @Test("exited=<code> matches the recorded exit code, not only 0")
+    func exitedCodeMatch() {
+        #expect(ContainerListRoute.exitCode(3, matches: ["3"]))
+        #expect(ContainerListRoute.exitCode(0, matches: ["0"]))
+        #expect(ContainerListRoute.exitCode(137, matches: ["1", "137"]))
+        #expect(!ContainerListRoute.exitCode(3, matches: ["0"]))
+        #expect(!ContainerListRoute.exitCode(0, matches: ["3"]))
+        #expect(!ContainerListRoute.exitCode(0, matches: ["zero"]))
     }
 
     @Test("exited=0 drops a container that was never started — it has no exit code")
@@ -255,6 +259,42 @@ struct ContainerFilterTests {
         ]
         let result = ClientContainerService.applyFilters(containers, filters: ["exited": ["0"]])
         #expect(result.map(\.id) == ["filter-exited-ctr"])
+    }
+
+    // MARK: - ancestor in short form, volume (issue #623)
+
+    @Test("ancestor matches an image stored under its long name by its short name, and by id")
+    func ancestorShortForm() throws {
+        let containers = [
+            try makeSnapshot(id: "a", image: "docker.io/library/myrepo:v1"),
+            try makeSnapshot(id: "b", image: "docker.io/library/alpine:latest"),
+            try makeSnapshot(id: "c", image: "quay.io/team/myrepo:v1"),
+        ]
+        let ids = { (value: String) in ClientContainerService.applyFilters(containers, filters: ["ancestor": [value]]).map(\.id) }
+        #expect(ids("myrepo:v1") == ["a"])
+        #expect(ids("docker.io/library/myrepo:v1") == ["a"])
+        #expect(ids("alpine") == ["b"], "no tag means latest")
+        #expect(ids("quay.io/team/myrepo:v1") == ["c"])
+        #expect(ids("myrepo:v2").isEmpty)
+        #expect(ids("tck-none").isEmpty)
+        #expect(ids("sha256:abc").count == 3, "the fixtures share one image id")
+        #expect(ids("abc").isEmpty, "too short to be an id prefix")
+    }
+
+    @Test("volume matches a container by the name of a volume it mounts, or by a mount point")
+    func volume() throws {
+        var mounting = try makeSnapshot(id: "a")
+        mounting.configuration.mounts = [
+            Filesystem.volume(name: "data", format: "ext4", source: "/volumes/data/volume.img", destination: "/var/data", options: []),
+            Filesystem.virtiofs(source: "/host/src", destination: "/src", options: []),
+        ]
+        let containers = [mounting, try makeSnapshot(id: "b")]
+        let ids = { (value: String) in ClientContainerService.applyFilters(containers, filters: ["volume": [value]]).map(\.id) }
+        #expect(ids("data") == ["a"])
+        #expect(ids("/var/data") == ["a"])
+        #expect(ids("/src") == ["a"])
+        #expect(ids("other").isEmpty)
+        #expect(ids("/host/src").isEmpty, "a bind mount has no volume name: its source is not one")
     }
 
     // MARK: - id prefix match

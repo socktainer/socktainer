@@ -340,8 +340,9 @@ struct ClientContainerService: ClientContainerProtocol {
                 result = result.filter { container in
                     // A container that never ran has no exit code, and Docker
                     // does not match it on `exited=0`.
-                    guard container.status == .stopped, !container.hasNeverStarted else { return false }
-                    return values.contains("0") || values.isEmpty
+                    // Which code it exited with is known to ContainerExitCodeStore only:
+                    // ContainerListRoute compares it, as it does for `health`.
+                    container.status == .stopped && !container.hasNeverStarted
                 }
             case "label":
                 result = result.filter { container in
@@ -367,7 +368,7 @@ struct ClientContainerService: ClientContainerProtocol {
                     }
                 }
             case "ancestor":
-                result = result.filter { values.contains($0.configuration.image.reference) }
+                result = result.filter { container in values.contains { isImage($0, of: container) } }
             case "before":
                 result = result.filter { container in
                     for beforeId in values {
@@ -408,7 +409,12 @@ struct ClientContainerService: ClientContainerProtocol {
                 // so we skip it here to avoid a stale heuristic.
                 break
             case "volume":
-                result = result.filter { _ in false }
+                // A volume name or a mount point, as moby matches it.
+                result = result.filter { container in
+                    container.configuration.mounts.contains { mount in
+                        values.contains { $0 == mount.destination || (mount.isVolume && $0 == mount.volumeName) }
+                    }
+                }
             case "expose":
                 result = result.filter { container in
                     let exposedPorts = container.configuration.publishedPorts.map { "\($0.containerPort)/\($0.proto.rawValue)" }
@@ -439,6 +445,26 @@ struct ClientContainerService: ClientContainerProtocol {
             }
         }
         return result
+    }
+
+    /// Whether `wanted` names the image `container` was created from: its reference in short or
+    /// long form (`alpine` is `docker.io/library/alpine:latest`), or its id, in full or by prefix.
+    static func isImage(_ wanted: String, of container: ContainerSnapshot) -> Bool {
+        let image = container.configuration.image
+        let familiar = { (reference: String) -> String in
+            for prefix in ["docker.io/library/", "docker.io/"] where reference.hasPrefix(prefix) {
+                return String(reference.dropFirst(prefix.count))
+            }
+            return reference
+        }
+        let (wantedName, actualName) = (familiar(wanted), familiar(image.reference))
+        if wantedName == actualName || "\(wantedName):latest" == actualName { return true }
+        let id = image.digest.hasPrefix("sha256:") ? String(image.digest.dropFirst(7)) : image.digest
+        // A bare hex string is only taken for an id prefix from four digits on, so that a short
+        // name made of hex letters ("abc") is not mistaken for one.
+        let explicit = wanted.hasPrefix("sha256:")
+        let wantedId = explicit ? String(wanted.dropFirst(7)) : wanted
+        return !wantedId.isEmpty && (explicit || wantedId.count >= 4) && wantedId.allSatisfy(\.isHexDigit) && id.hasPrefix(wantedId)
     }
 
     func getContainer(id: String) async throws -> ContainerSnapshot? {

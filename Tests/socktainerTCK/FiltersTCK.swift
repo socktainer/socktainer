@@ -74,11 +74,7 @@ struct FiltersTCK {
                 ("FLT-017", ["label": ["tck-role=a"]], [a], [b]),
                 ("FLT-018", ["label": ["tck-role"]], [a, b], []),
             ]
-            let known = [
-                "FLT-003": "#623 the exited filter is not applied", "FLT-004": "#623 the exited filter is not applied",
-                "FLT-007": "#623 the ancestor filter does not match a short image name", "FLT-010": "#623 the volume filter is not applied",
-            ]
-            try await Self.run(rows, "/containers/json", query: ["all": "true"], scope: ["label": ["tck-fixture=\(fixture)"]], knownIssues: known) {
+            try await Self.run(rows, "/containers/json", query: ["all": "true"], scope: ["label": ["tck-fixture=\(fixture)"]]) {
                 $0.json.array.compactMap { $0["Id"].string }
             }
         }

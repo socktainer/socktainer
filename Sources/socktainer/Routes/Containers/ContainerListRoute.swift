@@ -17,6 +17,11 @@ struct ContainerListRoute: RouteCollection {
 }
 
 extension ContainerListRoute {
+    /// The `exited=<code>` filter: the container's exit code is one of the codes asked for.
+    static func exitCode(_ code: Int32, matches values: [String]) -> Bool {
+        values.contains { Int32($0) == code }
+    }
+
     static func handler(client: ClientContainerProtocol) -> @Sendable (Request) async throws -> [RESTContainerSummary] {
         { req in
             let query = try req.query.decode(ContainerListQuery.self)
@@ -33,8 +38,15 @@ extension ContainerListRoute {
             // ClientContainerService skips the health filter to avoid a stale heuristic.
             let healthFilter = parsedFilters["health"]
             let healthManager = req.application.storage[HealthCheckManagerKey.self]
+            // Likewise `exited`: the client kept the containers that ran and stopped, and the
+            // code each one exited with is compared here.
+            let exitedFilter = parsedFilters["exited"]
             var filteredContainers: [ContainerSnapshot] = []
             for container in containers {
+                if let exitedFilter, !exitedFilter.isEmpty {
+                    let code = await ContainerExitCodeStore.shared.lastCode(id: container.id) ?? 0
+                    guard ContainerListRoute.exitCode(code, matches: exitedFilter) else { continue }
+                }
                 if let healthFilter, !healthFilter.isEmpty {
                     // Containers with no healthcheck configured report "none"
                     let status =
