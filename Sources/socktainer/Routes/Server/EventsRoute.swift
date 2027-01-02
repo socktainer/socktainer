@@ -17,6 +17,8 @@ extension EventsRoute {
             guard let broadcaster = req.application.storage[EventBroadcasterKey.self] else {
                 throw Abort(.internalServerError, reason: "EventBroadcaster not configured")
             }
+            // Decoded before the subscription: a malformed filter is a 400, not an open stream.
+            let filter = try EventFilter(param: req.query["filters"] as String?)
             let stream = await broadcaster.stream()
 
             let response = Response(status: .ok)
@@ -39,7 +41,7 @@ extension EventsRoute {
                     _ = try? await writer.write(.end)
                     return
                 }
-                for await event in stream {
+                for await event in stream where filter.matches(event) {
                     if let json = try? JSONEncoder().encode(event) {
                         var buffer = req.application.allocator.buffer(capacity: json.count + 1)
                         buffer.writeBytes(json)

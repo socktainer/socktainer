@@ -189,8 +189,7 @@ struct FiltersTCK {
             // Six listeners, each with one filter, while x (from `tag`), y, a network and a volume come and go.
             func listen(_ id: String, _ filters: [String: [String]], _ verify: @escaping @Sendable (String) -> Bool) async throws -> TCK.Reply {
                 try await TCK.check(
-                    id, .GET, "/events", query: ["filters": TCK.filters(filters)], streamSeconds: 10,
-                    knownIssue: "#622 the events filters other than type are not applied"
+                    id, .GET, "/events", query: ["filters": TCK.filters(filters)], streamSeconds: 10
                 ) { verify($0.text) }
             }
             async let byContainer = listen("FLT-060", ["container": [x]]) { $0.contains(x) && !$0.contains(y) }
