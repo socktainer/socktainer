@@ -103,12 +103,17 @@ struct ContainerStartSteps: Sendable {
     }
 }
 
-/// Runs the starts, restarts and adoptions of a container one at a time, so each run has one
-/// owner. A stop or kill does not wait for the gate, as it must work while a start hangs; a
-/// launch waits for those in progress instead. Take a `VMLifecycleAdmission` slot only inside
-/// the gate, so that waiting for a container never holds up others.
+/// Runs the starts, restarts and adoptions of a container, and the copies into a stopped one, one
+/// at a time, so each run has one owner. A stop or kill does not wait for the gate, as it must
+/// work while a start hangs; a launch waits for those in progress instead. Take a
+/// `VMLifecycleAdmission` slot only inside the gate, so that waiting for a container never holds
+/// up others.
 actor ContainerLifecycleGate {
     static let shared = ContainerLifecycleGate()
+    /// Keeps deletes and copies into a stopped container apart. Deletes can't take `shared`: they
+    /// must work while a start hangs, and a failed start deletes an `--rm` container holding it.
+    /// A copy takes `shared` first.
+    static let files = ContainerLifecycleGate()
 
     /// Those waiting for the gate, by the id of each gate held.
     private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]

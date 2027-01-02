@@ -114,6 +114,9 @@ extension ContainerDeleteRoute {
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            } catch ClientContainerError.removedMeanwhile {
+                // No `destroy` event: whoever removed it reports it, and a renamed one still exists.
+                throw Abort(.conflict, reason: "container \(id) was removed or renamed meanwhile")
             } catch let abort as Abort {
                 // A deliberately-thrown Abort (e.g. the running-container-without-force 409)
                 // must propagate as-is, not get rewrapped into a 500 by the catch-all below.
