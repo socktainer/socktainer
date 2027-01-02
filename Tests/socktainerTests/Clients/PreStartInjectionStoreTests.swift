@@ -87,6 +87,57 @@ struct PreStartInjectionStoreTests {
         #expect(String(decoding: contents, as: UTF8.self) == "two")
     }
 
+    @Test(
+        "nothing is staged or removed outside a container's folder",
+        arguments: [
+            ("c1", "/../../x"), ("c1", "/etc/../../../x"), ("c1", "/../\u{301}x"), ("c1", "/"), ("c1", "/a\0b"),
+            ("..", "/x"), (".", "/x"), ("", "/x"), ("a/../..", "/x"),
+        ])
+    func refusesOutside(containerId: String, guestPath: String) async throws {
+        let root = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = root.appendingPathComponent("state")
+        let source = root.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "c1", guestPath: "/etc/k", source: source, mode: 0o600)
+        let before = try FileManager.default.subpathsOfDirectory(atPath: root.path).sorted()
+
+        await #expect(throws: PreStartInjectionError.self) {
+            try await store.stage(containerId: containerId, guestPath: guestPath, source: source, mode: 0o600)
+        }
+        if containerId != "c1" { try await store.clear(containerId: containerId) }
+
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: root.path).sorted() == before)
+    }
+
+    @Test(
+        "a file an earlier version recorded with `..` in its path moves with the container, or the move fails if it is elsewhere",
+        arguments: [("/etc/../opt/k", true), ("/../k", false)])
+    func movesUncleanPath(path: String, moves: Bool) async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "c1", guestPath: "/opt/k", source: source, mode: 0o600)
+        let staged = try #require(try await store.pending(containerId: "c1").first)
+        let old = PreStartInjectionStore.StagedFile(guestPath: path, hostPath: staged.hostPath)
+        try JSONEncoder().encode([old]).write(to: storage.appendingPathComponent("socktainer-prestart/c1/manifest.json"))
+
+        guard moves else {
+            await #expect(throws: PreStartInjectionError.self) { try await store.move(from: "c1", to: "c2") }
+            #expect(FileManager.default.fileExists(atPath: staged.hostPath))
+            return
+        }
+        try await store.move(from: "c1", to: "c2")
+
+        let moved = try #require(try await store.pending(containerId: "c2").first)
+        #expect(FileManager.default.fileExists(atPath: moved.hostPath))
+    }
+
     @Test("an unreadable manifest is reported, not read as nothing staged")
     func unreadableManifestThrows() async throws {
         let storage = temporaryStorage()

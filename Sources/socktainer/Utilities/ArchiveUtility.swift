@@ -102,26 +102,67 @@ struct ArchiveUtility {
         }
     }
 
-    static func destinationPath(for entryPath: String?, under destinationPath: String) -> String? {
-        guard var entryPath else {
+    /// The names in `path` once `.` and `..` are resolved, `..` at the root staying there, and
+    /// whether one did. By bytes, as the file system sees it: a combining mark after a `/` makes
+    /// it another `Character`. Not with `FilePath.lexicallyNormalized`, which traps on an empty path.
+    static func resolvedNames(_ path: String) -> (names: [Substring], leavesRoot: Bool) {
+        var names: [Substring] = []
+        var leavesRoot = false
+        for name in path.utf8.split(separator: UInt8(ascii: "/")).map({ Substring($0) }) where name != "." {
+            if name != ".." {
+                names.append(name)
+            } else if names.popLast() == nil {
+                leavesRoot = true
+            }
+        }
+        return (names, leavesRoot)
+    }
+
+    /// A path in a container as moby cleans it: absolute, without `.` and `..`.
+    static func cleaned(_ path: String) -> String {
+        "/" + resolvedNames(path).names.joined(separator: "/")
+    }
+
+    /// `cleaned`, with a trailing `/` or `/.` kept, which the archive of a path depends on.
+    /// Throws for a NUL, where `FilePath` would cut the path.
+    static func cleanedForReading(_ path: String) throws -> String {
+        guard !path.utf8.contains(0) else { throw ClientArchiveError.invalidPath(path: path) }
+        let cleaned = cleaned(path)
+        let slash = UInt8(ascii: "/")
+        let directory = cleaned == "/" ? cleaned : cleaned + "/"
+        // As in moby, `/a/./` names the contents of `/a` too.
+        if path.utf8.split(separator: slash).last.map({ Substring($0) }) == "." { return directory + "." }
+        return path.utf8.last == slash ? directory : cleaned
+    }
+
+    /// Where an archive entry goes under `destinationPath`. Throws for one that leaves it; an
+    /// absolute one can't, as in moby.
+    static func destinationPath(for entryPath: String?, under destinationPath: String) throws -> String? {
+        guard let entryPath else {
             return nil
         }
+        let (names, leavesRoot) = resolvedNames(entryPath)
+        guard !leavesRoot || entryPath.utf8.first == UInt8(ascii: "/") else {
+            throw ClientArchiveError.invalidArchive(reason: "\(entryPath) is outside the destination")
+        }
+        return cleaned(destinationPath + "/" + names.joined(separator: "/"))
+    }
 
-        if entryPath.hasPrefix("./") {
-            entryPath = String(entryPath.dropFirst(1))
+    /// The file `relativePath` was extracted to in `directory`. Refuses one that a symlink from
+    /// the same archive now leads out of it.
+    static func extractedFile(_ relativePath: String, in directory: URL) throws -> URL {
+        func resolved(_ url: URL) throws -> String {
+            guard let path = realpath(url.path, nil) else {
+                throw ClientArchiveError.operationFailed(message: "archive entry missing after extraction: \(relativePath)")
+            }
+            defer { free(path) }
+            return String(cString: path)
         }
-        if entryPath == "." || entryPath == "/" {
-            return destinationPath
+        let file = try resolved(directory.appendingPathComponent(relativePath))
+        guard file.utf8.starts(with: (try resolved(directory) + "/").utf8) else {
+            throw ClientArchiveError.invalidArchive(reason: "\(relativePath) is replaced by a symlink")
         }
-        if !entryPath.hasPrefix("/") {
-            entryPath = "/" + entryPath
-        }
-
-        if destinationPath == "/" {
-            return entryPath
-        }
-
-        return destinationPath + entryPath
+        return URL(fileURLWithPath: file)
     }
 
     static func unpack(
@@ -140,7 +181,7 @@ struct ArchiveUtility {
         defer { reusableBuffer.deallocate() }
 
         for (entry, streamReader) in archiveReader.makeStreamingIterator() {
-            guard let fullPath = destinationPath(for: entry.path, under: targetPath) else {
+            guard let fullPath = try destinationPath(for: entry.path, under: targetPath) else {
                 continue
             }
 
