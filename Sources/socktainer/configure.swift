@@ -19,6 +19,8 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     // docker-py don't crash on their `response.json()['message']` lookup. Installed
     // outermost so it wraps all routing/error handling. See DockerErrorMiddleware.
     app.middleware.use(DockerErrorMiddleware(), at: .beginning)
+    // Outside the error middleware, so that error replies get the headers as well.
+    app.middleware.use(DockerVersionHeadersMiddleware(), at: .beginning)
 
     // Define app support path early since it's needed by multiple services
     let folderPath = ("\(NSHomeDirectory())/Library/Application Support/com.apple.container")

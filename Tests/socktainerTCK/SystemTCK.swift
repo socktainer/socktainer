@@ -19,9 +19,9 @@ struct SystemTCK {
     /// Clients read the API version to negotiate from the headers of `_ping`.
     @Test func headers() async throws {
         try await TCK.check("SYS-012", .GET, "/_ping") { $0.headers["api-version"] != nil }
-        try await TCK.check("SYS-019", .GET, "/_ping", knownIssue: "#629 /_ping has no Ostype header") { $0.headers["ostype"] == "linux" }
+        try await TCK.check("SYS-019", .GET, "/_ping") { $0.headers["ostype"] == "linux" }
         try await TCK.check("SYS-013", .HEAD, "/_ping") { $0.headers["api-version"] != nil }
-        try await TCK.check("SYS-020", .GET, "/containers/json", knownIssue: "#629 only /_ping and /version carry the Api-Version header") {
+        try await TCK.check("SYS-020", .GET, "/containers/json") {
             $0.headers["api-version"] != nil
         }
         try await TCK.check("SYS-014", .GET, "/version") { $0.headers["content-type"]?.hasPrefix("application/json") == true }
