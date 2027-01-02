@@ -4,6 +4,7 @@ import ContainerizationError
 import ContainerizationOS
 import Foundation
 import Logging
+import Synchronization
 import Testing
 import Vapor
 import VaporTesting
@@ -152,6 +153,8 @@ private actor FakeAppleContainer {
     /// The last run that exited.
     private var exitedRun = -1
     private var exits: [(run: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    /// Its own slots, not the shared ones: a start that hangs must not hold up other tests.
+    nonisolated let admission = VMLifecycleAdmission(limit: VMLifecycleAdmission.defaultLimit)
 
     init(_ id: String, status: RuntimeStatus = .stopped) throws {
         snapshot = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.120", network: "default", labels: [:], status: status)
@@ -212,7 +215,8 @@ private actor FakeAppleContainer {
                 await self.waitForExit()
                 return code
             },
-            retryDelayNs: 0)
+            retryDelayNs: 0,
+            admission: admission)
     }
 }
 
@@ -244,21 +248,30 @@ private actor Recorded<Value: Sendable> {
     func add(_ value: Value) { values.append(value) }
 }
 
-/// Holds whoever waits until opened.
-private actor Latch {
-    private var opened = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    private(set) var reached = false
+/// Holds whoever waits until opened. Open it in a `defer`, so a test that gives up holds nothing.
+private final class Latch: Sendable {
+    private let state = Mutex<(opened: Bool, reached: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, false, []))
+
+    var reached: Bool { state.withLock { $0.reached } }
 
     func wait() async {
-        reached = true
-        if !opened { await withCheckedContinuation { waiters.append($0) } }
+        await withCheckedContinuation { continuation in
+            let opened = state.withLock {
+                $0.reached = true
+                if !$0.opened { $0.waiters.append(continuation) }
+                return $0.opened
+            }
+            if opened { continuation.resume() }
+        }
     }
 
     func open() {
-        opened = true
-        for continuation in waiters { continuation.resume() }
-        waiters = []
+        let waiters = state.withLock { state in
+            state.opened = true
+            defer { state.waiters = [] }
+            return state.waiters
+        }
+        for waiter in waiters { waiter.resume() }
     }
 }
 
@@ -282,7 +295,7 @@ struct ContainerLifecycleTests {
     }
 
     private func reachable(_ latch: Latch) async throws {
-        try #require(try await pollUntil(timeoutSeconds: 30) { await latch.reached })
+        try #require(try await pollUntil(timeoutSeconds: 30) { latch.reached })
     }
 
     /// A `docker wait` that has registered: a later one would wait for the next run.
@@ -339,12 +352,13 @@ struct ContainerLifecycleTests {
         let id = "gate-start-after-stop"
         let container = try FakeAppleContainer(id)
         let stop = Latch()
+        defer { stop.open() }
         let stopping = Task { await ContainerLifecycleGate.shared.stopping(id: id) { await stop.wait() } }
         try await reachable(stop)
         let starting = Task { try await start(id, container.steps()) }
         try await Task.sleep(nanoseconds: 200_000_000)
         #expect(await container.launches == 0)
-        await stop.open()
+        stop.open()
         await stopping.value
         _ = try generation(try await starting.value)
         await container.stop()
@@ -389,6 +403,7 @@ struct ContainerLifecycleTests {
         steps.admission = VMLifecycleAdmission(limit: 1)
         let limited = steps
         let copied = Latch()
+        defer { copied.open() }
         let rebuilding = Task {
             await VolumeImageGate.shared.rebuild(image, logger: Logger(label: "test"), listContainers: { [] }) { await copied.wait() }
         }
@@ -404,7 +419,7 @@ struct ContainerLifecycleTests {
         #expect(await container.launches == 0)
         let slot = Task { (try? await limited.admission.withSlot { true }) == true }
         #expect(try await boundedValue(slot) == true, "it takes no VM slot meanwhile")
-        await copied.open()
+        copied.open()
         await rebuilding.value
         try await starting.value
         #expect(await container.launches == 1)
@@ -419,11 +434,13 @@ struct ContainerLifecycleTests {
         steps.admission = VMLifecycleAdmission(limit: 1)
         let queued = steps
         let slot = Latch()
+        defer { slot.open() }
         let holding = Task { try await queued.admission.withSlot { await slot.wait() } }
         try await reachable(slot)
         let starting = Task { try await start(id, queued) }
         try #require(try await pollUntil(timeoutSeconds: 30) { await queued.admission.queued == 1 })
         let stop = Latch()
+        defer { stop.open() }
         let stopping = Task {
             await ContainerLifecycleGate.shared.stopping(id: id) {
                 await restarts.markExplicitlyStopped(id: id)
@@ -431,11 +448,11 @@ struct ContainerLifecycleTests {
             }
         }
         try await reachable(stop)
-        await slot.open()
+        slot.open()
         // Without waiting for the stop, which may need the slot.
         _ = try generation(try await starting.value)
         #expect(await restarts.consumeExplicitlyStopped(id: id), "or the restart policy restarts it")
-        await stop.open()
+        stop.open()
         await stopping.value
         try await holding.value
         await container.stop()
@@ -449,6 +466,7 @@ struct ContainerLifecycleTests {
         let id = "gate-outside-start-during-slot-wait-\(earlier)"
         let container = try FakeAppleContainer(id)
         let late = Latch()
+        defer { late.open() }
         if earlier != .none {
             try await start(id, container.steps(onExit: { await late.wait() }))
             await container.stop()
@@ -470,6 +488,7 @@ struct ContainerLifecycleTests {
         steps.admission = VMLifecycleAdmission(limit: 1)
         let queued = steps
         let slot = Latch()
+        defer { slot.open() }
         let holding = Task { try await queued.admission.withSlot { await slot.wait() } }
         try await reachable(slot)
         let starting = Task { try await start(id, queued, attach: token) }
@@ -477,10 +496,10 @@ struct ContainerLifecycleTests {
         // `container start`.
         await container.start()
         if earlier == .before {
-            await late.open()
+            late.open()
             #expect(await codes.waitForCode(id: id) == 5)
         }
-        await slot.open()
+        slot.open()
         try await holding.value
         let adopted = try generation(try await starting.value)
         #expect(await lookups.values.count == 4, "or it took the run for the earlier one, exiting")
@@ -489,7 +508,7 @@ struct ContainerLifecycleTests {
         await #expect(throws: StartRaceLostError.self) {
             _ = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
         }
-        await late.open()
+        late.open()
         await container.stop()
         #expect(await codes.waitForCode(id: id) == 4)
     }
@@ -499,6 +518,7 @@ struct ContainerLifecycleTests {
         let id = "gate-stop-after-restart"
         let container = try FakeAppleContainer(id)
         let hang = Latch()
+        defer { hang.open() }
         var steps = container.steps(onStart: { await hang.wait() })
         steps.admission = VMLifecycleAdmission(limit: 1)
         let limited = steps
@@ -512,7 +532,7 @@ struct ContainerLifecycleTests {
         }
         try #require(try await pollUntil(timeoutSeconds: 30) { await limited.admission.queued == 1 })
         #expect(await !restarts.consumeExplicitlyStopped(id: id))
-        await hang.open()
+        hang.open()
         _ = try await restarting.value
         try await stopping.value
         #expect(await restarts.consumeExplicitlyStopped(id: id), "or the restart policy restarts it")
@@ -524,6 +544,7 @@ struct ContainerLifecycleTests {
         let id = "gate-restart-during-stop-\(status)"
         let container = try FakeAppleContainer(id, status: status)
         let stop = Latch()
+        defer { stop.open() }
         let stopping = Task {
             await ContainerLifecycleGate.shared.stopping(id: id) {
                 await stop.wait()
@@ -537,7 +558,7 @@ struct ContainerLifecycleTests {
             }
         }
         try await Task.sleep(nanoseconds: 200_000_000)
-        await stop.open()
+        stop.open()
         await stopping.value
         #expect(try await restarting.value == restarts.currentGeneration(id: id))
         #expect(await container.get().status == .running)
@@ -585,6 +606,7 @@ struct ContainerLifecycleTests {
         let id = "gate-hung"
         let container = try FakeAppleContainer(id)
         let hang = Latch()
+        defer { hang.open() }
         let hung = Task { try await start(id, container.steps(onStart: { await hang.wait() })) }
         try await reachable(hang)
         // More starts than there are slots wait for the gate.
@@ -595,12 +617,14 @@ struct ContainerLifecycleTests {
         let others = Task {
             await ContainerLifecycleGate.shared.stopping(id: id) { await passed.add("stop") }
             let other = try FakeAppleContainer("gate-hung-other")
-            try await start("gate-hung-other", other.steps())
+            var steps = other.steps()
+            steps.admission = container.admission
+            try await start("gate-hung-other", steps)
             await passed.add("start")
             await other.stop()
         }
         #expect(try await pollUntil(timeoutSeconds: 30) { await passed.values == ["stop", "start"] })
-        await hang.open()
+        hang.open()
         _ = try await hung.value
         for task in queued { #expect(try await task.value == .alreadyRunning) }
         try await others.value
@@ -612,6 +636,7 @@ struct ContainerLifecycleTests {
         let id = "gate-wait-during-restart"
         let container = try FakeAppleContainer(id)
         let late = Latch()
+        defer { late.open() }
         try await start(id, container.steps(code: 143, onExit: { await late.wait() }))
         let snapshot = await container.get()
         let baseline = await codes.waitBaseline(id: id, nextExit: false)
@@ -625,7 +650,7 @@ struct ContainerLifecycleTests {
             await container.stop()
         }
         // Later than the restart waits for it (2s).
-        await late.open()
+        late.open()
         #expect(await waiting.value.StatusCode == 143)
         await container.stop()
         #expect(await codes.waitForCode(id: id) == 7)
@@ -636,6 +661,7 @@ struct ContainerLifecycleTests {
         let id = "gate-late-code-\(fails)"
         let container = try FakeAppleContainer(id)
         let late = Latch()
+        defer { late.open() }
         try await start(id, container.steps(code: 143, onExit: { await late.wait() }))
         let waiter = try await awaitCode(id)
         let restarting = Task {
@@ -647,7 +673,7 @@ struct ContainerLifecycleTests {
         try await reachable(late)
         try await Task.sleep(nanoseconds: 300_000_000)
         #expect(await container.launches == 1)
-        await late.open()
+        late.open()
         if fails {
             await #expect(throws: ClientContainerError.self) { try await restarting.value }
         } else {
@@ -664,8 +690,9 @@ struct ContainerLifecycleTests {
         let container = try FakeAppleContainer(id)
         let removed = Latch()
         let slot = Latch()
+        defer { slot.open() }
         var steps = container.steps()
-        steps.lookup = { await removed.reached ? nil : await container.get() }
+        steps.lookup = { removed.reached ? nil : await container.get() }
         steps.admission = VMLifecycleAdmission(limit: 1)
         let limited = steps
         let holding = Task { try await limited.admission.withSlot { await slot.wait() } }
@@ -673,9 +700,9 @@ struct ContainerLifecycleTests {
         let starting = Task { try await start(id, limited) }
         try #require(try await pollUntil(timeoutSeconds: 30) { await limited.admission.queued == 1 })
         // `docker rm`, while the start waits.
-        await removed.open()
+        removed.open()
         await removed.wait()
-        await slot.open()
+        slot.open()
         try await holding.value
         await #expect(throws: ClientContainerError.self) { try await starting.value }
         #expect(await container.launches == 0)
@@ -691,6 +718,7 @@ struct ContainerLifecycleTests {
         let other = try created("2")
         let replacement = Latch()
         let slot = Latch()
+        defer { slot.open() }
         let rebuilt = Recorded<String>()
         let admission = VMLifecycleAdmission(limit: 1)
         let holding = Task { try await admission.withSlot { await slot.wait() } }
@@ -698,15 +726,15 @@ struct ContainerLifecycleTests {
         let rebuilding = Task {
             try await ClientContainerService.withStoppedContainer(
                 id: "web", hexId: DockerContainerID.hexId(for: original), admission: admission,
-                lookup: { await replacement.reached ? other : original }
+                lookup: { replacement.reached ? other : original }
             ) { await rebuilt.add(DockerContainerID.hexId(for: $0)) }
         }
         try #require(try await pollUntil(timeoutSeconds: 30) { await admission.queued == 1 })
         if replaced {
-            await replacement.open()
+            replacement.open()
             await replacement.wait()
         }
-        await slot.open()
+        slot.open()
         try await holding.value
         if replaced {
             await #expect(throws: ClientContainerError.self) { try await rebuilding.value }
@@ -721,9 +749,9 @@ struct ContainerLifecycleTests {
         let id = "gate-removed-during-restart-stop"
         let container = try FakeAppleContainer(id, status: .running)
         let removed = Latch()
-        await removed.open()
+        removed.open()
         var steps = container.steps()
-        steps.lookup = { await removed.reached ? nil : await container.get() }
+        steps.lookup = { removed.reached ? nil : await container.get() }
         let looking = steps
         let error = await #expect(throws: ClientContainerError.self) {
             try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: looking) { _ in
@@ -744,8 +772,9 @@ struct ContainerLifecycleTests {
         let container = try FakeAppleContainer(id, status: .running)
         let removed = Latch()
         let slot = Latch()
+        defer { slot.open() }
         var steps = container.steps()
-        steps.lookup = { await removed.reached ? nil : await container.get() }
+        steps.lookup = { removed.reached ? nil : await container.get() }
         steps.admission = VMLifecycleAdmission(limit: 1)
         let limited = steps
         let holding = Task { try await limited.admission.withSlot { await slot.wait() } }
@@ -755,9 +784,9 @@ struct ContainerLifecycleTests {
         }
         try #require(try await pollUntil(timeoutSeconds: 30) { await limited.admission.queued == 1 })
         // `docker rm`, while the restart waits.
-        await removed.open()
+        removed.open()
         await removed.wait()
-        await slot.open()
+        slot.open()
         try await holding.value
         await #expect(throws: ClientContainerError.self) { try await restarting.value }
         #expect(await container.get().status == .running, "or it stopped the container that took the name")
@@ -772,12 +801,13 @@ struct ContainerLifecycleTests {
             startError: ContainerizationError(.internalError, message: "failed to find target executable nope"),
             onStart: { await container.beginStopping() })
         let hang = Latch()
+        defer { hang.open() }
         var hanging = failing
         hanging.beforeStart = { _ in await hang.wait() }
         let failed = Task { try await start(id, hanging) }
         try await reachable(hang)
         let next = Task { try await start(id, container.steps()) }
-        await hang.open()
+        hang.open()
         try await Task.sleep(nanoseconds: 300_000_000)
         #expect(await codes.get(id: id) == nil, "still stopping")
         let waiter = try await awaitCode(id)
@@ -833,6 +863,7 @@ struct ContainerLifecycleTests {
         await restarts.restoreAttempts(id: id, count: 3)
         let container = try FakeAppleContainer(id, status: .running)
         let stop = Latch()
+        defer { stop.open() }
         let stopTask = Task {
             if stopping { await ContainerLifecycleGate.shared.stopping(id: id) { await stop.wait() } }
         }
@@ -845,7 +876,7 @@ struct ContainerLifecycleTests {
         #expect(await store.lifecycle(id: "\(id)-hex")?.manuallyStopped == stopping)
         #expect(await restarts.count(id: id) == (stopping ? 3 : 0))
         #expect(await container.launches == 0)
-        await stop.open()
+        stop.open()
         await stopTask.value
         await container.stop()
         await store.remove(id: "\(id)-hex")
