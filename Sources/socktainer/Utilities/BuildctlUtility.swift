@@ -162,8 +162,13 @@ enum BuildctlUtility {
             arguments.append(contentsOf: ["--keep-duration", keepDuration])
         }
 
-        for filter in toBuildkitFilters(request.filters) {
-            arguments.append(contentsOf: ["--filter", filter])
+        // One --filter holding every term: buildctl combines the comma-separated terms of a filter
+        // with AND, but separate --filter arguments with OR. Docker's filters all have to match
+        // (moby joins them the same way), so a term per argument would prune every record
+        // matching any one of them.
+        let filterTerms = toBuildkitFilters(request.filters)
+        if !filterTerms.isEmpty {
+            arguments.append(contentsOf: ["--filter", filterTerms.joined(separator: ",")])
         }
 
         return Command(executable: executable, arguments: arguments)
@@ -215,7 +220,8 @@ enum BuildctlUtility {
     private static func toBuildkitFilters(_ filters: [String: [String]]) -> [String] {
         var result: [String] = []
 
-        for (key, values) in filters {
+        // Sorted: the command line must not depend on dictionary order.
+        for (key, values) in filters.sorted(by: { $0.key < $1.key }) {
             guard key != "until" else {
                 continue
             }
