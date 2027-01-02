@@ -1,4 +1,5 @@
 import ContainerAPIClient
+import ContainerResource
 import Foundation
 import Vapor
 
@@ -93,6 +94,17 @@ struct ContainerArchiveRoute: RouteCollection {
     }
 
     /// PUT /containers/{id}/archive - Extract an archive of files or folders to a directory in a container
+    /// Whether `path` lies on the root filesystem of a container created read-only, and not
+    /// under one of its mounts, which stay writable.
+    static func isOnReadOnlyRootfs(_ path: String, in container: ContainerSnapshot) -> Bool {
+        guard container.configuration.readOnly else { return false }
+        let target = path.hasSuffix("/") ? path : path + "/"
+        return !container.configuration.mounts.contains { mount in
+            let destination = mount.destination.hasSuffix("/") ? mount.destination : mount.destination + "/"
+            return target.hasPrefix(destination)
+        }
+    }
+
     static func putHandler(
         containerClient: ClientContainerProtocol,
         archiveClient: ClientArchiveProtocol
@@ -107,6 +119,10 @@ struct ContainerArchiveRoute: RouteCollection {
             // Verify container exists
             guard let container = try await containerClient.getContainer(id: id) else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
+            }
+            if Self.isOnReadOnlyRootfs(query.path, in: container) {
+                // moby's wording (errdefs.InvalidParameter): refused up front rather than failing mid-extraction with a 500.
+                throw Abort(.badRequest, reason: "container rootfs is marked read-only")
             }
 
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

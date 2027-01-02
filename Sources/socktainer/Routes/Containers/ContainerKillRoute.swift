@@ -24,6 +24,11 @@ extension ContainerKillRoute {
             }
 
             let signal = query.signal ?? nil
+            // Like moby, before anything else: an unknown signal is the client's mistake (400),
+            // not a failure to deliver it (500).
+            if let signal, !isValidSignal(signal) {
+                throw Abort(.badRequest, reason: "invalid signal: \(signal)")
+            }
             let snapshot = try? await client.getContainer(id: containerId)
 
             do {
