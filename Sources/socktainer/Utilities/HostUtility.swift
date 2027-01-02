@@ -104,6 +104,23 @@ public func discoverContainerCLIPath() -> String? {
     return nil
 }
 
+/// Whether `signal` names a Linux signal: a number, or a name with or without `SIG`
+/// (`KILL`, `SIGWINCH`, `RTMIN+3`). Wider than `parseSignal`, which only maps the common ones.
+public func isValidSignal(_ signal: String) -> Bool {
+    if let number = Int(signal) { return (1...64).contains(number) }
+    let upper = signal.uppercased()
+    let name = upper.hasPrefix("SIG") ? String(upper.dropFirst(3)) : upper
+    if linuxSignalNames.contains(name) { return true }
+    // Real-time signals: RTMIN, RTMIN+n, RTMAX, RTMAX-n.
+    return name.range(of: #"^RT(MIN(\+\d{1,2})?|MAX(-\d{1,2})?)$"#, options: .regularExpression) != nil
+}
+
+private let linuxSignalNames: Set<String> = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM",
+    "STKFLT", "CHLD", "CLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO",
+    "POLL", "PWR", "SYS",
+]
+
 public func parseSignal(_ signal: String) throws -> Int32 {
     let signalUpper = signal.uppercased()
     switch signalUpper {

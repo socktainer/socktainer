@@ -18,6 +18,17 @@ struct RESTImageTagQuery: Vapor.Content {
 }
 
 extension ImageTagRoute {
+    /// The store reference for `repo[:tag]`. A name that is not a valid reference is the
+    /// client's mistake: 400 with moby's wording, not a 500.
+    static func targetReference(repo: String, tag: String?, systemConfig: ContainerSystemConfig) throws -> String {
+        let name = (tag?.isEmpty == false) ? "\(repo):\(tag!)" : repo
+        do {
+            return try ClientImage.normalizeReference(name, containerSystemConfig: systemConfig)
+        } catch {
+            throw Abort(.badRequest, reason: "invalid reference format: \(name)")
+        }
+    }
+
     static func handler(_ req: Request, systemConfig: ContainerSystemConfig) async throws -> Response {
         guard let sourceImageName = req.parameters.get("name") else {
             throw Abort(.badRequest, reason: "Missing image name parameter")
@@ -29,12 +40,7 @@ extension ImageTagRoute {
             throw Abort(.badRequest, reason: "repo parameter is required")
         }
 
-        let targetReference = try {
-            if let tag = query.tag, !tag.isEmpty {
-                return try ClientImage.normalizeReference("\(repo):\(tag)", containerSystemConfig: systemConfig)
-            }
-            return try ClientImage.normalizeReference(repo, containerSystemConfig: systemConfig)
-        }()
+        let targetReference = try Self.targetReference(repo: repo, tag: query.tag, systemConfig: systemConfig)
 
         let sourceImage: ClientImage
         do {

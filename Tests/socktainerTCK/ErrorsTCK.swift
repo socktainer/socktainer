@@ -38,18 +38,10 @@ struct ErrorsTCK {
         ("ERR-028", .POST, "/networks/{id}/disconnect", [:], ["Container": "tck-none"]),
         ("ERR-029", .DELETE, "/volumes/{name}", [:], nil),
     ]
-    /// Socktainer answers that are not a 404 yet.
-    static let knownIssues: [String: String] = [
-        "ERR-002": "#627 the unsupported-operation stubs answer 500 before looking the container up",
-        "ERR-011": "#627 the unsupported-operation stubs answer 500 before looking the container up",
-        "ERR-012": "#627 the unsupported-operation stubs answer 500 before looking the container up",
-        "ERR-026": "#627 deleting an unknown network answers 500",
-    ]
-
     @Test func unknownResourceIsNotFound() async throws {
         for row in Self.notFound {
             try await TCK.check(
-                row.id, row.method, row.pattern, "tck-none", query: row.query, json: row.json, expect: 404, knownIssue: Self.knownIssues[row.id]
+                row.id, row.method, row.pattern, "tck-none", query: row.query, json: row.json, expect: 404
             ) { $0["message"].string != nil || row.pattern.hasSuffix("/attach") }  // attach answers in plain text
         }
     }
@@ -60,7 +52,7 @@ struct ErrorsTCK {
             _ = try await TCK.request(.POST, "/containers/\(id)/start")
             let message = { (reply: TCK.Reply) in reply["message"].string != nil }
             try await TCK.check(
-                "ERR-040", .POST, "/containers/{id}/kill", id, query: ["signal": "TCKBOGUS"], expect: 400, knownIssue: "#627 an invalid signal answers 500", verify: message)
+                "ERR-040", .POST, "/containers/{id}/kill", id, query: ["signal": "TCKBOGUS"], expect: 400, verify: message)
             try await TCK.check(
                 "ERR-041", .POST, "/containers/{id}/wait", id, query: ["condition": "tck-bogus"], streamSeconds: 5, expect: 400,
                 knownIssue: "#628 an invalid wait condition is not refused: the call waits", verify: message)
@@ -86,7 +78,7 @@ struct ErrorsTCK {
             _ = try await TCK.request(.POST, "/containers/\(readOnly)/start")
             try await TCK.check(
                 "ERR-062", .PUT, "/containers/{id}/archive", readOnly, query: ["path": "/tmp"], body: file, contentType: "application/x-tar",
-                expect: 400, knownIssue: "#627 an upload into a read-only container answers 500", verify: message)
+                expect: 400, verify: message)
 
             try await TCK.check(
                 "ERR-063", .POST, "/build", query: ["buildargs": "{not json"], body: file, contentType: "application/x-tar", expect: 400,
@@ -95,8 +87,7 @@ struct ErrorsTCK {
                 "ERR-064", .GET, "/events", query: ["since": "not-a-time"], streamSeconds: 4, expect: 400,
                 knownIssue: "#622 an invalid since on /events is not refused", verify: message)
             try await TCK.check(
-                "ERR-065", .POST, "/images/{name}/tag", TCK.image, query: ["repo": "INVALID..NAME", "tag": "v1"], expect: 400,
-                knownIssue: "#627 an invalid repository name on tag answers 500", verify: message)
+                "ERR-065", .POST, "/images/{name}/tag", TCK.image, query: ["repo": "INVALID..NAME", "tag": "v1"], expect: 400, verify: message)
             try await TCK.check(
                 "ERR-066", .POST, "/networks/create",
                 json: ["Name": TCK.name(), "Labels": TCK.labels, "IPAM": ["Config": [["Subnet": "not-a-subnet"]]]], expect: 400, verify: message)
@@ -148,7 +139,7 @@ struct ErrorsTCK {
             let user = try await TCK.create(trash, ["Image": built, "Cmd": ["sleep", "300"]])
             _ = try await TCK.request(.POST, "/containers/\(user)/start")
             try await TCK.check(
-                "ERR-052", .DELETE, "/images/{name}", built, expect: 409, knownIssue: "#621 an image a running container uses can be deleted",
+                "ERR-052", .DELETE, "/images/{name}", built, expect: 409,
                 verify: message)
 
             // An exec runs once.
@@ -165,7 +156,7 @@ struct ErrorsTCK {
             let member = try await TCK.create(trash, ["Cmd": ["sleep", "300"], "HostConfig": ["NetworkMode": network]])
             _ = try await TCK.request(.POST, "/containers/\(member)/start")
             try await TCK.check(
-                "ERR-054", .DELETE, "/networks/{id}", network, expect: 403, knownIssue: "#627 deleting a network in use answers 500", verify: message)
+                "ERR-054", .DELETE, "/networks/{id}", network, expect: 403, verify: message)
         }
     }
 }
