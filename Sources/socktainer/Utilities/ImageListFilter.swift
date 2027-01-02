@@ -49,7 +49,7 @@ enum ImageListFilter {
     /// Strips the default registry/namespace docker hides in familiar output:
     /// `docker.io/library/alpine:latest` -> `alpine:latest`,
     /// `docker.io/user/app:1` -> `user/app:1`. Other registries are unchanged.
-    private static func familiarize(_ reference: String) -> String {
+    static func familiarize(_ reference: String) -> String {
         for prefix in ["docker.io/library/", "docker.io/"] where reference.hasPrefix(prefix) {
             return String(reference.dropFirst(prefix.count))
         }

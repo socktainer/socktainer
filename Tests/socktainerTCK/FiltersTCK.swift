@@ -105,8 +105,7 @@ struct FiltersTCK {
                 ("FLT-025", ["before": [built]], [tag], [built]),
                 ("FLT-026", ["until": ["1m"]], [], [built]),  // made seconds ago
             ]
-            let known = Dictionary(uniqueKeysWithValues: ["FLT-024", "FLT-025", "FLT-026"].map { ($0, "#624 the since, before and until image filters are not applied") })
-            try await Self.run(rows, "/images/json", knownIssues: known) { $0.json.array.flatMap { $0["RepoTags"].array.compactMap(\.string) } }
+            try await Self.run(rows, "/images/json") { $0.json.array.flatMap { $0["RepoTags"].array.compactMap(\.string) } }
         }
     }
 

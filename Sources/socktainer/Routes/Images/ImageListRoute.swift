@@ -70,7 +70,8 @@ extension ImageListRoute {
             // and image-summary work below, at the cost of a second (cheap,
             // no-op-on-empty-input) filter pass once the real summaries exist.
             let filters = try DockerImageFilterUtility.parseImageListFilters(filterParam: query.filters, logger: req.logger)
-            _ = try ImageListRoute.applyFilters([], filters: filters)
+            // (`before` and `since` name an image, which only the real listing can look up.)
+            _ = try ImageListRoute.applyFilters([], filters: filters, resolvingReferenceImages: false)
             guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
                 throw Abort(.internalServerError, reason: "Apple Container application support URL is not configured")
             }
@@ -204,6 +205,7 @@ extension ImageListRoute {
     static func applyFilters(
         _ summaries: [RESTImageSummary],
         filters: [String: [String]],
+        resolvingReferenceImages: Bool = true,
         configLabels: (RESTImageSummary) -> [[String: String]] = { [$0.Labels] }
     ) throws -> [RESTImageSummary] {
         var result = summaries
@@ -251,6 +253,39 @@ extension ImageListRoute {
                 }
             }
         }
+        // `before` and `since` compare creation times with a reference image, looked up among
+        // all the images (not what the other filters left); `until` with a time. Like moby.
+        for (key, keeps) in [("before", { (created: Int, reference: Int) in created < reference }), ("since", { $0 > $1 })] {
+            for value in (resolvingReferenceImages ? filters[key] : nil) ?? [] {
+                guard let reference = Self.image(named: value, in: summaries) else {
+                    throw Abort(.notFound, reason: "No such image: \(value)")
+                }
+                result = result.filter { keeps($0.Created, reference.Created) }
+            }
+        }
+        for value in filters["until"] ?? [] {
+            guard let until = DockerBuildFilterUtility.parseUntilFilter(value) else {
+                throw Abort(.badRequest, reason: "invalid filter 'until=\(value)'")
+            }
+            result = result.filter { Double($0.Created) < until.timeIntervalSince1970 }
+        }
         return result
+    }
+
+    /// The image `name` designates: one of its tags, in short or long form, or its id, in full
+    /// or by a prefix of four hex digits or more.
+    static func image(named name: String, in summaries: [RESTImageSummary]) -> RESTImageSummary? {
+        let wanted = ImageListFilter.familiarize(name)
+        let byTag = summaries.first { image in
+            image.RepoTags.contains { tag in
+                let familiar = ImageListFilter.familiarize(tag)
+                return familiar == wanted || familiar == wanted + ":latest"
+            }
+        }
+        if let byTag { return byTag }
+        let explicit = name.hasPrefix("sha256:")
+        let id = explicit ? String(name.dropFirst(7)) : name
+        guard !id.isEmpty, explicit || id.count >= 4, id.allSatisfy(\.isHexDigit) else { return nil }
+        return summaries.first { $0.Id.replacingOccurrences(of: "sha256:", with: "").hasPrefix(id) }
     }
 }

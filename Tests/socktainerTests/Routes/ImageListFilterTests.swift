@@ -313,6 +313,57 @@ struct ImageListFilterTests {
         #expect(!DockerImageFilterUtility.isJSONBool(json["e"]!))
     }
 
+    // MARK: - since, before, until (issue #624)
+
+    private static func dated(_ tag: String, created: Int) -> RESTImageSummary {
+        RESTImageSummary(
+            Id: "sha256:\(String(repeating: "a", count: 8))\(created)", ParentId: "", RepoTags: [tag], RepoDigests: [], Created: created, Size: 0,
+            SharedSize: -1, Labels: [:], Containers: 0, Manifests: nil, Descriptor: nil)
+    }
+    private static let timeline = [
+        dated("docker.io/library/old:v1", created: 1000), dated("docker.io/library/mid:latest", created: 2000),
+        dated("quay.io/team/new:v1", created: 3000),
+    ]
+    private func tags(_ filters: [String: [String]]) throws -> [String] {
+        try ImageListRoute.applyFilters(Self.timeline, filters: filters).flatMap(\.RepoTags)
+    }
+
+    @Test("since keeps the images created after the reference image")
+    func since() throws {
+        #expect(try tags(["since": ["mid"]]) == ["quay.io/team/new:v1"])
+        #expect(try tags(["since": ["old:v1"]]) == ["docker.io/library/mid:latest", "quay.io/team/new:v1"])
+        #expect(try tags(["since": ["quay.io/team/new:v1"]]).isEmpty)
+    }
+
+    @Test("before keeps the images created before the reference image")
+    func before() throws {
+        #expect(try tags(["before": ["docker.io/library/mid:latest"]]) == ["docker.io/library/old:v1"])
+        #expect(try tags(["before": ["old:v1"]]).isEmpty)
+        // The reference may be an image id, and is looked up whatever the other filters keep.
+        #expect(try tags(["before": ["sha256:aaaaaaaa3000"], "reference": ["old*"]]) == ["docker.io/library/old:v1"])
+        #expect(try tags(["before": ["aaaaaaaa3000"], "since": ["old:v1"]]) == ["docker.io/library/mid:latest"])
+    }
+
+    @Test("an unknown reference image is not found")
+    func unknownReferenceImage() {
+        #expect(throws: Abort.self) { try ImageListRoute.applyFilters(Self.timeline, filters: ["since": ["tck-none"]]) }
+        do {
+            _ = try ImageListRoute.applyFilters(Self.timeline, filters: ["before": ["tck-none"]])
+        } catch let abort as Abort {
+            #expect(abort.status == .notFound)
+        } catch {
+            Issue.record("expected an Abort")
+        }
+    }
+
+    @Test("until keeps the images created before a time")
+    func until() throws {
+        #expect(try tags(["until": ["2500"]]) == ["docker.io/library/old:v1", "docker.io/library/mid:latest"])
+        #expect(try tags(["until": ["1h"]]).count == 3, "all three are decades older than an hour ago")
+        #expect(try tags(["until": ["500"]]).isEmpty)
+        #expect(throws: Abort.self) { try ImageListRoute.applyFilters(Self.timeline, filters: ["until": ["not-a-time"]]) }
+    }
+
     // MARK: - Helpers
 
     private static func summary(repoTags: [String], labels: [String: String] = [:]) -> RESTImageSummary {
