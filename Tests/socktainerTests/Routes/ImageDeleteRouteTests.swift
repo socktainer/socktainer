@@ -162,6 +162,54 @@ struct ImageDeleteRouteTests {
         #expect(store.deleteCalls.isEmpty, "no reference may be removed on conflict")
     }
 
+    // MARK: - An image a running container uses (issue #621)
+
+    @Test("deleting the last reference of an image a running container uses is refused")
+    func lastReferenceUnderRunningContainerConflicts() async throws {
+        let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1")
+        do {
+            _ = try await ClientImageService.delete(
+                id: "test:v1", containerSystemConfig: ContainerSystemConfig(), imageStore: store,
+                runningContainersUsing: { reference, digest in
+                    #expect(reference == "docker.io/library/test:v1" && digest == store.digest)
+                    return ["container-1"]
+                })
+            Issue.record("expected ClientImageError.usedByRunningContainer")
+        } catch ClientImageError.usedByRunningContainer(let id, let container) {
+            #expect(id == "test:v1" && container == "container-1")
+        }
+        #expect(store.deleteCalls.isEmpty, "the image must be left in place")
+    }
+
+    @Test("removing one of several references is an untag, allowed under a running container")
+    func untagUnderRunningContainerIsAllowed() async throws {
+        let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1", otherRefs: ["docker.io/library/test:latest"])
+        let result = try await ClientImageService.delete(
+            id: "test:v1", containerSystemConfig: ContainerSystemConfig(), imageStore: store, runningContainersUsing: { _, _ in ["container-1"] })
+        #expect(store.deleteCalls == ["docker.io/library/test:v1"])
+        #expect(result.deletedDigest == nil)
+    }
+
+    @Test("an image no running container uses is deleted")
+    func unusedImageIsDeleted() async throws {
+        let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1")
+        let result = try await ClientImageService.delete(
+            id: "test:v1", containerSystemConfig: ContainerSystemConfig(), imageStore: store, runningContainersUsing: { _, _ in [] })
+        #expect(store.deleteCalls == ["docker.io/library/test:v1"])
+        #expect(result.deletedDigest == store.digest)
+    }
+
+    @Test("a failed container lookup does not delete the image")
+    func containerLookupFailureDoesNotDelete() async throws {
+        let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1")
+        await #expect(throws: (any Error).self) {
+            _ = try await ClientImageService.delete(
+                id: "test:v1", containerSystemConfig: ContainerSystemConfig(), imageStore: store,
+                runningContainersUsing: { _, _ in throw NSError(domain: "ListFailed", code: 1) })
+        }
+        #expect(store.deleteCalls.isEmpty)
+    }
+
     @Test("delete by image ID does not delete when the reference lookup fails")
     func deleteByIDPropagatesRefsFailure() async throws {
         let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1")
