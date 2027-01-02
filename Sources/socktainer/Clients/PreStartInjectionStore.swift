@@ -1,4 +1,5 @@
 import ContainerResource
+import Darwin.membership
 import Foundation
 import Logging
 
@@ -71,6 +72,7 @@ actor PreStartInjectionStore {
             } catch {
                 logger.error("Could not make \(staging.path) owner-only: \(error)")
             }
+            grantReadToStagedFiles(in: staging)
         }
         let url = storageDirectory.appendingPathComponent("socktainer-prestart-create-options.json")
         autoRemoveURL = url
@@ -218,27 +220,90 @@ actor PreStartInjectionStore {
             owners[containerId] = hexId
         }
         let destination = stagedFileURL(root: root, guestPath: guestPath)
+        var files = try pending(containerId: containerId).filter { $0.guestPath != guestPath }
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Staged into place only once the copy is on disk: removing the previous
         // file first would lose an upload the container had already accepted if
         // the copy then failed.
         let incoming = destination.appendingPathExtension("incoming-\(UUID().uuidString)")
-        try FileManager.default.copyItem(at: source, to: incoming)
         do {
+            try FileManager.default.copyItem(at: source, to: incoming)
             try FileManager.default.setAttributes(
                 [.posixPermissions: NSNumber(value: mode & 0o777)], ofItemAtPath: incoming.path)
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: incoming)
+            grantRead(to: incoming.path)
+            // Not replaceItemAt: it fails on an unreadable destination, and keeps its mode and ACL.
+            var renamed = rename(incoming.path, destination.path)
+            if renamed != 0, errno == EISDIR, !destination.pathComponents.contains("..") {
+                // An earlier copy to a path below this one failed.
+                removeEmptyDirectories(at: destination)
+                renamed = rename(incoming.path, destination.path)
+            }
+            guard renamed == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         } catch {
             try? FileManager.default.removeItem(at: incoming)
             throw error
         }
 
-        var files = try pending(containerId: containerId).filter { $0.guestPath != guestPath }
         files.append(StagedFile(guestPath: guestPath, hostPath: destination.path))
         if let manifest = manifestURL(containerId) {
             try JSONEncoder().encode(files).write(to: manifest)
         }
+    }
+
+    /// Removes the directory and those in it, except where there is a file.
+    private func removeEmptyDirectories(at url: URL) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [] {
+            removeEmptyDirectories(at: url.appendingPathComponent(name))
+        }
+        rmdir(url.path)
+    }
+
+    /// For files staged by a version that did not grant read access: once each, as a container
+    /// that kept running may use them.
+    private func grantReadToStagedFiles(in staging: URL) {
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [] {
+            for file in (try? pending(containerId: id)) ?? [] {
+                grantRead(to: file.hostPath)
+            }
+        }
+    }
+
+    /// Lets this user read the file whatever its mode, which the guest sees and may change, for
+    /// exports. Set before the file is in use: `lstat` and `unlink` fail with ERANGE while an
+    /// ACL changes. One that has the grant is left alone.
+    private func grantRead(to path: String) {
+        var acl: acl_t? = acl_init(1)
+        defer { if let acl { acl_free(UnsafeMutableRawPointer(acl)) } }
+        var entry: acl_entry_t?
+        var user = UUID().uuid
+        // Read data alone does not let clonefile(2) through.
+        let permissions = [ACL_READ_DATA, ACL_READ_ATTRIBUTES, ACL_READ_EXTATTRIBUTES, ACL_READ_SECURITY]
+            .reduce(acl_permset_mask_t(0)) { $0 | acl_permset_mask_t($1.rawValue) }
+        let granted =
+            acl != nil && acl_create_entry(&acl, &entry) == 0
+            && acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0
+            && mbr_uid_to_uuid(geteuid(), &user) == 0
+            && acl_set_qualifier(entry, &user) == 0
+            && acl_set_permset_mask_np(entry, permissions) == 0
+            && (Self.hasACL(path, acl) || acl_set_link_np(path, ACL_TYPE_EXTENDED, acl) == 0)
+        if !granted {
+            // Only an export of a file without an owner read bit needs it.
+            logger.warning("Could not grant read access to \(path): \(String(cString: strerror(errno)))")
+        }
+    }
+
+    private static func hasACL(_ path: String, _ acl: acl_t?) -> Bool {
+        func text(_ acl: acl_t?) -> String? {
+            guard let acl, let text = acl_to_text(acl, nil) else { return nil }
+            defer { acl_free(text) }
+            return String(cString: text)
+        }
+        guard let current = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(current)) }
+        return text(current) == text(acl)
     }
 
     /// Where a staged file is kept: under the container's root, at its guest path.

@@ -87,6 +87,62 @@ struct PreStartInjectionStoreTests {
         #expect(String(decoding: contents, as: UTF8.self) == "two")
     }
 
+    @Test("a file staged without a read grant gets one at startup, once", arguments: [nil, "everyone allow readattr"])
+    func startupGrantsRead(otherACL: String?) async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("hidden".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "c1", guestPath: "/etc/k", source: source, mode: 0o644)
+        let file = try #require(try await store.pending(containerId: "c1").first).hostPath
+        for arguments in [["-N"], otherACL.map { ["+a", $0] }].compactMap({ $0 }) {
+            let chmod = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: arguments + [file])
+            chmod.waitUntilExit()
+            try #require(chmod.terminationStatus == 0)
+        }
+        func changeTime() throws -> [Int] {
+            var info = stat()
+            try #require(lstat(file, &info) == 0)
+            return [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+        }
+
+        await PreStartInjectionStore().configure(storageDirectory: storage, logger: Logger(label: "test"))
+
+        // As a guest may do later.
+        try #require(chmod(file, 0) == 0)
+        #expect(access(file, R_OK) == 0)
+        let granted = try changeTime()
+        await PreStartInjectionStore().configure(storageDirectory: storage, logger: Logger(label: "test"))
+        #expect(try changeTime() == granted)
+    }
+
+    @Test("a file can be staged where a failed copy left a directory, but not over staged files")
+    func stageOverDirectory() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("tool".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        await #expect(throws: (any Error).self) {
+            try await store.stage(
+                containerId: "c1", guestPath: "/opt/tool/d/cfg", source: storage.appendingPathComponent("missing"), mode: 0o644)
+        }
+
+        try await store.stage(containerId: "c1", guestPath: "/opt/tool", source: source, mode: 0o644)
+        #expect(try await store.pending(containerId: "c1").map(\.guestPath) == ["/opt/tool"])
+
+        try await store.stage(containerId: "c1", guestPath: "/etc/d/a", source: source, mode: 0o644)
+        await #expect(throws: (any Error).self) {
+            try await store.stage(containerId: "c1", guestPath: "/etc/d", source: source, mode: 0o644)
+        }
+        let staged = try await store.pending(containerId: "c1")
+        #expect(staged.map(\.guestPath) == ["/opt/tool", "/etc/d/a"])
+        #expect(staged.allSatisfy { FileManager.default.fileExists(atPath: $0.hostPath) })
+    }
+
     @Test("an unreadable manifest is reported, not read as nothing staged")
     func unreadableManifestThrows() async throws {
         let storage = temporaryStorage()

@@ -1,5 +1,4 @@
 import ContainerizationArchive
-import Darwin.membership
 import Foundation
 import Logging
 
@@ -12,9 +11,6 @@ import Logging
 enum StagedCopyArchive {
     private static let chunkSize = 1 << 20
     private static let log = Logger(label: "socktainer.archive")
-    /// Serializes snapshots and `status`: concurrent exports of one container would otherwise
-    /// restore each other's ACL grants, and a copy or lstat of a file whose ACL changes fails.
-    private static let snapshotLock = NSLock()
 
     /// One entry to add, with its path relative to the rootfs root.
     struct Entry {
@@ -177,10 +173,7 @@ enum StagedCopyArchive {
         return Entry(path: path, kind: kind, permissions: info.st_mode & 0o7777, modificationDate: date)
     }
 
-    /// `lstat`, which fails with ERANGE while a concurrent export changes the file's ACL.
     private static func status(_ path: String) throws -> stat {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
         var info = stat()
         guard lstat(path, &info) == 0 else {
             throw ArchiveUtilityError.entryReadFailed("\(path): \(String(cString: strerror(errno)))")
@@ -285,79 +278,26 @@ enum StagedCopyArchive {
     /// first start a staged file is mounted into the guest, which may rewrite it while
     /// it is read; the copy keeps the size in the entry's header. A clone where the
     /// volume allows, a copy of the data elsewhere. Nil when `file` is gone.
+    /// Never changes `file` or its directory: a start, `docker cp` or delete may be using
+    /// it. `PreStartInjectionStore` grants read access when it stages a file.
     private static func snapshot(of file: URL) throws -> URL? {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        let directory = try FileManager.default.url(
-            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: file, create: true)
+        // Not an itemReplacementDirectory, which is made next to `file`.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("staged-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let copy = directory.appendingPathComponent(file.lastPathComponent)
-        // Data and mode only: copying the ACL or xattrs, as COPYFILE_CLONE does when it
-        // falls back to a copy, can fail (ERANGE) on an ACL our grant has just changed.
-        func clone() -> Int32 {
-            if clonefile(file.path, copy.path, UInt32(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) == 0 { return 0 }
-            guard errno == ENOTSUP || errno == EXDEV else { return errno }
-            return copyfile(file.path, copy.path, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 ? 0 : errno
+        var copied = clonefile(file.path, copy.path, UInt32(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) == 0
+        if !copied, errno == ENOTSUP || errno == EXDEV {
+            copied = copyfile(file.path, copy.path, nil, copyfile_flags_t(COPYFILE_DATA)) == 0
         }
-        var code = clone()
-        if code == EACCES {
-            // No owner read bit, as `docker cp` of a mode 000 file leaves it. The failed
-            // copy may leave a partial file behind.
-            do {
-                code = try withReadAccess(to: file.path) {
-                    try? FileManager.default.removeItem(at: copy)
-                    return clone()
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: directory)
-                throw error
-            }
-        }
-        // The clone keeps the mode but not the ACL grant.
-        if code == 0, chmod(copy.path, 0o600) != 0 { code = errno }
-        guard code == 0 else {
+        // The clone has the mode, which may not let us read it.
+        guard copied, chmod(copy.path, 0o600) == 0 else {
+            let code = errno
             try? FileManager.default.removeItem(at: directory)
             if code == ENOENT { return nil }
             throw ArchiveUtilityError.entryReadFailed("\(file.path): \(String(cString: strerror(code)))")
         }
         return copy
-    }
-
-    /// Runs `body` with an ACL entry that lets this process read `path`, then puts
-    /// back the ACL `path` had. Unlike a chmod, this leaves the mode bits, which a
-    /// running guest sees through the mount and may change meanwhile, untouched.
-    private static func withReadAccess<T>(to path: String, _ body: () -> T) throws -> T {
-        func failure(_ step: String) -> Error {
-            ArchiveUtilityError.entryReadFailed("\(path): \(step): \(String(cString: strerror(errno)))")
-        }
-        let original: acl_t? = acl_get_link_np(path, ACL_TYPE_EXTENDED)  // nil without an ACL
-        defer { if let original { acl_free(UnsafeMutableRawPointer(original)) } }
-        var acl: acl_t? = original.map { acl_dup($0) } ?? acl_init(1)
-        defer { if let acl { acl_free(UnsafeMutableRawPointer(acl)) } }
-        var entry: acl_entry_t?
-        var permset: acl_permset_t?
-        var uuid: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-        guard acl != nil, acl_create_entry_np(&acl, &entry, ACL_FIRST_ENTRY.rawValue) == 0,
-            acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0,
-            mbr_uid_to_uuid(geteuid(), &uuid) == 0,
-            withUnsafeMutableBytes(of: &uuid, { acl_set_qualifier(entry, $0.baseAddress) }) == 0,
-            acl_get_permset(entry, &permset) == 0
-        else { throw failure("building a read ACL") }
-        // Read data alone does not let clonefile(2) through.
-        for perm in [ACL_READ_DATA, ACL_READ_ATTRIBUTES, ACL_READ_EXTATTRIBUTES, ACL_READ_SECURITY] {
-            acl_add_perm(permset, perm)
-        }
-        guard acl_set_permset(entry, permset) == 0, acl_set_link_np(path, ACL_TYPE_EXTENDED, acl) == 0 else {
-            throw failure("granting read access")
-        }
-        defer {
-            // An empty ACL removes it.
-            let previous = original ?? acl_init(0)
-            if acl_set_link_np(path, ACL_TYPE_EXTENDED, previous) != 0 {
-                log.warning("failed to remove the read grant from \(path): \(String(cString: strerror(errno)))")
-            }
-            if original == nil, let previous { acl_free(UnsafeMutableRawPointer(previous)) }
-        }
-        return body()
     }
 
     /// A tar member path as the rootfs export writes it: relative, without `./` or a trailing `/`.
