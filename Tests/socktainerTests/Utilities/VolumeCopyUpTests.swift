@@ -51,6 +51,22 @@ final class VolumeCopyUpTests {
         #expect(try reader.readFile(at: FilePath("/lost+found/#12")) == Data("recovered".utf8))
     }
 
+    @Test("a volume with an unreplayed journal is left as it is: its files may exist only there", arguments: [true, false])
+    func keepsVolumeWithUnreplayedJournal(copyData: Bool) throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makePostgresRootfs()
+        try fixture.makeVolume(size: 16 * 1024 * 1024, journal: EXT4.JournalConfig(defaultMode: .ordered))
+        try fixture.markJournalUnreplayed()
+        let before = try fixture.volumeFileNumber()
+
+        ContainerCreateRoute.copyUpBlocking(
+            [(source: fixture.volume.path, destination: "/data", copyData: copyData)],
+            fromRootfs: fixture.rootfs, logger: logger)
+
+        #expect(try fixture.volumeFileNumber() == before)
+    }
+
     @Test("contents, ownership and permissions arrive at the volume root")
     func copiesOwnershipAndPermissions() throws {
         let fixture = CopyUpFixture()
@@ -696,6 +712,15 @@ private struct CopyUpFixture {
     /// Tells whether the volume's image was replaced: a VM keeps the file it opened.
     func volumeFileNumber() throws -> UInt64? {
         try FileManager.default.attributesOfItem(atPath: volume.path)[.systemFileNumber] as? UInt64
+    }
+
+    /// Sets the superblock's `needs_recovery`, which a mounted volume carries until a clean unmount.
+    func markJournalUnreplayed() throws {
+        let incompatFeatures = try EXT4.EXT4Reader(blockDevice: FilePath(volume.path)).superBlock.featureIncompat
+        let image = try FileHandle(forUpdating: volume)
+        defer { try? image.close() }
+        try image.seek(toOffset: 1024 + 0x60)  // superblock, s_feature_incompat
+        try image.write(contentsOf: withUnsafeBytes(of: (incompatFeatures | 0x4).littleEndian) { Data($0) })
     }
 
     func makeVolumeUser(status: RuntimeStatus) throws -> ContainerSnapshot {
